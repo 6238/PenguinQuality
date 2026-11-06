@@ -1,0 +1,73 @@
+# 6238 post-match report card.
+# Evaluated against AdvantageKit .wpilog files (akit_*.wpilog).
+
+name: 6238 post-match
+version: 1
+names: names.yaml
+
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+
+rules:
+  - id: comms_disable
+    title: Communication Disabled
+    severity: fail
+    field: /SystemStats/CommsDisableCount
+    check: last
+    op: eq
+    value: 0
+
+  - id: cameras
+    title: Cameras Connected
+    severity: fail
+    fields:
+      - /Vision/Camera0/Connected
+      - /Vision/Camera1/Connected
+    check: always_true
+
+  - id: heimdall
+    title: Heimdall Connected
+    severity: fail
+    field: /Heimdall/Healthy
+    check: always_true
+
+  - id: motors
+    title: Motors Connected
+    severity: fail
+    fields:
+      - /Drive/Module0/DriveConnected
+      - /Drive/Module0/TurnConnected
+      - /Drive/Module0/TurnEncoderConnected
+      - /Drive/Module1/DriveConnected
+      - /Drive/Module1/TurnConnected
+      - /Drive/Module1/TurnEncoderConnected
+      - /Drive/Module2/DriveConnected
+      - /Drive/Module2/TurnConnected
+      - /Drive/Module2/TurnEncoderConnected
+      - /Drive/Module3/DriveConnected
+      - /Drive/Module3/TurnConnected
+      - /Drive/Module3/TurnEncoderConnected
+      - /Hopper/IndexerTalonConnected
+      - /Hopper/TopIndexerTalonConnected
+      - /IntakePivot/IntakeArmTalonConnected
+      - /IntakeRoller/IntakeTalonConnected
+      - /IntakeRoller/IntakeFollowerTalonConnected
+      - /Shooter/FeederTalonConnected
+      - /Shooter/FlywheelTalonConnected
+    check: always_true
+
+  - id: path_resistance
+    title: Motor power path
+    severity: warn
+    check: path_resistance
+    op: lte
+    value: 0.05
+    min_amps: 20
+    min_drop_volts: 0.2
+    max_current_cv: 0.2
+    window_ms: 200
+    note: High wiring resistance. Check PDH breakers, Andersons, and crimps.

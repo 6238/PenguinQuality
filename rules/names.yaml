@@ -1,0 +1,106 @@
+# Maps wpilog fields and Phoenix CAN IDs to pit-crew names.
+# Hoot logs in the same match folder are on `bus` (canivore / rio).
+
+devices:
+  - name: FL drive
+    can: 11
+    bus: canivore
+    fields: [/Drive/Module0/DriveConnected]
+  - name: FL steer
+    can: 12
+    bus: canivore
+    fields: [/Drive/Module0/TurnConnected]
+  - name: FL encoder
+    can: 13
+    bus: canivore
+    fields: [/Drive/Module0/TurnEncoderConnected]
+
+  - name: FR drive
+    can: 1
+    bus: canivore
+    fields: [/Drive/Module1/DriveConnected]
+  - name: FR steer
+    can: 2
+    bus: canivore
+    fields: [/Drive/Module1/TurnConnected]
+  - name: FR encoder
+    can: 3
+    bus: canivore
+    fields: [/Drive/Module1/TurnEncoderConnected]
+
+  - name: BL drive
+    can: 21
+    bus: canivore
+    fields: [/Drive/Module2/DriveConnected]
+  - name: BL steer
+    can: 22
+    bus: canivore
+    fields: [/Drive/Module2/TurnConnected]
+  - name: BL encoder
+    can: 23
+    bus: canivore
+    fields: [/Drive/Module2/TurnEncoderConnected]
+
+  - name: BR drive
+    can: 31
+    bus: canivore
+    fields: [/Drive/Module3/DriveConnected]
+  - name: BR steer
+    can: 32
+    bus: canivore
+    fields: [/Drive/Module3/TurnConnected]
+  - name: BR encoder
+    can: 33
+    bus: canivore
+    fields: [/Drive/Module3/TurnEncoderConnected]
+
+  - name: Gyro
+    can: 0
+    bus: canivore
+    fields: [/Drive/Gyro/Connected]
+
+  - name: Hopper indexer
+    can: 41
+    bus: canivore
+    fields: [/Hopper/IndexerTalonConnected]
+  - name: Hopper top indexer
+    can: 46
+    bus: canivore
+    fields: [/Hopper/TopIndexerTalonConnected]
+
+  - name: Intake arm
+    can: 54
+    bus: canivore
+    fields: [/IntakePivot/IntakeArmTalonConnected]
+  - name: Intake roller
+    can: 59
+    bus: rio
+    fields: [/IntakeRoller/IntakeTalonConnected]
+  - name: Intake roller follower
+    can: 55
+    bus: rio
+    fields: [/IntakeRoller/IntakeFollowerTalonConnected]
+  - name: Intake encoder
+    can: 56
+    bus: canivore
+
+  - name: Feeder
+    can: 40
+    bus: canivore
+    fields: [/Shooter/FeederTalonConnected]
+  - name: Flywheel
+    can: 39
+    bus: canivore
+    fields: [/Shooter/FlywheelTalonConnected]
+  - name: Flywheel 2
+    can: 48
+    bus: canivore
+
+  - name: Camera 0
+    fields: [/Vision/Camera0/Connected]
+  - name: Camera 1
+    fields: [/Vision/Camera1/Connected]
+  - name: Heimdall
+    fields: [/Heimdall/Healthy]
+  - name: Comms disables
+    fields: [/SystemStats/CommsDisableCount]
