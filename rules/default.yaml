@@ -1,9 +1,14 @@
-# 6238 post-match report card.
-# Evaluated against AdvantageKit .wpilog files (akit_*.wpilog).
+# Smallest 6238 Rules File. Copy into the robot Deploy Directory as rules.yaml.
+# Add Rules as Failures show up. when: prematch | postmatch | both (default both).
+# Optional CEL `expr:` may replace `op`/`value` on any named check.
 
-name: 6238 post-match
+name: 6238
 version: 1
 names: names.yaml
+
+# Optional PhotonVision coprocessor hosts for Sync (defaults to photonvision.local):
+# photon:
+#   - photonvision.local
 
 header:
   event: /DriverStation/EventName
@@ -13,31 +18,41 @@ enabled_field: /DriverStation/Enabled
 only_when_enabled: true
 
 rules:
+  - id: reboot_during_match
+    title: Reboot during Match
+    check: reboot
+    expr: "reboots == 0 && max_gap_s <= 5.0"
+    when: postmatch
+    note: Robot restarted or dropped off the Timeline during the Match. Check power, battery, and crash logs.
+
+  - id: source_gaps
+    title: Missing Log Sources
+    sources:
+      - rio
+      - ds
+      - photon
+    check: source_gap
+    expr: "!missing"
+    when: postmatch
+    note: A Sync source had a Gap during the Match. Delete any source you do not run.
+
   - id: comms_disable
     title: Communication Disabled
-    severity: fail
     field: /SystemStats/CommsDisableCount
     check: last
     op: eq
     value: 0
+    when: postmatch
 
   - id: cameras
-    title: Cameras Connected
-    severity: fail
+    title: Cameras Disconnected
     fields:
       - /Vision/Camera0/Connected
       - /Vision/Camera1/Connected
     check: always_true
 
-  - id: heimdall
-    title: Heimdall Connected
-    severity: fail
-    field: /Heimdall/Healthy
-    check: always_true
-
   - id: motors
     title: Motors Connected
-    severity: fail
     fields:
       - /Drive/Module0/DriveConnected
       - /Drive/Module0/TurnConnected
@@ -62,7 +77,6 @@ rules:
 
   - id: path_resistance
     title: Motor power path
-    severity: warn
     check: path_resistance
     op: lte
     value: 0.05
@@ -70,4 +84,5 @@ rules:
     min_drop_volts: 0.2
     max_current_cv: 0.2
     window_ms: 200
+    when: prematch
     note: High wiring resistance. Check PDH breakers, Andersons, and crimps.

@@ -2,11 +2,15 @@
 name = "penguin-quality"
 version = "0.1.0"
 edition = "2021"
-description = "Pit-crew post-match report card for FRC robot logs"
+description = "Pit-crew Prematch and Postmatch checker"
 
 [dependencies]
+cel = "0.16"
 chrono = "0.4"
+chrono-tz = "0.10"
+eframe = "0.31"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rfd = "0.15"
 rmpv = "1"
 russh = "0.54"
 russh-sftp = "2"

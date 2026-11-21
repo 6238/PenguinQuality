@@ -1,0 +1,4099 @@
+//! Rules evaluation and Report files. Independent of the UI.
+
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use crate::timeline::{self, Timeline, TimelineReport};
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub const PREMATCH_REPORT: &str = "prematch.json";
+pub const POSTMATCH_REPORT: &str = "postmatch.json";
+pub const UTILITY_MODE_FIELD: &str = "/PenguinQuality/UtilityMode";
+pub const FMS_ATTACHED_FIELD: &str = "/DriverStation/FMSAttached";
+
+/// PowerShell turns `"C:\foo\"` into `C:\foo"` (the `\"` escapes the quote).
+pub fn clean_user_path(raw: &str) -> PathBuf {
+    let mut s = raw.trim().to_string();
+    while s.ends_with('"') {
+        s.pop();
+    }
+    while s.ends_with('\\') || s.ends_with('/') {
+        s.pop();
+    }
+    PathBuf::from(s)
+}
+
+pub fn load_ruleset(path: &Path) -> Result<Ruleset> {
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    parse_ruleset(&text).map_err(|e| format!("parsing {}: {e}", path.display()).into())
+}
+
+pub fn parse_ruleset(text: &str) -> Result<Ruleset> {
+    let mut ruleset: Ruleset = serde_yaml::from_str(text)?;
+    if ruleset.rules.is_empty() {
+        return Err("ruleset has no rules".into());
+    }
+    ruleset.compile_rules()?;
+    Ok(ruleset)
+}
+
+#[derive(Debug, Default)]
+pub struct Names {
+    by_field: HashMap<String, String>,
+    devices: Vec<Device>,
+}
+
+impl Names {
+    fn field(&self, key: &str) -> String {
+        self.by_field
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| fallback_name(key))
+    }
+
+    fn can_device(&self, id: u32, bus: &str) -> Option<&Device> {
+        let bus_lower = bus.to_ascii_lowercase();
+        if let Some(d) = self.devices.iter().find(|d| {
+            d.can == Some(id)
+                && d.bus
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase() == bus_lower)
+        }) {
+            return Some(d);
+        }
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.can == Some(id) && d.bus.is_none())
+        {
+            return Some(d);
+        }
+        // SystemCore hoot logs use "All networks" for combined CAN buses; fall back to a
+        // unique CAN ID match when no bus-specific match exists.
+        if bus_lower == "all networks" {
+            let mut matches = self.devices.iter().filter(|d| d.can == Some(id));
+            if let (Some(first), None) = (matches.next(), matches.next()) {
+                return Some(first);
+            }
+        }
+        None
+    }
+}
+
+fn fallback_name(field: &str) -> String {
+    field
+        .trim_start_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(field)
+        .to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct NamesFile {
+    #[serde(default)]
+    devices: Vec<Device>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Device {
+    name: String,
+    can: Option<u32>,
+    bus: Option<String>,
+    #[serde(default)]
+    fields: Vec<String>,
+}
+
+pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
+    let dir = rules_path.parent().unwrap_or(Path::new("."));
+    let path = match &ruleset.names {
+        Some(rel) => dir.join(rel),
+        None => {
+            let implicit = dir.join("names.yaml");
+            if implicit.is_file() {
+                implicit
+            } else {
+                return Ok(Names::default());
+            }
+        }
+    };
+    let text = fs::read_to_string(&path)
+        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let file: NamesFile =
+        serde_yaml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    let mut names = Names::default();
+    for device in file.devices {
+        for field in &device.fields {
+            names.by_field.insert(field.clone(), device.name.clone());
+        }
+        names.devices.push(device);
+    }
+    Ok(names)
+}
+
+#[derive(Debug)]
+struct HootFile {
+    path: PathBuf,
+    bus: String,
+    file_name: String,
+}
+
+fn sibling_hoots(wpilog: &Path) -> Vec<HootFile> {
+    let Some(dir) = wpilog.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if !name.ends_with(".hoot") {
+            continue;
+        }
+        if let (Some(log_t), Some(hoot_t)) = (
+            wpilog
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(timeline::parse_stamp),
+            timeline::parse_stamp(&name),
+        ) {
+            if (log_t - hoot_t).abs() > 30 * 60 {
+                continue;
+            }
+        }
+        out.push(HootFile {
+            path: path.clone(),
+            bus: hoot_bus_label(&path, &name),
+            file_name: name,
+        });
+    }
+    out.sort_by(|a, b| a.bus.cmp(&b.bus));
+    out
+}
+
+fn hoot_bus_label(path: &Path, file_name: &str) -> String {
+    if let Ok(mut file) = fs::File::open(path) {
+        let mut buf = [0u8; 256];
+        if let Ok(n) = file.read(&mut buf) {
+            if let Some(banner) = first_ascii_run(&buf[..n], 4) {
+                return shorten_bus_banner(&banner);
+            }
+        }
+    }
+    if file_name.contains("_rio_") {
+        "rio".into()
+    } else {
+        "canivore".into()
+    }
+}
+
+fn shorten_bus_banner(banner: &str) -> String {
+    let lower = banner.to_ascii_lowercase();
+    if lower.contains("roborio") {
+        "rio".into()
+    } else if lower.contains("canivore") {
+        "canivore".into()
+    } else {
+        banner.to_string()
+    }
+}
+
+fn first_ascii_run(bytes: &[u8], min: usize) -> Option<String> {
+    let mut start = None;
+    for (i, b) in bytes.iter().enumerate() {
+        let ok = *b >= 32 && *b <= 126;
+        if ok && start.is_none() {
+            start = Some(i);
+        } else if !ok {
+            if let Some(s) = start {
+                if i - s >= min {
+                    return Some(String::from_utf8_lossy(&bytes[s..i]).into_owned());
+                }
+            }
+            start = None;
+        }
+    }
+    None
+}
+
+pub fn discover_wpilogs(path: &Path) -> Result<Vec<PathBuf>> {
+    if path.is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !path.is_dir() {
+        return Err(format!("path not found: {}", path.display()).into());
+    }
+    let mut akit = Vec::new();
+    let mut any = Vec::new();
+    visit_wpilogs(path, &mut akit, &mut any)?;
+    akit.sort();
+    any.sort();
+    if !akit.is_empty() {
+        Ok(akit)
+    } else {
+        Ok(any)
+    }
+}
+
+fn visit_wpilogs(dir: &Path, akit: &mut Vec<PathBuf>, any: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            visit_wpilogs(&path, akit, any)?;
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(".wpilog") {
+            continue;
+        }
+        any.push(path.clone());
+        if name.starts_with("akit_") {
+            akit.push(path);
+        }
+    }
+    Ok(())
+}
+
+// --- ruleset ---------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PhotonHostSpec {
+    Host(String),
+    Detailed {
+        host: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        logs: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Ruleset {
+    name: String,
+    #[serde(default)]
+    names: Option<String>,
+    #[serde(default)]
+    pub photon: Vec<PhotonHostSpec>,
+    #[serde(default)]
+    header: HeaderFields,
+    enabled_field: Option<String>,
+    #[serde(default)]
+    only_when_enabled: bool,
+    rules: Vec<Rule>,
+}
+
+const VAR_VALUE: u32 = 1 << 0;
+const VAR_MIN: u32 = 1 << 1;
+const VAR_MAX: u32 = 1 << 2;
+const VAR_LAST: u32 = 1 << 3;
+const VAR_FIRST: u32 = 1 << 4;
+const VAR_DELTA: u32 = 1 << 5;
+const VAR_COUNT: u32 = 1 << 6;
+const VAR_FIELD: u32 = 1 << 7;
+const VAR_NAME: u32 = 1 << 8;
+const VAR_BAD_S: u32 = 1 << 9;
+const VAR_TRUE_S: u32 = 1 << 10;
+const VAR_FALSE_S: u32 = 1 << 11;
+const VAR_OK: u32 = 1 << 12;
+const VAR_OHMS: u32 = 1 << 13;
+const VAR_MOHMS: u32 = 1 << 14;
+const VAR_WINDOWS: u32 = 1 << 15;
+const VAR_DEVICE: u32 = 1 << 16;
+const VAR_CAN: u32 = 1 << 17;
+const VAR_BUS: u32 = 1 << 18;
+const VAR_REBOOTS: u32 = 1 << 19;
+const VAR_SESSIONS: u32 = 1 << 20;
+const VAR_GAP_S: u32 = 1 << 21;
+const VAR_MAX_GAP_S: u32 = 1 << 22;
+const VAR_GAP_COUNT: u32 = 1 << 23;
+const VAR_COVERED_S: u32 = 1 << 24;
+const VAR_WINDOW_S: u32 = 1 << 25;
+const VAR_FILES: u32 = 1 << 26;
+const VAR_MISSING: u32 = 1 << 27;
+const VAR_SOURCE: u32 = 1 << 28;
+
+#[derive(Debug)]
+struct CompiledExpr {
+    program: cel::Program,
+    vars: u32,
+}
+
+impl CompiledExpr {
+    fn compile(src: &str) -> std::result::Result<Self, String> {
+        let program = cel::Program::compile(src).map_err(|e| e.to_string())?;
+        let mut vars = 0u32;
+        for v in program.references().variables() {
+            vars |= match v {
+                "value" => VAR_VALUE,
+                "min" => VAR_MIN,
+                "max" => VAR_MAX,
+                "last" => VAR_LAST,
+                "first" => VAR_FIRST,
+                "delta" => VAR_DELTA,
+                "count" => VAR_COUNT,
+                "field" => VAR_FIELD,
+                "name" => VAR_NAME,
+                "bad_s" => VAR_BAD_S,
+                "true_s" => VAR_TRUE_S,
+                "false_s" => VAR_FALSE_S,
+                "ok" => VAR_OK,
+                "ohms" => VAR_OHMS,
+                "mohms" => VAR_MOHMS,
+                "windows" => VAR_WINDOWS,
+                "device" => VAR_DEVICE,
+                "can" => VAR_CAN,
+                "bus" => VAR_BUS,
+                "reboots" => VAR_REBOOTS,
+                "sessions" => VAR_SESSIONS,
+                "gap_s" => VAR_GAP_S,
+                "max_gap_s" => VAR_MAX_GAP_S,
+                "gap_count" => VAR_GAP_COUNT,
+                "covered_s" => VAR_COVERED_S,
+                "window_s" => VAR_WINDOW_S,
+                "files" => VAR_FILES,
+                "missing" => VAR_MISSING,
+                "source" => VAR_SOURCE,
+                _ => 0,
+            };
+        }
+        Ok(Self { program, vars })
+    }
+}
+
+impl Ruleset {
+    fn compile_rules(&mut self) -> Result<()> {
+        let mut dedup: HashMap<String, Arc<CompiledExpr>> = HashMap::new();
+        for rule in &mut self.rules {
+            if let Some(expr) = &rule.expr {
+                if rule.op.is_some() || rule.value.is_some() {
+                    return Err(format!(
+                        "rule '{}': cannot specify both expr and op/value",
+                        rule.id
+                    )
+                    .into());
+                }
+                let compiled = if let Some(existing) = dedup.get(expr) {
+                    Arc::clone(existing)
+                } else {
+                    let c = Arc::new(CompiledExpr::compile(expr).map_err(|e| {
+                        format!("rule '{}': invalid CEL expr '{}': {e}", rule.id, expr)
+                    })?);
+                    dedup.insert(expr.clone(), Arc::clone(&c));
+                    c
+                };
+                rule.compiled_expr = Some(compiled);
+            } else if matches!(
+                rule.check,
+                CheckKind::Min | CheckKind::Max | CheckKind::Last | CheckKind::Delta
+            ) && (rule.op.is_none() || rule.value.is_none())
+            {
+                return Err(format!(
+                    "rule '{}': numeric check requires either expr or op+value",
+                    rule.id
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HeaderFields {
+    event: Option<String>,
+    match_number: Option<String>,
+    #[serde(rename = "match")]
+    match_alias: Option<String>,
+}
+
+impl HeaderFields {
+    fn match_field(&self) -> Option<&str> {
+        self.match_number.as_deref().or(self.match_alias.as_deref())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Rule {
+    id: String,
+    title: String,
+    #[serde(default)]
+    severity: Severity,
+    field: Option<String>,
+    #[serde(default)]
+    fields: Vec<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+    check: CheckKind,
+    op: Option<Op>,
+    value: Option<f64>,
+    #[serde(default)]
+    expr: Option<String>,
+    #[serde(skip)]
+    compiled_expr: Option<Arc<CompiledExpr>>,
+    when_enabled: Option<bool>,
+    #[serde(rename = "when", default)]
+    applies: RuleWhen,
+    #[serde(default)]
+    on_missing: OnMissing,
+    note: Option<String>,
+    min_amps: Option<f64>,
+    min_drop_volts: Option<f64>,
+    max_current_cv: Option<f64>,
+    window_ms: Option<u64>,
+}
+
+impl Rule {
+    fn field_names(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        if let Some(f) = self.field.as_deref() {
+            names.push(f);
+        }
+        for f in &self.fields {
+            names.push(f.as_str());
+        }
+        names
+    }
+
+    fn source_names(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        if let Some(s) = self.source.as_deref() {
+            names.push(s);
+        }
+        for s in &self.sources {
+            names.push(s.as_str());
+        }
+        names
+    }
+
+    fn scoped(&self, ruleset: &Ruleset) -> bool {
+        self.when_enabled.unwrap_or(ruleset.only_when_enabled)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum Severity {
+    #[default]
+    Fail,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportKind {
+    Prematch,
+    Postmatch,
+}
+
+impl ReportKind {
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Prematch => PREMATCH_REPORT,
+            Self::Postmatch => POSTMATCH_REPORT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleWhen {
+    Prematch,
+    Postmatch,
+    #[default]
+    Both,
+}
+
+impl RuleWhen {
+    fn runs(self, kind: ReportKind) -> bool {
+        match (self, kind) {
+            (Self::Both, _) => true,
+            (Self::Prematch, ReportKind::Prematch) => true,
+            (Self::Postmatch, ReportKind::Postmatch) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CheckKind {
+    Min,
+    Max,
+    Last,
+    Delta,
+    NeverTrue,
+    AlwaysTrue,
+    PathResistance,
+    Reboot,
+    SourceGap,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Op {
+    Gte,
+    Lte,
+    Gt,
+    Lt,
+    Eq,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum OnMissing {
+    Skip,
+    #[default]
+    Fail,
+}
+
+// --- wpilog ----------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Series {
+    Bool(Vec<(u64, bool)>),
+    Number(Vec<(u64, f64)>),
+    Text(Vec<(u64, String)>),
+}
+
+impl Series {
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Series::Bool(v) => v.len(),
+            Series::Number(v) => v.len(),
+            Series::Text(v) => v.len(),
+        }
+    }
+
+    fn extend_from(&mut self, other: Series) {
+        match (self, other) {
+            (Series::Bool(a), Series::Bool(b)) => a.extend(b),
+            (Series::Number(a), Series::Number(b)) => a.extend(b),
+            (Series::Text(a), Series::Text(b)) => a.extend(b),
+            _ => {}
+        }
+    }
+
+    fn ts_at(&self, i: usize) -> u64 {
+        match self {
+            Series::Bool(v) => v[i].0,
+            Series::Number(v) => v[i].0,
+            Series::Text(v) => v[i].0,
+        }
+    }
+
+    fn bool_at(&self, i: usize) -> Option<bool> {
+        match self {
+            Series::Bool(v) => Some(v[i].1),
+            Series::Number(v) => Some(v[i].1 != 0.0),
+            Series::Text(v) => text_as_bool(&v[i].1),
+        }
+    }
+
+    fn text_at(&self, i: usize) -> String {
+        match self {
+            Series::Text(v) => v[i].1.clone(),
+            Series::Number(v) => format_number(v[i].1),
+            Series::Bool(v) => v[i].1.to_string(),
+        }
+    }
+
+    fn last_text(&self) -> Option<String> {
+        let len = self.len();
+        if len == 0 {
+            None
+        } else {
+            Some(self.text_at(len - 1))
+        }
+    }
+
+    fn any_true(&self) -> bool {
+        match self {
+            Series::Bool(v) => v.iter().any(|(_, b)| *b),
+            Series::Number(v) => v.iter().any(|(_, n)| *n != 0.0),
+            Series::Text(v) => v.iter().any(|(_, s)| text_as_bool(s) == Some(true)),
+        }
+    }
+
+    fn as_numeric_cow(&self) -> Cow<'_, [(u64, f64)]> {
+        match self {
+            Series::Number(v) => Cow::Borrowed(v.as_slice()),
+            Series::Bool(v) => Cow::Owned(
+                v.iter()
+                    .map(|&(ts, b)| (ts, if b { 1.0 } else { 0.0 }))
+                    .collect(),
+            ),
+            Series::Text(v) => Cow::Owned(
+                v.iter()
+                    .filter_map(|(ts, s)| s.parse::<f64>().ok().map(|n| (*ts, n)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+fn text_as_bool(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+struct LogData {
+    leftover: usize,
+    series: BTreeMap<String, Series>,
+}
+
+fn read_wpilog(path: &Path, wanted: &HashSet<String>) -> Result<LogData> {
+    read_wpilog_with(path, |name| wanted.contains(name))
+}
+
+fn read_wpilog_with<F>(path: &Path, keep_name: F) -> Result<LogData>
+where
+    F: Fn(&str) -> bool,
+{
+    let bytes = fs::read(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    parse_wpilog_with(&bytes, keep_name)
+}
+
+#[cfg(test)]
+fn parse_wpilog(bytes: &[u8], wanted: &HashSet<String>) -> Result<LogData> {
+    parse_wpilog_with(bytes, |name| wanted.contains(name))
+}
+
+#[derive(Clone, Copy)]
+enum EntryType {
+    Bool,
+    Int64,
+    Float,
+    Double,
+    Text,
+}
+
+impl EntryType {
+    fn from_str(ty: &str) -> Option<Self> {
+        match ty {
+            "boolean" => Some(Self::Bool),
+            "int64" => Some(Self::Int64),
+            "float" => Some(Self::Float),
+            "double" => Some(Self::Double),
+            "string" => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    fn new_series(self) -> Series {
+        match self {
+            Self::Bool => Series::Bool(Vec::new()),
+            Self::Int64 | Self::Float | Self::Double => Series::Number(Vec::new()),
+            Self::Text => Series::Text(Vec::new()),
+        }
+    }
+}
+
+struct KeptEntry {
+    name: String,
+    ty: EntryType,
+    active: bool,
+    series: Series,
+}
+
+impl KeptEntry {
+    #[inline]
+    fn push_record(&mut self, ts: u64, payload: &[u8]) {
+        match (self.ty, &mut self.series) {
+            (EntryType::Bool, Series::Bool(v)) => {
+                if let Some(&b) = payload.first() {
+                    v.push((ts, b != 0));
+                }
+            }
+            (EntryType::Double, Series::Number(v)) if payload.len() >= 8 => {
+                let n = f64::from_le_bytes(payload[0..8].try_into().unwrap());
+                v.push((ts, n));
+            }
+            (EntryType::Float, Series::Number(v)) if payload.len() >= 4 => {
+                let n = f32::from_le_bytes(payload[0..4].try_into().unwrap()) as f64;
+                v.push((ts, n));
+            }
+            (EntryType::Int64, Series::Number(v)) if payload.len() >= 8 => {
+                let n = i64::from_le_bytes(payload[0..8].try_into().unwrap()) as f64;
+                v.push((ts, n));
+            }
+            (EntryType::Text, Series::Text(v)) => {
+                v.push((ts, String::from_utf8_lossy(payload).into_owned()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_wpilog_with<F>(bytes: &[u8], keep_name: F) -> Result<LogData>
+where
+    F: Fn(&str) -> bool,
+{
+    if bytes.len() < 12 || &bytes[0..6] != b"WPILOG" {
+        return Err("not a WPILOG file (missing magic)".into());
+    }
+    let version = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let major = version >> 8;
+    if major != 1 {
+        return Err(format!("unsupported WPILOG version {major}.x").into());
+    }
+    let extra_len = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
+    let mut pos = 12;
+    if pos + extra_len > bytes.len() {
+        return Err("truncated WPILOG header".into());
+    }
+    pos += extra_len;
+
+    const FAST_LIMIT: usize = 65_536;
+    let mut fast: Vec<Option<KeptEntry>> = Vec::new();
+    let mut overflow: HashMap<u32, KeptEntry> = HashMap::new();
+
+    while pos < bytes.len() {
+        match read_record(bytes, &mut pos) {
+            Ok(None) => break,
+            Ok(Some(rec)) => {
+                if rec.entry_id == 0 {
+                    apply_control(
+                        rec.payload,
+                        &mut fast,
+                        &mut overflow,
+                        FAST_LIMIT,
+                        &keep_name,
+                    );
+                    continue;
+                }
+                let idx = rec.entry_id as usize;
+                let slot = if idx < fast.len() {
+                    fast[idx].as_mut()
+                } else if idx >= FAST_LIMIT {
+                    overflow.get_mut(&rec.entry_id)
+                } else {
+                    None
+                };
+                if let Some(entry) = slot {
+                    if entry.active {
+                        entry.push_record(rec.timestamp, rec.payload);
+                    }
+                }
+            }
+            Err(RecordError::Truncated) => break,
+        }
+    }
+
+    let mut series: BTreeMap<String, Series> = BTreeMap::new();
+    for entry in fast.into_iter().flatten().chain(overflow.into_values()) {
+        if !entry.series.is_empty() {
+            match series.get_mut(&entry.name) {
+                Some(existing) => existing.extend_from(entry.series),
+                None => {
+                    series.insert(entry.name, entry.series);
+                }
+            }
+        }
+    }
+
+    Ok(LogData {
+        leftover: bytes.len().saturating_sub(pos),
+        series,
+    })
+}
+
+struct Record<'a> {
+    entry_id: u32,
+    timestamp: u64,
+    payload: &'a [u8],
+}
+
+enum RecordError {
+    Truncated,
+}
+
+#[inline]
+fn read_record<'a>(
+    bytes: &'a [u8],
+    pos: &mut usize,
+) -> std::result::Result<Option<Record<'a>>, RecordError> {
+    if *pos >= bytes.len() {
+        return Ok(None);
+    }
+    let header = bytes[*pos];
+    *pos += 1;
+    let entry_len = (header & 0x3) as usize + 1;
+    let size_len = ((header >> 2) & 0x3) as usize + 1;
+    let ts_len = ((header >> 4) & 0x7) as usize + 1;
+    let need = entry_len + size_len + ts_len;
+    if *pos + need > bytes.len() {
+        return Err(RecordError::Truncated);
+    }
+    let entry_id = read_uint(&bytes[*pos..*pos + entry_len]) as u32;
+    *pos += entry_len;
+    let payload_len = read_uint(&bytes[*pos..*pos + size_len]) as usize;
+    *pos += size_len;
+    let timestamp = read_uint(&bytes[*pos..*pos + ts_len]);
+    *pos += ts_len;
+    if *pos + payload_len > bytes.len() {
+        return Err(RecordError::Truncated);
+    }
+    let payload = &bytes[*pos..*pos + payload_len];
+    *pos += payload_len;
+    Ok(Some(Record {
+        entry_id,
+        timestamp,
+        payload,
+    }))
+}
+
+#[inline]
+fn read_uint(bytes: &[u8]) -> u64 {
+    match bytes.len() {
+        1 => bytes[0] as u64,
+        2 => u16::from_le_bytes([bytes[0], bytes[1]]) as u64,
+        4 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+        8 => u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        _ => {
+            let mut n = 0u64;
+            for (i, b) in bytes.iter().enumerate() {
+                n |= (*b as u64) << (8 * i);
+            }
+            n
+        }
+    }
+}
+
+fn apply_control<F>(
+    payload: &[u8],
+    fast: &mut Vec<Option<KeptEntry>>,
+    overflow: &mut HashMap<u32, KeptEntry>,
+    fast_limit: usize,
+    keep_name: &F,
+) where
+    F: Fn(&str) -> bool,
+{
+    if payload.is_empty() {
+        return;
+    }
+    match payload[0] {
+        0 => {
+            // start
+            if payload.len() < 13 {
+                return;
+            }
+            let id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+            let mut p = 5;
+            let Some(name) = read_len_string(payload, &mut p) else {
+                return;
+            };
+            let Some(ty_str) = read_len_string(payload, &mut p) else {
+                return;
+            };
+            if !keep_name(&name) {
+                return;
+            }
+            let Some(ty) = EntryType::from_str(&ty_str) else {
+                return;
+            };
+            let entry = KeptEntry {
+                name,
+                ty,
+                active: true,
+                series: ty.new_series(),
+            };
+            let idx = id as usize;
+            if idx < fast_limit {
+                if idx >= fast.len() {
+                    fast.resize_with(idx + 1, || None);
+                }
+                fast[idx] = Some(entry);
+            } else {
+                overflow.insert(id, entry);
+            }
+        }
+        1 => {
+            if payload.len() >= 5 {
+                let id = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+                let idx = id as usize;
+                if idx < fast.len() {
+                    if let Some(e) = &mut fast[idx] {
+                        e.active = false;
+                    }
+                } else if idx >= fast_limit {
+                    if let Some(e) = overflow.get_mut(&id) {
+                        e.active = false;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_len_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 4 > bytes.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().ok()?) as usize;
+    *pos += 4;
+    if *pos + len > bytes.len() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&bytes[*pos..*pos + len]).into_owned();
+    *pos += len;
+    Some(s)
+}
+
+// --- evaluation ------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Skip,
+}
+
+#[derive(Debug, Clone)]
+struct FieldOutcome {
+    field: String,
+    ok: bool,
+    status: FieldStatus,
+}
+
+#[derive(Debug, Clone)]
+enum FieldStatus {
+    Missing,
+    NoSamples,
+    Bool {
+        bad_s: f64,
+        dropped: bool,
+        expr: Option<String>,
+    },
+    Numeric {
+        stat: &'static str,
+        measured: f64,
+        op: Op,
+        threshold: f64,
+    },
+    ExprNumeric {
+        stat: &'static str,
+        measured: f64,
+        expr: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NumericStats {
+    count: usize,
+    first: f64,
+    last: f64,
+    min: f64,
+    max: f64,
+    delta: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BoolStats {
+    count: usize,
+    true_s: f64,
+    false_s: f64,
+}
+
+struct LoadedHoot {
+    bus: String,
+    series: BTreeMap<String, Series>,
+}
+
+#[derive(Debug, Clone)]
+struct PathResEntry {
+    name: String,
+    can: u32,
+    bus: String,
+    ohms: f64,
+    windows: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PathResKey {
+    min_amps: u64,
+    min_drop: u64,
+    max_cv: u64,
+    window_us: u64,
+    scoped: bool,
+}
+
+#[derive(Default)]
+struct EvalCache {
+    numeric: HashMap<(String, bool), Option<NumericStats>>,
+    bools: HashMap<(String, bool), Option<BoolStats>>,
+    hoots: Option<std::result::Result<Vec<LoadedHoot>, String>>,
+    path_res: HashMap<PathResKey, (Vec<PathResEntry>, Vec<String>)>,
+    source_cov: HashMap<String, timeline::SourceCoverage>,
+    reboot: Option<timeline::RebootStats>,
+}
+
+struct TimelineEvalCtx<'a> {
+    timeline: &'a Timeline,
+    start: i64,
+    end: i64,
+    match_pieces: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleResult {
+    pub rule_id: String,
+    pub title: String,
+    severity: Severity,
+    pub verdict: Verdict,
+    pub detail: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Report {
+    pub log_path: PathBuf,
+    pub ruleset_name: String,
+    pub event: Option<String>,
+    pub match_number: Option<String>,
+    pub enabled_s: Option<f64>,
+    leftover: usize,
+    hoots: Vec<HootFile>,
+    pub results: Vec<RuleResult>,
+}
+
+impl Report {
+    pub fn red(&self) -> bool {
+        self.results.iter().any(|r| r.verdict == Verdict::Fail)
+    }
+
+    pub fn failures(&self) -> Vec<&RuleResult> {
+        self.results
+            .iter()
+            .filter(|r| r.verdict == Verdict::Fail)
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedReport {
+    pub kind: String,
+    pub verdict: String,
+    pub event: Option<String>,
+    pub match_number: Option<String>,
+    pub utility_mode: Option<String>,
+    pub failures: Vec<SavedFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedFailure {
+    pub title: String,
+    pub detail: String,
+    pub note: Option<String>,
+}
+
+impl SavedReport {
+    pub fn from_eval(kind: ReportKind, report: &Report, utility_mode: Option<String>) -> Self {
+        Self {
+            kind: match kind {
+                ReportKind::Prematch => "prematch".into(),
+                ReportKind::Postmatch => "postmatch".into(),
+            },
+            verdict: if report.red() { "red".into() } else { "green".into() },
+            event: report.event.clone(),
+            match_number: report.match_number.clone(),
+            utility_mode,
+            failures: report
+                .failures()
+                .into_iter()
+                .map(|f| SavedFailure {
+                    title: f.title.clone(),
+                    detail: f.detail.clone(),
+                    note: f.note.clone(),
+                })
+                .collect(),
+            eval_ms: None,
+        }
+    }
+
+    pub fn is_red(&self) -> bool {
+        self.verdict == "red"
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let text = serde_json::to_string_pretty(self)?;
+        fs::write(path, text).map_err(|e| format!("writing {}: {e}", path.display()).into())
+    }
+}
+
+pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Report> {
+    let needs_timeline = ruleset
+        .rules
+        .iter()
+        .any(|r| matches!(r.check, CheckKind::Reboot | CheckKind::SourceGap));
+    let tl = if needs_timeline {
+        path.parent().map(timeline::scan_dir_readonly)
+    } else {
+        None
+    };
+    let span = tl.as_ref().and_then(|t| t.file_span(path));
+    let tl_ctx = match (&tl, span) {
+        (Some(timeline), Some((start, end))) => Some(TimelineEvalCtx {
+            timeline,
+            start,
+            end,
+            match_pieces: 1,
+        }),
+        _ => None,
+    };
+    evaluate_log_filtered(path, ruleset, names, None, None, tl_ctx.as_ref())
+}
+
+fn evaluate_log_filtered(
+    path: &Path,
+    ruleset: &Ruleset,
+    names: &Names,
+    kind: Option<ReportKind>,
+    range: Option<&[(u64, u64)]>,
+    tl_ctx: Option<&TimelineEvalCtx<'_>>,
+) -> Result<Report> {
+    let mut wanted = HashSet::new();
+    wanted.insert(UTILITY_MODE_FIELD.into());
+    wanted.insert(FMS_ATTACHED_FIELD.into());
+    if let Some(f) = &ruleset.enabled_field {
+        wanted.insert(f.clone());
+    }
+    if let Some(f) = &ruleset.header.event {
+        wanted.insert(f.clone());
+    }
+    if let Some(f) = ruleset.header.match_field() {
+        wanted.insert(f.to_string());
+    }
+    for rule in &ruleset.rules {
+        if let Some(k) = kind {
+            if !rule.applies.runs(k) {
+                continue;
+            }
+        }
+        for f in rule.field_names() {
+            wanted.insert(f.to_string());
+        }
+        if rule.check == CheckKind::PathResistance {
+            wanted.insert("/PowerDistribution/Voltage".into());
+            wanted.insert("/RealOutputs/PDH/Voltage".into());
+            wanted.insert("/SystemStats/BatteryVoltage".into());
+        }
+    }
+
+    let log = read_wpilog(path, &wanted)?;
+    let enabled = ruleset
+        .enabled_field
+        .as_ref()
+        .and_then(|f| log.series.get(f))
+        .map(|s| true_intervals(s))
+        .unwrap_or_default();
+    let display_windows = match range {
+        Some(r) if !enabled.is_empty() => intersect_intervals(&enabled, r),
+        Some(r) => r.to_vec(),
+        None => enabled.clone(),
+    };
+    let enabled_s = if display_windows.is_empty() {
+        None
+    } else {
+        Some(
+            display_windows
+                .iter()
+                .map(|(a, b)| us_to_s(b.saturating_sub(*a)))
+                .sum(),
+        )
+    };
+
+    let event = last_text(&log, ruleset.header.event.as_deref());
+    let match_number = last_text(&log, ruleset.header.match_field());
+
+    let mut cache = EvalCache::default();
+    let mut results = Vec::new();
+    for rule in &ruleset.rules {
+        if let Some(k) = kind {
+            if !rule.applies.runs(k) {
+                continue;
+            }
+        }
+        results.push(eval_rule(
+            rule, ruleset, &log, &enabled, range, names, path, tl_ctx, &mut cache,
+        ));
+    }
+
+    Ok(Report {
+        log_path: path.to_path_buf(),
+        ruleset_name: ruleset.name.clone(),
+        event,
+        match_number,
+        enabled_s,
+        leftover: log.leftover,
+        hoots: sibling_hoots(path),
+        results,
+    })
+}
+
+pub fn rules_path_in_deploy(deploy: &Path) -> Option<PathBuf> {
+    for name in ["rules.yaml", "default.yaml"] {
+        let p = deploy.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn load_deploy(deploy: &Path) -> Result<(Ruleset, Names)> {
+    let rules_path = rules_path_in_deploy(deploy).ok_or_else(|| {
+        format!(
+            "no rules.yaml or default.yaml in Deploy Directory {}",
+            deploy.display()
+        )
+    })?;
+    let ruleset = load_ruleset(&rules_path)?;
+    let names = load_names(&rules_path, &ruleset)?;
+    Ok((ruleset, names))
+}
+
+fn any_true(log: &LogData, field: &str) -> bool {
+    log.series.get(field).is_some_and(Series::any_true)
+}
+
+fn utility_mode_name(log: &LogData) -> Option<String> {
+    let text = last_text(log, Some(UTILITY_MODE_FIELD))?;
+    let t = text.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+fn nonempty(value: &Option<String>) -> bool {
+    value.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+}
+
+fn detect_kind(
+    log: &LogData,
+    event: &Option<String>,
+    match_number: &Option<String>,
+) -> Option<ReportKind> {
+    let has_match = nonempty(match_number);
+    let fms = any_true(log, FMS_ATTACHED_FIELD);
+    // Older AdvantageKit logs may lack FMSAttached but still carry EventName + MatchNumber.
+    if has_match && (fms || nonempty(event)) {
+        return Some(ReportKind::Postmatch);
+    }
+    if utility_mode_name(log).is_some() {
+        return Some(ReportKind::Prematch);
+    }
+    None
+}
+
+pub fn maybe_write_session_reports(
+    session: &Path,
+    deploy: &Path,
+) -> Result<Option<(ReportKind, SavedReport)>> {
+    let logs = discover_wpilogs(session)?;
+    let Some(wpilog) = logs.first() else {
+        return Ok(None);
+    };
+    let (ruleset, names) = load_deploy(deploy)?;
+    let probe_log = {
+        let mut wanted = HashSet::new();
+        wanted.insert(UTILITY_MODE_FIELD.into());
+        wanted.insert(FMS_ATTACHED_FIELD.into());
+        if let Some(f) = &ruleset.header.event {
+            wanted.insert(f.clone());
+        }
+        if let Some(f) = ruleset.header.match_field() {
+            wanted.insert(f.to_string());
+        }
+        read_wpilog(wpilog, &wanted)?
+    };
+    let event = last_text(&probe_log, ruleset.header.event.as_deref());
+    let match_number = last_text(&probe_log, ruleset.header.match_field());
+    let kind = detect_kind(&probe_log, &event, &match_number);
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let dest = session.join(kind.file_name());
+    if dest.exists() {
+        if let Some(saved) = SavedReport::load(&dest) {
+            return Ok(Some((kind, saved)));
+        }
+    }
+    let tl = timeline::scan_dir_readonly(session);
+    let tl_ctx = tl.file_span(wpilog).map(|(start, end)| TimelineEvalCtx {
+        timeline: &tl,
+        start,
+        end,
+        match_pieces: 1,
+    });
+    let report = evaluate_log_filtered(wpilog, &ruleset, &names, Some(kind), None, tl_ctx.as_ref())?;
+    let saved = SavedReport::from_eval(kind, &report, utility_mode_name(&probe_log));
+    if let Err(err) = saved.write(&dest) {
+        eprintln!("could not write {}: {err}", dest.display());
+    }
+    Ok(Some((kind, saved)))
+}
+
+pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<()> {
+    let (ruleset, names) = load_deploy(deploy)?;
+    let mut timeline = timeline::rebuild(day)?;
+    let logs = discover_wpilogs(day)?;
+    let mut matches: Vec<FoundMatch> = Vec::new();
+    let mut prematches: Vec<FoundPrematch> = Vec::new();
+    for wpilog in &logs {
+        let mut wanted = HashSet::new();
+        wanted.insert(UTILITY_MODE_FIELD.into());
+        wanted.insert(FMS_ATTACHED_FIELD.into());
+        if let Some(f) = &ruleset.header.event {
+            wanted.insert(f.clone());
+        }
+        if let Some(f) = ruleset.header.match_field() {
+            wanted.insert(f.to_string());
+        }
+        if let Some(f) = &ruleset.enabled_field {
+            wanted.insert(f.clone());
+        }
+        let log = read_wpilog(wpilog, &wanted)?;
+        for span in match_spans(&log, &ruleset) {
+            if let Some(existing) = matches.iter_mut().find(|m| {
+                m.match_number == span.match_number && m.event == span.event
+            }) {
+                existing.pieces.push((wpilog.clone(), span.start_us, span.end_us));
+            } else {
+                matches.push(FoundMatch {
+                    event: span.event,
+                    match_number: span.match_number,
+                    pieces: vec![(wpilog.clone(), span.start_us, span.end_us)],
+                });
+            }
+        }
+        if let Some(pre) = prematch_span(&log) {
+            prematches.push(FoundPrematch {
+                mode: pre.2,
+                start_us: pre.0,
+                end_us: pre.1,
+                wpilog: wpilog.clone(),
+            });
+        }
+    }
+
+    for found in matches {
+        let file = report_file_name(
+            ReportKind::Postmatch,
+            found.event.as_deref(),
+            Some(&found.match_number),
+            None,
+        );
+        let dest = day.join(&file);
+        if dest.exists() {
+            continue;
+        }
+        let started = Instant::now();
+        let (unix_start, unix_end) = report_unix_range(&timeline, &found.pieces);
+        let tl_ctx = unix_end.map(|end| TimelineEvalCtx {
+            timeline: &timeline,
+            start: unix_start,
+            end,
+            match_pieces: found.pieces.len(),
+        });
+        let mut merged: Option<Report> = None;
+        for (wpilog, start, end) in &found.pieces {
+            let range = [(*start, *end)];
+            let mut report = evaluate_log_filtered(
+                wpilog,
+                &ruleset,
+                &names,
+                Some(ReportKind::Postmatch),
+                Some(&range),
+                tl_ctx.as_ref(),
+            )?;
+            report.event = found.event.clone();
+            report.match_number = Some(found.match_number.clone());
+            merged = Some(match merged {
+                Some(prev) => merge_eval(prev, report),
+                None => report,
+            });
+        }
+        let Some(report) = merged else {
+            continue;
+        };
+        let mut saved = SavedReport::from_eval(ReportKind::Postmatch, &report, None);
+        saved.eval_ms = Some(started.elapsed().as_millis() as u64);
+        saved.write(&dest)?;
+        timeline.upsert_report(TimelineReport {
+            file,
+            kind: "postmatch".into(),
+            event: found.event,
+            match_number: Some(found.match_number),
+            start: unix_start,
+            end: unix_end,
+        });
+    }
+
+    for found in prematches {
+        let file = report_file_name(
+            ReportKind::Prematch,
+            None,
+            None,
+            Some(&found.mode),
+        );
+        let dest = day.join(&file);
+        if dest.exists() {
+            continue;
+        }
+        let started = Instant::now();
+        let pieces = [(found.wpilog.clone(), found.start_us, found.end_us)];
+        let (unix_start, unix_end) = report_unix_range(&timeline, &pieces);
+        let tl_ctx = unix_end.map(|end| TimelineEvalCtx {
+            timeline: &timeline,
+            start: unix_start,
+            end,
+            match_pieces: 1,
+        });
+        let range = [(found.start_us, found.end_us)];
+        let report = evaluate_log_filtered(
+            &found.wpilog,
+            &ruleset,
+            &names,
+            Some(ReportKind::Prematch),
+            Some(&range),
+            tl_ctx.as_ref(),
+        )?;
+        let mut saved = SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
+        saved.eval_ms = Some(started.elapsed().as_millis() as u64);
+        saved.write(&dest)?;
+        timeline.upsert_report(TimelineReport {
+            file,
+            kind: "prematch".into(),
+            event: None,
+            match_number: None,
+            start: unix_start,
+            end: unix_end,
+        });
+    }
+
+    timeline.save(day)?;
+    Ok(())
+}
+
+fn report_unix_range(timeline: &Timeline, pieces: &[(PathBuf, u64, u64)]) -> (i64, Option<i64>) {
+    let mut start = i64::MAX;
+    let mut end = i64::MIN;
+    let mut any = false;
+    for (wpilog, t0, t1) in pieces {
+        let file_start = timeline
+            .file_start(wpilog)
+            .or_else(|| {
+                wpilog
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(timeline::parse_stamp)
+            })
+            .unwrap_or(0);
+        if let Some((a, b)) = timeline::map_range(wpilog, file_start, *t0, *t1) {
+            any = true;
+            start = start.min(a);
+            end = end.max(b);
+        }
+    }
+    if any {
+        (start, Some(end))
+    } else {
+        (0, None)
+    }
+}
+
+struct FoundMatch {
+    event: Option<String>,
+    match_number: String,
+    pieces: Vec<(PathBuf, u64, u64)>,
+}
+
+struct FoundPrematch {
+    mode: String,
+    start_us: u64,
+    end_us: u64,
+    wpilog: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct MatchSpan {
+    event: Option<String>,
+    match_number: String,
+    start_us: u64,
+    end_us: u64,
+}
+
+fn report_file_name(
+    kind: ReportKind,
+    event: Option<&str>,
+    match_number: Option<&str>,
+    utility: Option<&str>,
+) -> String {
+    let prefix = match kind {
+        ReportKind::Prematch => "prematch",
+        ReportKind::Postmatch => "postmatch",
+    };
+    let mut parts = vec![prefix.to_string()];
+    if let Some(e) = event {
+        let s = sanitize_label(e);
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    if let Some(n) = match_number {
+        let s = sanitize_label(n);
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    if let Some(u) = utility {
+        let s = sanitize_label(u);
+        if !s.is_empty() {
+            parts.push(s);
+        }
+    }
+    format!("{}.json", parts.join("-"))
+}
+
+fn sanitize_label(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+fn merge_eval(mut a: Report, b: Report) -> Report {
+    let mut by_id: HashMap<String, RuleResult> = HashMap::new();
+    for result in a.results.into_iter().chain(b.results) {
+        match by_id.get(&result.rule_id) {
+            None => {
+                by_id.insert(result.rule_id.clone(), result);
+            }
+            Some(prev) => {
+                let keep = match (prev.verdict, result.verdict) {
+                    (Verdict::Fail, _) => prev.clone(),
+                    (_, Verdict::Fail) => result,
+                    (Verdict::Pass, _) => prev.clone(),
+                    _ => result,
+                };
+                by_id.insert(keep.rule_id.clone(), keep);
+            }
+        }
+    }
+    a.results = by_id.into_values().collect();
+    a.leftover += b.leftover;
+    a.hoots.extend(b.hoots);
+    if a.enabled_s.is_none() {
+        a.enabled_s = b.enabled_s;
+    } else if let (Some(x), Some(y)) = (a.enabled_s, b.enabled_s) {
+        a.enabled_s = Some(x + y);
+    }
+    a
+}
+
+fn match_spans(log: &LogData, ruleset: &Ruleset) -> Vec<MatchSpan> {
+    let Some(match_field) = ruleset.header.match_field() else {
+        return Vec::new();
+    };
+    let numbers = log.series.get(match_field);
+    let events = ruleset
+        .header
+        .event
+        .as_deref()
+        .and_then(|f| log.series.get(f));
+    let fms = log.series.get(FMS_ATTACHED_FIELD);
+    if let Some(fms) = fms {
+        return spans_from_held(Some(fms), numbers, events, true);
+    }
+    if nonempty(&last_text(log, ruleset.header.event.as_deref()))
+        && nonempty(&last_text(log, Some(match_field)))
+    {
+        return spans_from_held(None, numbers, events, false);
+    }
+    Vec::new()
+}
+
+fn prematch_span(log: &LogData) -> Option<(u64, u64, String)> {
+    let series = log.series.get(UTILITY_MODE_FIELD)?;
+    if series.is_empty() {
+        return None;
+    }
+    let mut start: Option<(u64, String)> = None;
+    let mut last_ts = series.ts_at(0);
+    for i in 0..series.len() {
+        let ts = series.ts_at(i);
+        last_ts = ts;
+        let text = series.text_at(i);
+        let active = !text.trim().is_empty()
+            && !text.eq_ignore_ascii_case("none")
+            && !text.eq_ignore_ascii_case("false");
+        match (&start, active) {
+            (None, true) => start = Some((ts, text)),
+            (Some(_), false) => break,
+            _ => {}
+        }
+    }
+    let (t0, mode) = start?;
+    Some((t0, last_ts.max(t0 + 1), mode))
+}
+
+fn spans_from_held(
+    fms: Option<&Series>,
+    numbers: Option<&Series>,
+    events: Option<&Series>,
+    require_fms: bool,
+) -> Vec<MatchSpan> {
+    let mut stamps = Vec::new();
+    if let Some(s) = fms {
+        stamps.extend((0..s.len()).map(|i| s.ts_at(i)));
+    }
+    if let Some(s) = numbers {
+        stamps.extend((0..s.len()).map(|i| s.ts_at(i)));
+    }
+    if let Some(s) = events {
+        stamps.extend((0..s.len()).map(|i| s.ts_at(i)));
+    }
+    stamps.sort_unstable();
+    stamps.dedup();
+    if stamps.is_empty() {
+        return Vec::new();
+    }
+
+    let mut fms_held = false;
+    let mut num_held = String::new();
+    let mut event_held = String::new();
+    let mut fi = 0;
+    let mut ni = 0;
+    let mut ei = 0;
+    let mut cur: Option<MatchSpan> = None;
+    let mut out = Vec::new();
+
+    for ts in &stamps {
+        let ts = *ts;
+        if let Some(s) = fms {
+            while fi < s.len() && s.ts_at(fi) <= ts {
+                fms_held = s.bool_at(fi) == Some(true);
+                fi += 1;
+            }
+        }
+        if let Some(s) = numbers {
+            while ni < s.len() && s.ts_at(ni) <= ts {
+                num_held = s.text_at(ni);
+                ni += 1;
+            }
+        }
+        if let Some(s) = events {
+            while ei < s.len() && s.ts_at(ei) <= ts {
+                event_held = s.text_at(ei);
+                ei += 1;
+            }
+        }
+        let num_ok = !num_held.trim().is_empty();
+        let active = num_ok && (!require_fms || fms_held);
+        let event = if event_held.trim().is_empty() {
+            None
+        } else {
+            Some(event_held.clone())
+        };
+        match (cur.as_mut(), active) {
+            (None, true) => {
+                cur = Some(MatchSpan {
+                    event,
+                    match_number: num_held.clone(),
+                    start_us: ts,
+                    end_us: ts,
+                });
+            }
+            (Some(span), true) if span.match_number != num_held || span.event != event => {
+                span.end_us = ts;
+                out.push(span.clone());
+                cur = Some(MatchSpan {
+                    event,
+                    match_number: num_held.clone(),
+                    start_us: ts,
+                    end_us: ts,
+                });
+            }
+            (Some(span), true) => span.end_us = ts,
+            (Some(span), false) => {
+                span.end_us = ts;
+                out.push(span.clone());
+                cur = None;
+            }
+            (None, false) => {}
+        }
+    }
+    if let Some(mut span) = cur {
+        if let Some(last) = stamps.last() {
+            span.end_us = span.end_us.max(*last);
+        }
+        if span.end_us == span.start_us {
+            span.end_us = span.start_us + 1;
+        }
+        out.push(span);
+    }
+    out
+}
+
+/// Load Reports from a folder, evaluating and writing the first one if missing.
+pub fn session_with_reports(dir: &Path, deploy: Option<&Path>) -> Result<SessionEntry> {
+    if is_day_folder(dir) {
+        if let Some(deploy) = deploy {
+            if deploy.is_dir() {
+                let _ = maybe_write_day_reports(dir, deploy);
+            }
+        }
+        if let Some(entry) = scan_day(dir).into_iter().find(|e| e.postmatch.is_some()) {
+            return Ok(entry);
+        }
+        if let Some(entry) = scan_day(dir).into_iter().next() {
+            return Ok(entry);
+        }
+    }
+    let mut entry = SessionEntry::from_dir(dir);
+    if entry.latest_report().is_some() {
+        return Ok(entry);
+    }
+    let Some(deploy) = deploy else {
+        return Ok(entry);
+    };
+    if !deploy.is_dir() {
+        return Ok(entry);
+    }
+    if let Some((kind, saved)) = maybe_write_session_reports(dir, deploy)? {
+        match kind {
+            ReportKind::Prematch => {
+                entry.kind = "Prematch".into();
+                entry.prematch = Some(saved);
+            }
+            ReportKind::Postmatch => {
+                entry.kind = "Match".into();
+                entry.postmatch = Some(saved);
+            }
+        }
+    }
+    Ok(entry)
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    pub path: PathBuf,
+    pub label: String,
+    pub kind: String,
+    pub prematch: Option<SavedReport>,
+    pub postmatch: Option<SavedReport>,
+}
+
+impl SessionEntry {
+    pub fn latest_report(&self) -> Option<&SavedReport> {
+        self.postmatch.as_ref().or(self.prematch.as_ref())
+    }
+
+    pub fn from_dir(path: &Path) -> Self {
+        let prematch = SavedReport::load(&path.join(PREMATCH_REPORT));
+        let postmatch = SavedReport::load(&path.join(POSTMATCH_REPORT));
+        let kind = if postmatch.is_some() {
+            "Match".into()
+        } else if prematch.is_some() {
+            "Prematch".into()
+        } else {
+            "Work".into()
+        };
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("session")
+            .to_string();
+        Self {
+            path: path.to_path_buf(),
+            label,
+            kind,
+            prematch,
+            postmatch,
+        }
+    }
+}
+
+pub fn latest_match(library: &Path) -> Option<SessionEntry> {
+    scan_library(library)
+        .into_iter()
+        .find(|s| s.postmatch.is_some())
+}
+
+pub fn scan_library(library: &Path) -> Vec<SessionEntry> {
+    let mut out = Vec::new();
+    let Ok(days) = fs::read_dir(library) else {
+        return out;
+    };
+    let mut days: Vec<_> = days.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    days.sort();
+    days.reverse();
+    for day in days {
+        let mut found = scan_day(&day);
+        if found.is_empty() {
+            found = scan_legacy_times(&day);
+        }
+        out.extend(found);
+    }
+    out
+}
+
+fn is_day_folder(dir: &Path) -> bool {
+    Timeline::path(dir).is_file()
+        || dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(timeline::is_day_name)
+}
+
+fn scan_day(day: &Path) -> Vec<SessionEntry> {
+    let mut out = Vec::new();
+    if let Some(tl) = Timeline::load(day) {
+        for report in tl.reports.iter().rev() {
+            if let Some(entry) = entry_from_report_file(day, &report.file) {
+                out.push(entry);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    let Ok(entries) = fs::read_dir(day) else {
+        return out;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    files.reverse();
+    for path in files {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(name.starts_with("prematch") || name.starts_with("postmatch")) || !name.ends_with(".json")
+        {
+            continue;
+        }
+        if let Some(entry) = entry_from_report_file(day, name) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn scan_legacy_times(day: &Path) -> Vec<SessionEntry> {
+    let mut out = Vec::new();
+    let Ok(times) = fs::read_dir(day) else {
+        return out;
+    };
+    let mut times: Vec<_> = times.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    times.sort();
+    times.reverse();
+    let day_s = day.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    for time in times {
+        let time_s = time.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let mut entry = SessionEntry::from_dir(&time);
+        entry.label = format!("{day_s} {time_s}");
+        out.push(entry);
+    }
+    out
+}
+
+fn entry_from_report_file(day: &Path, file: &str) -> Option<SessionEntry> {
+    let saved = SavedReport::load(&day.join(file))?;
+    let kind = if saved.kind == "prematch" {
+        "Prematch"
+    } else {
+        "Match"
+    };
+    let label = match (&saved.event, &saved.match_number) {
+        (Some(e), Some(n)) => format!("{e} {n}"),
+        (None, Some(n)) => n.clone(),
+        (Some(e), None) => e.clone(),
+        (None, None) => saved
+            .utility_mode
+            .clone()
+            .unwrap_or_else(|| file.to_string()),
+    };
+    let mut entry = SessionEntry {
+        path: day.to_path_buf(),
+        label,
+        kind: kind.into(),
+        prematch: None,
+        postmatch: None,
+    };
+    if saved.kind == "prematch" {
+        entry.prematch = Some(saved);
+    } else {
+        entry.postmatch = Some(saved);
+    }
+    Some(entry)
+}
+
+fn is_hoot_power_key(name: &str) -> bool {
+    name == "RobotEnable"
+        || name == "/RobotEnable"
+        || (name.starts_with("Phoenix6/TalonFX-")
+            && (name.ends_with("/SupplyVoltage") || name.ends_with("/SupplyCurrent")))
+}
+
+fn parse_talon_can_id(key: &str) -> Option<u32> {
+    let rest = key.strip_prefix("Phoenix6/TalonFX-")?;
+    let (id_str, _) = rest.split_once('/')?;
+    id_str.parse().ok()
+}
+
+fn load_hoots_cached<'a>(
+    wpilog: &Path,
+    cache: &'a mut EvalCache,
+) -> std::result::Result<&'a [LoadedHoot], String> {
+    if cache.hoots.is_none() {
+        let loaded = (|| -> std::result::Result<Vec<LoadedHoot>, String> {
+            let owlet = find_owlet().ok_or_else(|| {
+                "owlet not found (PATH or %LOCALAPPDATA%\\PenguinQuality\\owlet.exe)".to_string()
+            })?;
+            let hoots = sibling_hoots(wpilog);
+            if hoots.is_empty() {
+                return Err("no .hoot files in match folder".into());
+            }
+            let mut out = Vec::new();
+            for hoot in &hoots {
+                let converted = convert_hoot(&owlet, &hoot.path)
+                    .map_err(|err| format!("converting {}: {err}", hoot.file_name))?;
+                let log = read_wpilog_with(&converted, is_hoot_power_key)
+                    .map_err(|err| format!("reading converted {}: {err}", hoot.file_name))?;
+                out.push(LoadedHoot {
+                    bus: hoot.bus.clone(),
+                    series: log.series,
+                });
+            }
+            Ok(out)
+        })();
+        cache.hoots = Some(loaded);
+    }
+    match cache.hoots.as_ref().unwrap() {
+        Ok(v) => Ok(v.as_slice()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn eval_path_resistance(
+    rule: &Rule,
+    names: &Names,
+    akit: &LogData,
+    enabled: &[(u64, u64)],
+    wpilog: &Path,
+    scoped: bool,
+    cache: &mut EvalCache,
+) -> RuleResult {
+    let pdh = rule
+        .field
+        .as_deref()
+        .and_then(|f| akit.series.get(f))
+        .or_else(|| akit.series.get("/PowerDistribution/Voltage"))
+        .or_else(|| akit.series.get("/RealOutputs/PDH/Voltage"))
+        .or_else(|| akit.series.get("/SystemStats/BatteryVoltage"))
+        .map(Series::as_numeric_cow)
+        .unwrap_or_else(|| Cow::Borrowed(&[]));
+    if pdh.is_empty() {
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            "missing PDH/battery voltage in akit log".into(),
+        );
+    }
+
+    let min_amps = rule.min_amps.unwrap_or(20.0);
+    let min_drop = rule.min_drop_volts.unwrap_or(0.2);
+    let max_cv = rule.max_current_cv.unwrap_or(0.2);
+    let window_us = rule.window_ms.unwrap_or(200).saturating_mul(1000);
+    let key = PathResKey {
+        min_amps: min_amps.to_bits(),
+        min_drop: min_drop.to_bits(),
+        max_cv: max_cv.to_bits(),
+        window_us,
+        scoped,
+    };
+
+    if !cache.path_res.contains_key(&key) {
+        let hoots = match load_hoots_cached(wpilog, cache) {
+            Ok(h) => h,
+            Err(msg) => return finish_rule(rule, Verdict::Skip, msg),
+        };
+        let multi_bus = hoots.len() > 1;
+        let mut measured: Vec<PathResEntry> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut seen_can_bus: HashSet<(u32, String)> = HashSet::new();
+
+        for hoot in hoots {
+            let hoot_enabled = hoot
+                .series
+                .get("RobotEnable")
+                .or_else(|| hoot.series.get("/RobotEnable"))
+                .map(|s| true_intervals(s))
+                .unwrap_or_default();
+            let offset = enable_offset(enabled, &hoot_enabled);
+
+            // Discover all TalonFX CAN IDs present in this hoot file (even if absent from Names File).
+            let mut ids: Vec<u32> = hoot
+                .series
+                .keys()
+                .filter_map(|k| parse_talon_can_id(k))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+
+            for id in ids {
+                if !seen_can_bus.insert((id, hoot.bus.clone())) {
+                    continue;
+                }
+                let label = names
+                    .can_device(id, &hoot.bus)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| {
+                        if multi_bus {
+                            format!("{} TalonFX-{id}", hoot.bus)
+                        } else {
+                            format!("TalonFX-{id}")
+                        }
+                    });
+                let v_key = format!("Phoenix6/TalonFX-{id}/SupplyVoltage");
+                let i_key = format!("Phoenix6/TalonFX-{id}/SupplyCurrent");
+                let Some(volts) = hoot.series.get(&v_key).map(Series::as_numeric_cow) else {
+                    skipped.push(label);
+                    continue;
+                };
+                let Some(amps) = hoot.series.get(&i_key).map(Series::as_numeric_cow) else {
+                    skipped.push(label);
+                    continue;
+                };
+                match estimate_resistance(
+                    &amps, &volts, &pdh, offset, window_us, min_amps, min_drop, max_cv,
+                ) {
+                    Some((r, n)) => measured.push(PathResEntry {
+                        name: label,
+                        can: id,
+                        bus: hoot.bus.clone(),
+                        ohms: r,
+                        windows: n,
+                    }),
+                    None => skipped.push(format!("{label} no steady current")),
+                }
+            }
+        }
+        measured.sort_by(|a, b| {
+            b.ohms
+                .partial_cmp(&a.ohms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        cache.path_res.insert(key.clone(), (measured, skipped));
+    }
+
+    let (measured, skipped) = cache.path_res.get(&key).unwrap();
+    if measured.is_empty() {
+        let extra = if skipped.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", skipped.join(", "))
+        };
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            format!("no resistance windows{extra}"),
+        );
+    }
+
+    let mut failed: Vec<&PathResEntry> = Vec::new();
+    if rule.expr.is_some() {
+        for entry in measured {
+            match eval_cel_with(rule, |ctx, vars| {
+                if vars & VAR_VALUE != 0 {
+                    ctx.add_variable_from_value("value", entry.ohms);
+                }
+                if vars & VAR_OHMS != 0 {
+                    ctx.add_variable_from_value("ohms", entry.ohms);
+                }
+                if vars & VAR_MOHMS != 0 {
+                    ctx.add_variable_from_value("mohms", entry.ohms * 1000.0);
+                }
+                if vars & VAR_WINDOWS != 0 {
+                    ctx.add_variable_from_value("windows", entry.windows as i64);
+                }
+                if vars & VAR_NAME != 0 {
+                    ctx.add_variable_from_value("name", entry.name.clone());
+                }
+                if vars & VAR_DEVICE != 0 {
+                    ctx.add_variable_from_value("device", entry.name.clone());
+                }
+                if vars & VAR_CAN != 0 {
+                    ctx.add_variable_from_value("can", entry.can as i64);
+                }
+                if vars & VAR_BUS != 0 {
+                    ctx.add_variable_from_value("bus", entry.bus.clone());
+                }
+            }) {
+                Ok(true) => {}
+                Ok(false) => failed.push(entry),
+                Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+            }
+        }
+    } else {
+        let threshold = rule.value.unwrap_or(0.05);
+        let op = rule.op.unwrap_or(Op::Lte);
+        for entry in measured {
+            if !compare(entry.ohms, op, threshold) {
+                failed.push(entry);
+            }
+        }
+    }
+
+    if failed.is_empty() {
+        finish_rule(
+            rule,
+            Verdict::Pass,
+            format!("{} paths ok", measured.len()),
+        )
+    } else {
+        let detail = failed
+            .iter()
+            .map(|e| format!("{} {:.0} mΩ (n={})", e.name, e.ohms * 1000.0, e.windows))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if let Some(expr) = &rule.expr {
+            format!("(expr: {expr})")
+        } else {
+            let threshold = rule.value.unwrap_or(0.05);
+            let op = rule.op.unwrap_or(Op::Lte);
+            format!("(need {} {:.0} mΩ)", op_label(op), threshold * 1000.0)
+        };
+        finish_rule(rule, Verdict::Fail, format!("{detail} {suffix}"))
+    }
+}
+
+fn enable_offset(akit: &[(u64, u64)], hoot: &[(u64, u64)]) -> i64 {
+    match (akit.first(), hoot.first()) {
+        (Some((a, _)), Some((h, _))) => *a as i64 - *h as i64,
+        _ => 0,
+    }
+}
+
+fn estimate_resistance(
+    amps: &[(u64, f64)],
+    volts: &[(u64, f64)],
+    pdh: &[(u64, f64)],
+    offset: i64,
+    window_us: u64,
+    min_amps: f64,
+    min_drop: f64,
+    max_cv: f64,
+) -> Option<(f64, usize)> {
+    let mut aligned = Vec::new();
+    let mut vi = 0usize;
+    let mut pi = 0usize;
+    for &(ts, i) in amps {
+        if i < min_amps {
+            continue;
+        }
+        while vi < volts.len() && volts[vi].0 <= ts {
+            vi += 1;
+        }
+        if vi == 0 {
+            continue;
+        }
+        let vs = volts[vi - 1].1;
+        let akit_t = ts.saturating_add_signed(offset);
+        while pi < pdh.len() && pdh[pi].0 <= akit_t {
+            pi += 1;
+        }
+        if pi == 0 {
+            continue;
+        }
+        let vp = pdh[pi - 1].1;
+        if vp < 8.0 {
+            continue;
+        }
+        aligned.push((ts, i, vs, vp));
+    }
+    if aligned.len() < 4 {
+        return None;
+    }
+
+    // Running sums make the sliding window O(N) instead of O(N * W).
+    let mut rs = Vec::new();
+    let mut i0 = 0usize;
+    let mut sum_i = 0.0f64;
+    let mut sum_i2 = 0.0f64;
+    let mut sum_drop = 0.0f64;
+    for i1 in 0..aligned.len() {
+        let (t1, cur_i, cur_vs, cur_vp) = aligned[i1];
+        sum_i += cur_i;
+        sum_i2 += cur_i * cur_i;
+        sum_drop += cur_vp - cur_vs;
+        while t1.saturating_sub(aligned[i0].0) > window_us {
+            let (_, old_i, old_vs, old_vp) = aligned[i0];
+            sum_i -= old_i;
+            sum_i2 -= old_i * old_i;
+            sum_drop -= old_vp - old_vs;
+            i0 += 1;
+        }
+        let n = i1 - i0 + 1;
+        if n < 4 {
+            continue;
+        }
+        let nf = n as f64;
+        let mean_i = sum_i / nf;
+        if mean_i < min_amps {
+            continue;
+        }
+        let var = (sum_i2 / nf - mean_i * mean_i).max(0.0);
+        if var.sqrt() / mean_i > max_cv {
+            continue;
+        }
+        let mean_drop = sum_drop / nf;
+        if mean_drop < min_drop {
+            continue;
+        }
+        rs.push(mean_drop / mean_i);
+    }
+    if rs.is_empty() {
+        return None;
+    }
+    rs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some((rs[rs.len() / 2], rs.len()))
+}
+
+fn find_owlet() -> Option<PathBuf> {
+    if let Ok(p) = env::var("PENGUIN_QUALITY_OWLET") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Ok(path) = env::var("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join("owlet.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let candidate = dir.join("owlet");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(base) = env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(base)
+            .join("PenguinQuality")
+            .join("owlet.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let local = PathBuf::from("owlet.exe");
+    if local.is_file() {
+        return Some(local);
+    }
+    None
+}
+
+fn convert_hoot(owlet: &Path, hoot: &Path) -> Result<PathBuf> {
+    let cache = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("PenguinQuality")
+        .join("hoot-cache");
+    fs::create_dir_all(&cache)?;
+    let stamp = hoot
+        .metadata()
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stem = hoot
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hoot");
+    let out = cache.join(format!("{stem}-{stamp}.wpilog"));
+    if out.is_file() {
+        return Ok(out);
+    }
+    eprintln!("converting {}...", hoot.file_name().unwrap_or_default().to_string_lossy());
+    let status = Command::new(owlet)
+        .arg(hoot)
+        .arg(&out)
+        .args(["-f", "wpilog", "--unlicensed", "--enable-only", "2"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("running owlet: {e}"))?;
+    if !status.success() && !out.is_file() {
+        return Err(format!("owlet failed on {}", hoot.display()).into());
+    }
+    if !out.is_file() {
+        return Err(format!("owlet produced no output for {}", hoot.display()).into());
+    }
+    Ok(out)
+}
+
+thread_local! {
+    static CEL_ROOT: cel::Context<'static, 'static> = cel::Context::default();
+}
+
+fn eval_cel_with<F>(rule: &Rule, bind: F) -> Result<bool>
+where
+    F: FnOnce(&mut cel::Context<'_, '_>, u32),
+{
+    let compiled_tmp;
+    let compiled = match &rule.compiled_expr {
+        Some(c) => c.as_ref(),
+        None => {
+            let src = rule.expr.as_deref().ok_or("missing expr")?;
+            compiled_tmp = CompiledExpr::compile(src)
+                .map_err(|e| format!("compiling expr '{}': {e}", src))?;
+            &compiled_tmp
+        }
+    };
+    CEL_ROOT.with(|root| {
+        let mut ctx = root.new_inner_scope();
+        bind(&mut ctx, compiled.vars);
+        match compiled.program.execute(&ctx) {
+            Ok(cel::Value::Bool(b)) => Ok(b),
+            Ok(other) => Err(format!(
+                "expr '{}' returned {:?}, expected bool",
+                rule.expr.as_deref().unwrap_or(""),
+                other
+            )
+            .into()),
+            Err(err) => Err(format!(
+                "expr '{}': {err}",
+                rule.expr.as_deref().unwrap_or("")
+            )
+            .into()),
+        }
+    })
+}
+
+fn eval_reboot(
+    rule: &Rule,
+    tl_ctx: Option<&TimelineEvalCtx<'_>>,
+    cache: &mut EvalCache,
+) -> RuleResult {
+    let Some(tl) = tl_ctx else {
+        return finish_rule(rule, Verdict::Skip, "no Timeline window for reboot check".into());
+    };
+    let stats = cache
+        .reboot
+        .get_or_insert_with(|| tl.timeline.reboot_stats(tl.match_pieces, tl.start, tl.end))
+        .clone();
+
+    let ok = if rule.expr.is_some() {
+        match eval_cel_with(rule, |ctx, vars| {
+            if vars & VAR_VALUE != 0 {
+                ctx.add_variable_from_value("value", stats.reboots as f64);
+            }
+            if vars & VAR_REBOOTS != 0 {
+                ctx.add_variable_from_value("reboots", stats.reboots as i64);
+            }
+            if vars & VAR_SESSIONS != 0 {
+                ctx.add_variable_from_value("sessions", stats.sessions as i64);
+            }
+            if vars & VAR_GAP_S != 0 {
+                ctx.add_variable_from_value("gap_s", stats.gap_s);
+            }
+            if vars & VAR_MAX_GAP_S != 0 {
+                ctx.add_variable_from_value("max_gap_s", stats.max_gap_s);
+            }
+            if vars & VAR_OK != 0 {
+                ctx.add_variable_from_value("ok", stats.reboots == 0 && stats.gap_s == 0.0);
+            }
+        }) {
+            Ok(b) => b,
+            Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+        }
+    } else if let (Some(op), Some(threshold)) = (rule.op, rule.value) {
+        compare(stats.reboots as f64, op, threshold)
+    } else {
+        stats.reboots == 0
+    };
+
+    if ok {
+        finish_rule(
+            rule,
+            Verdict::Pass,
+            format!("{} session(s), no reboot", stats.sessions),
+        )
+    } else {
+        let mut detail = if stats.reboots > 0 {
+            if stats.gap_s > 0.0 {
+                format!(
+                    "{} reboot(s) ({} sessions, {:.1}s gap)",
+                    stats.reboots, stats.sessions, stats.gap_s
+                )
+            } else {
+                format!("{} reboot(s) ({} sessions)", stats.reboots, stats.sessions)
+            }
+        } else {
+            format!(
+                "robot log gap {:.1}s (max {:.1}s)",
+                stats.gap_s, stats.max_gap_s
+            )
+        };
+        if let Some(expr) = &rule.expr {
+            detail.push_str(&format!(" (expr: {expr})"));
+        }
+        finish_rule(rule, Verdict::Fail, detail)
+    }
+}
+
+fn eval_source_gap(
+    rule: &Rule,
+    tl_ctx: Option<&TimelineEvalCtx<'_>>,
+    cache: &mut EvalCache,
+) -> RuleResult {
+    let sources = rule.source_names();
+    if sources.is_empty() {
+        return finish_rule(rule, Verdict::Skip, "rule has no source".into());
+    }
+    let Some(tl) = tl_ctx else {
+        return finish_rule(rule, Verdict::Skip, "no Timeline window for Gap check".into());
+    };
+
+    let mut passed_labels = Vec::new();
+    let mut failed_labels = Vec::new();
+    for raw_source in sources {
+        let norm = timeline::normalize_source(raw_source);
+        let cov = cache
+            .source_cov
+            .entry(norm.clone())
+            .or_insert_with(|| tl.timeline.source_coverage(&norm, tl.start, tl.end))
+            .clone();
+
+        let ok = if rule.expr.is_some() {
+            match eval_cel_with(rule, |ctx, vars| {
+                if vars & VAR_VALUE != 0 {
+                    ctx.add_variable_from_value("value", cov.gap_s);
+                }
+                if vars & VAR_SOURCE != 0 {
+                    ctx.add_variable_from_value("source", cov.source.clone());
+                }
+                if vars & VAR_MISSING != 0 {
+                    ctx.add_variable_from_value("missing", cov.missing);
+                }
+                if vars & VAR_GAP_S != 0 {
+                    ctx.add_variable_from_value("gap_s", cov.gap_s);
+                }
+                if vars & VAR_MAX_GAP_S != 0 {
+                    ctx.add_variable_from_value("max_gap_s", cov.max_gap_s);
+                }
+                if vars & VAR_GAP_COUNT != 0 {
+                    ctx.add_variable_from_value("gap_count", cov.gap_count as i64);
+                }
+                if vars & VAR_COVERED_S != 0 {
+                    ctx.add_variable_from_value("covered_s", cov.covered_s);
+                }
+                if vars & VAR_WINDOW_S != 0 {
+                    ctx.add_variable_from_value("window_s", cov.window_s);
+                }
+                if vars & VAR_FILES != 0 {
+                    ctx.add_variable_from_value("files", cov.files as i64);
+                }
+                if vars & VAR_OK != 0 {
+                    ctx.add_variable_from_value("ok", !cov.missing && cov.gap_s == 0.0);
+                }
+            }) {
+                Ok(b) => b,
+                Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+            }
+        } else if let (Some(op), Some(threshold)) = (rule.op, rule.value) {
+            !cov.missing && compare(cov.gap_s, op, threshold)
+        } else {
+            !cov.missing && cov.gap_s == 0.0
+        };
+
+        if ok {
+            passed_labels.push(raw_source.to_string());
+        } else if cov.missing {
+            failed_labels.push(format!("{raw_source} missing"));
+        } else {
+            failed_labels.push(format!(
+                "{raw_source} gap {:.1}s (max {:.1}s)",
+                cov.gap_s, cov.max_gap_s
+            ));
+        }
+    }
+
+    if failed_labels.is_empty() {
+        finish_rule(rule, Verdict::Pass, passed_labels.join(", "))
+    } else {
+        let mut detail = failed_labels.join(", ");
+        if let Some(expr) = &rule.expr {
+            detail.push_str(&format!(" (expr: {expr})"));
+        } else if let (Some(op), Some(threshold)) = (rule.op, rule.value) {
+            detail.push_str(&format!(
+                " (need {} {}s)",
+                op_label(op),
+                format_number(threshold)
+            ));
+        }
+        finish_rule(rule, Verdict::Fail, detail)
+    }
+}
+
+fn eval_rule(
+    rule: &Rule,
+    ruleset: &Ruleset,
+    log: &LogData,
+    enabled: &[(u64, u64)],
+    range: Option<&[(u64, u64)]>,
+    names: &Names,
+    wpilog: &Path,
+    tl_ctx: Option<&TimelineEvalCtx<'_>>,
+    cache: &mut EvalCache,
+) -> RuleResult {
+    match rule.check {
+        CheckKind::Reboot => return eval_reboot(rule, tl_ctx, cache),
+        CheckKind::SourceGap => return eval_source_gap(rule, tl_ctx, cache),
+        _ => {}
+    }
+    let windows = rule_windows(rule, ruleset, enabled, range);
+    let scoped = !windows.is_empty();
+    if rule.check == CheckKind::PathResistance {
+        return eval_path_resistance(rule, names, log, &windows, wpilog, scoped, cache);
+    }
+    let fields = rule.field_names();
+    if fields.is_empty() {
+        return finish_rule(rule, Verdict::Skip, "rule has no field".into());
+    }
+
+    let mut outcomes = Vec::new();
+    let mut missing = Vec::new();
+    for field in fields {
+        match log.series.get(field) {
+            None => missing.push(FieldOutcome {
+                field: field.to_string(),
+                ok: false,
+                status: FieldStatus::Missing,
+            }),
+            Some(samples) => {
+                match check_field_cached(rule, field, samples, &windows, scoped, names, cache) {
+                    Ok(o) => outcomes.push(o),
+                    Err(detail) => {
+                        return finish_rule(rule, Verdict::Skip, detail.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if !missing.is_empty() && outcomes.is_empty() {
+        let detail = format_outcomes(names, &missing);
+        let verdict = match rule.on_missing {
+            OnMissing::Skip => Verdict::Skip,
+            OnMissing::Fail => Verdict::Fail,
+        };
+        return finish_rule(rule, verdict, detail);
+    }
+
+    let failed: Vec<_> = outcomes.iter().filter(|o| !o.ok).cloned().collect();
+    if failed.is_empty() && (missing.is_empty() || rule.on_missing == OnMissing::Skip) {
+        finish_rule(rule, Verdict::Pass, format_outcomes(names, &outcomes))
+    } else {
+        let mut shown = failed;
+        if rule.on_missing == OnMissing::Fail {
+            shown.extend(missing);
+        }
+        finish_rule(rule, Verdict::Fail, format_outcomes(names, &shown))
+    }
+}
+
+fn format_outcomes(names: &Names, outcomes: &[FieldOutcome]) -> String {
+    outcomes
+        .iter()
+        .map(|o| format_outcome(names, o))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_outcome(names: &Names, outcome: &FieldOutcome) -> String {
+    let name = names.field(&outcome.field);
+    match &outcome.status {
+        FieldStatus::Missing => format!("{name} missing"),
+        FieldStatus::NoSamples => format!("{name} no samples"),
+        FieldStatus::Bool {
+            bad_s,
+            dropped,
+            expr,
+        } => {
+            if outcome.ok {
+                name
+            } else {
+                let base = if *dropped {
+                    format!("{name} down {bad_s:.2}s")
+                } else {
+                    format!("{name} true {bad_s:.2}s")
+                };
+                match expr {
+                    Some(e) => format!("{base} (expr: {e})"),
+                    None => base,
+                }
+            }
+        }
+        FieldStatus::Numeric {
+            stat,
+            measured,
+            op,
+            threshold,
+        } => format!(
+            "{name} {stat}={} (need {} {})",
+            format_number(*measured),
+            op_label(*op),
+            format_number(*threshold)
+        ),
+        FieldStatus::ExprNumeric {
+            stat,
+            measured,
+            expr,
+        } => format!(
+            "{name} {stat}={} (expr: {expr})",
+            format_number(*measured),
+        ),
+    }
+}
+
+fn finish_rule(rule: &Rule, verdict: Verdict, detail: String) -> RuleResult {
+    RuleResult {
+        rule_id: rule.id.clone(),
+        title: rule.title.clone(),
+        severity: rule.severity,
+        verdict,
+        detail,
+        note: rule.note.clone(),
+    }
+}
+
+fn compute_numeric_stats(series: &Series) -> Option<NumericStats> {
+    let nums = series.as_numeric_cow();
+    if nums.is_empty() {
+        return None;
+    }
+    let first = nums[0].1;
+    let last = nums[nums.len() - 1].1;
+    let mut min = first;
+    let mut max = first;
+    for &(_, n) in &nums[1..] {
+        if n < min {
+            min = n;
+        }
+        if n > max {
+            max = n;
+        }
+    }
+    Some(NumericStats {
+        count: nums.len(),
+        first,
+        last,
+        min,
+        max,
+        delta: last - first,
+    })
+}
+
+/// Zero-copy O(log N + K) numeric stats over hold-last-value scoped intervals.
+fn compute_numeric_stats_in_scope(
+    series: &Series,
+    intervals: &[(u64, u64)],
+) -> (Option<NumericStats>, bool) {
+    let nums = series.as_numeric_cow();
+    let any_sample = !series.is_empty();
+    if nums.is_empty() {
+        return (None, any_sample);
+    }
+    let mut count = 0usize;
+    let mut first = 0.0f64;
+    let mut last = 0.0f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut push = |n: f64| {
+        if count == 0 {
+            first = n;
+        }
+        last = n;
+        if n < min {
+            min = n;
+        }
+        if n > max {
+            max = n;
+        }
+        count += 1;
+    };
+
+    for &(start, end) in intervals {
+        let idx = nums.partition_point(|&(ts, _)| ts <= start);
+        let mut held = if idx > 0 { Some(nums[idx - 1].1) } else { None };
+        let mut last_ts = None;
+        if let Some(v) = held {
+            push(v);
+            last_ts = Some(start);
+        }
+        for &(ts, v) in &nums[idx..] {
+            if ts >= end {
+                break;
+            }
+            push(v);
+            held = Some(v);
+            last_ts = Some(ts);
+        }
+        if let Some(v) = held {
+            if last_ts != Some(end) {
+                push(v);
+            }
+        }
+    }
+
+    if count == 0 {
+        (None, false)
+    } else {
+        (
+            Some(NumericStats {
+                count,
+                first,
+                last,
+                min,
+                max,
+                delta: last - first,
+            }),
+            true,
+        )
+    }
+}
+
+fn compute_bool_stats(series: &Series) -> Option<BoolStats> {
+    if series.is_empty() {
+        return None;
+    }
+    let mut true_us = 0u64;
+    let mut false_us = 0u64;
+    match series {
+        Series::Bool(v) => {
+            for w in v.windows(2) {
+                let dt = w[1].0.saturating_sub(w[0].0);
+                if w[0].1 {
+                    true_us += dt;
+                } else {
+                    false_us += dt;
+                }
+            }
+        }
+        _ => {
+            for i in 1..series.len() {
+                let dt = series.ts_at(i).saturating_sub(series.ts_at(i - 1));
+                match series.bool_at(i - 1) {
+                    Some(true) => true_us += dt,
+                    Some(false) => false_us += dt,
+                    None => {}
+                }
+            }
+        }
+    }
+    Some(BoolStats {
+        count: series.len(),
+        true_s: us_to_s(true_us),
+        false_s: us_to_s(false_us),
+    })
+}
+
+/// Zero-copy O(log N + K) bool duration stats over hold-last-value scoped intervals.
+fn compute_bool_stats_in_scope(
+    series: &Series,
+    intervals: &[(u64, u64)],
+) -> Option<BoolStats> {
+    if series.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut true_us = 0u64;
+    let mut false_us = 0u64;
+
+    if let Series::Bool(v) = series {
+        for &(start, end) in intervals {
+            let mut prev: Option<(u64, bool)> = None;
+            let mut push = |ts: u64, b: bool| {
+                if let Some((pts, pb)) = prev {
+                    let dt = ts.saturating_sub(pts);
+                    if pb {
+                        true_us += dt;
+                    } else {
+                        false_us += dt;
+                    }
+                }
+                prev = Some((ts, b));
+                count += 1;
+            };
+            let idx = v.partition_point(|&(ts, _)| ts <= start);
+            let mut held = if idx > 0 { Some(v[idx - 1].1) } else { None };
+            let mut last_ts = None;
+            if let Some(b) = held {
+                push(start, b);
+                last_ts = Some(start);
+            }
+            for &(ts, b) in &v[idx..] {
+                if ts >= end {
+                    break;
+                }
+                push(ts, b);
+                held = Some(b);
+                last_ts = Some(ts);
+            }
+            if let Some(b) = held {
+                if last_ts != Some(end) {
+                    push(end, b);
+                }
+            }
+        }
+    } else {
+        for &(start, end) in intervals {
+            let mut prev: Option<(u64, Option<bool>)> = None;
+            let mut push = |ts: u64, b: Option<bool>| {
+                if let Some((pts, pb)) = prev {
+                    let dt = ts.saturating_sub(pts);
+                    match pb {
+                        Some(true) => true_us += dt,
+                        Some(false) => false_us += dt,
+                        None => {}
+                    }
+                }
+                prev = Some((ts, b));
+                count += 1;
+            };
+            let n = series.len();
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if series.ts_at(mid) <= start {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let idx = lo;
+            let mut held = if idx > 0 {
+                Some(series.bool_at(idx - 1))
+            } else {
+                None
+            };
+            let mut last_ts = None;
+            if let Some(b) = held {
+                push(start, b);
+                last_ts = Some(start);
+            }
+            for i in idx..n {
+                let ts = series.ts_at(i);
+                if ts >= end {
+                    break;
+                }
+                let b = series.bool_at(i);
+                push(ts, b);
+                held = Some(b);
+                last_ts = Some(ts);
+            }
+            if let Some(b) = held {
+                if last_ts != Some(end) {
+                    push(end, b);
+                }
+            }
+        }
+    }
+
+    if count == 0 {
+        None
+    } else {
+        Some(BoolStats {
+            count,
+            true_s: us_to_s(true_us),
+            false_s: us_to_s(false_us),
+        })
+    }
+}
+
+fn check_field_cached(
+    rule: &Rule,
+    field: &str,
+    raw_series: &Series,
+    windows: &[(u64, u64)],
+    scoped: bool,
+    names: &Names,
+    cache: &mut EvalCache,
+) -> Result<FieldOutcome> {
+    let key = (field.to_string(), scoped);
+    match rule.check {
+        CheckKind::NeverTrue | CheckKind::AlwaysTrue => {
+            let stats = *cache.bools.entry(key).or_insert_with(|| {
+                if scoped {
+                    compute_bool_stats_in_scope(raw_series, windows)
+                } else {
+                    compute_bool_stats(raw_series)
+                }
+            });
+            let Some(stats) = stats else {
+                return Ok(FieldOutcome {
+                    field: field.into(),
+                    ok: false,
+                    status: FieldStatus::NoSamples,
+                });
+            };
+            eval_bool_stats(rule, field, stats, names)
+        }
+        CheckKind::Min | CheckKind::Max | CheckKind::Last | CheckKind::Delta => {
+            let mut any_sample = !raw_series.is_empty();
+            let stats = *cache.numeric.entry(key).or_insert_with(|| {
+                if scoped {
+                    let (st, any) = compute_numeric_stats_in_scope(raw_series, windows);
+                    any_sample = any;
+                    st
+                } else {
+                    compute_numeric_stats(raw_series)
+                }
+            });
+            let Some(stats) = stats else {
+                if !any_sample {
+                    return Ok(FieldOutcome {
+                        field: field.into(),
+                        ok: false,
+                        status: FieldStatus::NoSamples,
+                    });
+                }
+                return Err(format!("{field}: not numeric").into());
+            };
+            eval_numeric_stats(rule, field, stats, names)
+        }
+        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap => {
+            unreachable!("not a per-field check")
+        }
+    }
+}
+
+fn eval_bool_stats(
+    rule: &Rule,
+    field: &str,
+    stats: BoolStats,
+    names: &Names,
+) -> Result<FieldOutcome> {
+    let dropped = rule.check == CheckKind::AlwaysTrue;
+    let bad_s = if dropped { stats.false_s } else { stats.true_s };
+    let default_ok = bad_s == 0.0;
+    let ok = if rule.expr.is_some() {
+        eval_cel_with(rule, |ctx, vars| {
+            if vars & VAR_BAD_S != 0 {
+                ctx.add_variable_from_value("bad_s", bad_s);
+            }
+            if vars & VAR_TRUE_S != 0 {
+                ctx.add_variable_from_value("true_s", stats.true_s);
+            }
+            if vars & VAR_FALSE_S != 0 {
+                ctx.add_variable_from_value("false_s", stats.false_s);
+            }
+            if vars & VAR_OK != 0 {
+                ctx.add_variable_from_value("ok", default_ok);
+            }
+            if vars & VAR_COUNT != 0 {
+                ctx.add_variable_from_value("count", stats.count as i64);
+            }
+            if vars & VAR_FIELD != 0 {
+                ctx.add_variable_from_value("field", field.to_string());
+            }
+            if vars & VAR_NAME != 0 {
+                ctx.add_variable_from_value("name", names.field(field));
+            }
+        })?
+    } else {
+        default_ok
+    };
+    Ok(FieldOutcome {
+        field: field.into(),
+        ok,
+        status: FieldStatus::Bool {
+            bad_s,
+            dropped,
+            expr: rule.expr.clone(),
+        },
+    })
+}
+
+fn eval_numeric_stats(
+    rule: &Rule,
+    field: &str,
+    stats: NumericStats,
+    names: &Names,
+) -> Result<FieldOutcome> {
+    let measured = match rule.check {
+        CheckKind::Min => stats.min,
+        CheckKind::Max => stats.max,
+        CheckKind::Last => stats.last,
+        CheckKind::Delta => stats.delta,
+        _ => unreachable!(),
+    };
+    if let Some(expr) = &rule.expr {
+        let ok = eval_cel_with(rule, |ctx, vars| {
+            if vars & VAR_VALUE != 0 {
+                ctx.add_variable_from_value("value", measured);
+            }
+            if vars & VAR_MIN != 0 {
+                ctx.add_variable_from_value("min", stats.min);
+            }
+            if vars & VAR_MAX != 0 {
+                ctx.add_variable_from_value("max", stats.max);
+            }
+            if vars & VAR_LAST != 0 {
+                ctx.add_variable_from_value("last", stats.last);
+            }
+            if vars & VAR_FIRST != 0 {
+                ctx.add_variable_from_value("first", stats.first);
+            }
+            if vars & VAR_DELTA != 0 {
+                ctx.add_variable_from_value("delta", stats.delta);
+            }
+            if vars & VAR_COUNT != 0 {
+                ctx.add_variable_from_value("count", stats.count as i64);
+            }
+            if vars & VAR_FIELD != 0 {
+                ctx.add_variable_from_value("field", field.to_string());
+            }
+            if vars & VAR_NAME != 0 {
+                ctx.add_variable_from_value("name", names.field(field));
+            }
+        })?;
+        return Ok(FieldOutcome {
+            field: field.into(),
+            ok,
+            status: FieldStatus::ExprNumeric {
+                stat: check_label(rule.check),
+                measured,
+                expr: expr.clone(),
+            },
+        });
+    }
+    let threshold = rule.value.ok_or("numeric check needs value:")?;
+    let op = rule.op.ok_or("numeric check needs op:")?;
+    let ok = compare(measured, op, threshold);
+    Ok(FieldOutcome {
+        field: field.into(),
+        ok,
+        status: FieldStatus::Numeric {
+            stat: check_label(rule.check),
+            measured,
+            op,
+            threshold,
+        },
+    })
+}
+
+#[cfg(test)]
+fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutcome> {
+    if series.is_empty() {
+        return Ok(FieldOutcome {
+            field: field.into(),
+            ok: false,
+            status: FieldStatus::NoSamples,
+        });
+    }
+    let names = Names::default();
+    match rule.check {
+        CheckKind::NeverTrue | CheckKind::AlwaysTrue => {
+            let stats = compute_bool_stats(series).unwrap();
+            eval_bool_stats(rule, field, stats, &names)
+        }
+        CheckKind::Min | CheckKind::Max | CheckKind::Last | CheckKind::Delta => {
+            let stats = compute_numeric_stats(series)
+                .ok_or_else(|| format!("{field}: not numeric"))?;
+            eval_numeric_stats(rule, field, stats, &names)
+        }
+        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap => {
+            unreachable!("not a per-field check")
+        }
+    }
+}
+
+fn compare(measured: f64, op: Op, threshold: f64) -> bool {
+    const EPS: f64 = 1e-9;
+    match op {
+        Op::Gte => measured + EPS >= threshold,
+        Op::Lte => measured <= threshold + EPS,
+        Op::Gt => measured > threshold,
+        Op::Lt => measured < threshold,
+        Op::Eq => (measured - threshold).abs() <= EPS,
+    }
+}
+
+fn check_label(check: CheckKind) -> &'static str {
+    match check {
+        CheckKind::Min => "min",
+        CheckKind::Max => "max",
+        CheckKind::Last => "last",
+        CheckKind::Delta => "delta",
+        CheckKind::NeverTrue
+        | CheckKind::AlwaysTrue
+        | CheckKind::PathResistance
+        | CheckKind::Reboot
+        | CheckKind::SourceGap => "",
+    }
+}
+
+fn op_label(op: Op) -> &'static str {
+    match op {
+        Op::Gte => ">=",
+        Op::Lte => "<=",
+        Op::Gt => ">",
+        Op::Lt => "<",
+        Op::Eq => "==",
+    }
+}
+
+fn last_text(log: &LogData, field: Option<&str>) -> Option<String> {
+    let field = field?;
+    log.series.get(field)?.last_text()
+}
+
+fn rule_windows(
+    rule: &Rule,
+    ruleset: &Ruleset,
+    enabled: &[(u64, u64)],
+    range: Option<&[(u64, u64)]>,
+) -> Vec<(u64, u64)> {
+    let scoped = rule.scoped(ruleset);
+    match (scoped, range) {
+        (true, None) => enabled.to_vec(),
+        (true, Some(r)) if enabled.is_empty() => r.to_vec(),
+        (true, Some(r)) => intersect_intervals(enabled, r),
+        (false, Some(r)) => r.to_vec(),
+        (false, None) => Vec::new(),
+    }
+}
+
+fn intersect_intervals(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(as_, ae) in a {
+        for &(bs, be) in b {
+            let start = as_.max(bs);
+            let end = ae.min(be);
+            if start < end {
+                out.push((start, end));
+            }
+        }
+    }
+    out
+}
+
+fn true_intervals(series: &Series) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut start: Option<u64> = None;
+    match series {
+        Series::Bool(v) => {
+            for &(ts, b) in v {
+                match (start, b) {
+                    (None, true) => start = Some(ts),
+                    (Some(s), false) => {
+                        out.push((s, ts));
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = start {
+                if let Some(&(last_ts, _)) = v.last() {
+                    out.push((s, last_ts));
+                }
+            }
+        }
+        _ => {
+            for i in 0..series.len() {
+                let Some(b) = series.bool_at(i) else {
+                    continue;
+                };
+                let ts = series.ts_at(i);
+                match (start, b) {
+                    (None, true) => start = Some(ts),
+                    (Some(s), false) => {
+                        out.push((s, ts));
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = start {
+                if !series.is_empty() {
+                    out.push((s, series.ts_at(series.len() - 1)));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn us_to_s(us: u64) -> f64 {
+    us as f64 / 1_000_000.0
+}
+
+fn format_number(n: f64) -> String {
+    if n.fract().abs() < 1e-9 {
+        format!("{n:.0}")
+    } else if n.abs() >= 10.0 {
+        format!("{n:.2}")
+    } else {
+        format!("{n:.3}")
+    }
+}
+
+// --- report ----------------------------------------------------------------
+
+pub fn print_report(report: &Report) {
+    let match_label = match (&report.event, &report.match_number) {
+        (Some(e), Some(n)) => format!("{e} Q{n}"),
+        (Some(e), None) => e.clone(),
+        (None, Some(n)) => format!("match {n}"),
+        (None, None) => report
+            .log_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".into()),
+    };
+
+    let overall = if report.red() { "RED" } else { "GREEN" };
+
+    println!("Penguin Quality");
+    println!("{}", color_line(overall, &format!("Verdict:  {overall}")));
+    println!("Ruleset:  {}", report.ruleset_name);
+    println!("Match:    {match_label}");
+    println!("Log:      {}", report.log_path.display());
+    if !report.hoots.is_empty() {
+        let listed = report
+            .hoots
+            .iter()
+            .map(|h| format!("{} ({})", h.bus, h.file_name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Hoot:     {listed}");
+    }
+    if let Some(s) = report.enabled_s {
+        println!("Enabled:  {s:.1}s");
+    } else {
+        println!("Enabled:  (no /DriverStation/Enabled window)");
+    }
+    if report.leftover > 1024 {
+        println!(
+            "Warning:  log tail unreadable ({} leftover bytes)",
+            report.leftover
+        );
+    }
+    println!();
+
+    let mut fails = 0;
+    let mut warns = 0;
+    let mut passes = 0;
+    let mut skips = 0;
+    for result in &report.results {
+        let tag = match (result.verdict, result.severity) {
+            (Verdict::Fail, Severity::Fail) => {
+                fails += 1;
+                "FAIL"
+            }
+            (Verdict::Fail, Severity::Warn) => {
+                warns += 1;
+                "WARN"
+            }
+            (Verdict::Fail, Severity::Info) => {
+                warns += 1;
+                "INFO"
+            }
+            (Verdict::Pass, _) => {
+                passes += 1;
+                "PASS"
+            }
+            (Verdict::Skip, _) => {
+                skips += 1;
+                "SKIP"
+            }
+        };
+        let line = format!("[{tag}] {} ({})", result.title, result.rule_id);
+        println!("{}", color_line(tag, &line));
+        println!("      {}", result.detail);
+        if result.verdict == Verdict::Fail {
+            if let Some(note) = &result.note {
+                println!("      {note}");
+            }
+        }
+    }
+    println!();
+    println!(
+        "Score: {} fail, {warns} warn, {} pass, {skips} skip",
+        paint(RED, &fails.to_string()),
+        paint(GREEN, &passes.to_string())
+    );
+}
+
+const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
+const RESET: &str = "\x1b[0m";
+
+fn paint(color: &str, text: &str) -> String {
+    format!("{color}{text}{RESET}")
+}
+
+fn color_line(tag: &str, line: &str) -> String {
+    match tag {
+        "FAIL" | "RED" => paint(RED, line),
+        "PASS" | "GREEN" => paint(GREEN, line),
+        _ => line.to_string(),
+    }
+}
+
+pub fn enable_ansi() {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetStdHandle(n_std_handle: i32) -> *mut std::ffi::c_void;
+            fn GetConsoleMode(handle: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+            fn SetConsoleMode(handle: *mut std::ffi::c_void, mode: u32) -> i32;
+        }
+        const STD_OUTPUT_HANDLE: i32 = -11;
+        const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+        unsafe {
+            let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0 {
+                SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+// --- tests -----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_byte(entry_len: usize, size_len: usize, ts_len: usize) -> u8 {
+        ((entry_len - 1) as u8) | (((size_len - 1) as u8) << 2) | (((ts_len - 1) as u8) << 4)
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, n: u32) {
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn push_u64(buf: &mut Vec<u8>, n: u64) {
+        buf.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn write_record(buf: &mut Vec<u8>, entry_id: u32, ts: u64, payload: &[u8]) {
+        buf.push(header_byte(4, 4, 8));
+        push_u32(buf, entry_id);
+        push_u32(buf, payload.len() as u32);
+        push_u64(buf, ts);
+        buf.extend_from_slice(payload);
+    }
+
+    fn write_start(buf: &mut Vec<u8>, id: u32, name: &str, ty: &str) {
+        let mut payload = vec![0u8];
+        push_u32(&mut payload, id);
+        push_u32(&mut payload, name.len() as u32);
+        payload.extend_from_slice(name.as_bytes());
+        push_u32(&mut payload, ty.len() as u32);
+        payload.extend_from_slice(ty.as_bytes());
+        push_u32(&mut payload, 0);
+        write_record(buf, 0, 0, &payload);
+    }
+
+    fn tiny_log() -> Vec<u8> {
+        let mut buf = b"WPILOG".to_vec();
+        buf.extend_from_slice(&0x0100u16.to_le_bytes());
+        push_u32(&mut buf, 0);
+        write_start(&mut buf, 1, "/DriverStation/Enabled", "boolean");
+        write_start(&mut buf, 2, "/SystemStats/BatteryVoltage", "double");
+        write_start(&mut buf, 3, "/SystemStats/BrownedOut", "boolean");
+        write_record(&mut buf, 1, 0, &[1]);
+        write_record(&mut buf, 2, 0, &11.5f64.to_le_bytes());
+        write_record(&mut buf, 3, 0, &[0]);
+        write_record(&mut buf, 2, 1_000_000, &8.2f64.to_le_bytes());
+        write_record(&mut buf, 3, 1_000_000, &[1]);
+        write_record(&mut buf, 1, 2_000_000, &[0]);
+        buf
+    }
+
+    #[test]
+    fn parses_battery_and_brownout() {
+        let bytes = tiny_log();
+        let wanted = HashSet::from([
+            "/SystemStats/BatteryVoltage".into(),
+            "/SystemStats/BrownedOut".into(),
+            "/DriverStation/Enabled".into(),
+        ]);
+        let log = parse_wpilog(&bytes, &wanted).unwrap();
+        let volts = log.series.get("/SystemStats/BatteryVoltage").unwrap();
+        assert_eq!(volts.len(), 2);
+        assert!((volts.as_numeric_cow()[1].1 - 8.2).abs() < 1e-9);
+        let enabled = true_intervals(log.series.get("/DriverStation/Enabled").unwrap());
+        assert_eq!(enabled, vec![(0, 2_000_000)]);
+    }
+
+    #[test]
+    fn hold_last_carries_connected_into_enabled_window() {
+        let series = Series::Bool(vec![(1_000, true)]);
+        let stats = compute_bool_stats_in_scope(&series, &[(100_000, 200_000)]).unwrap();
+        assert_eq!(stats.count, 2);
+        assert!((stats.true_s - 0.1).abs() < 1e-9);
+        assert_eq!(stats.false_s, 0.0);
+        let rule = Rule {
+            id: "gyro".into(),
+            title: "Gyro".into(),
+            severity: Severity::Fail,
+            field: Some("/Drive/Gyro/Connected".into()),
+            fields: vec![],
+            source: None,
+            sources: vec![],
+            check: CheckKind::AlwaysTrue,
+            op: None,
+            value: None,
+            expr: None,
+            compiled_expr: None,
+            when_enabled: Some(true),
+            applies: RuleWhen::Both,
+            on_missing: OnMissing::Skip,
+            note: None,
+            min_amps: None,
+            min_drop_volts: None,
+            max_current_cv: None,
+            window_ms: None,
+        };
+        let out = eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
+        assert!(out.ok);
+    }
+
+    #[test]
+    fn min_check_fails_below_threshold() {
+        let rule = Rule {
+            id: "batt".into(),
+            title: "Battery".into(),
+            severity: Severity::Fail,
+            field: Some("/SystemStats/BatteryVoltage".into()),
+            fields: vec![],
+            source: None,
+            sources: vec![],
+            check: CheckKind::Min,
+            op: Some(Op::Gte),
+            value: Some(9.0),
+            expr: None,
+            compiled_expr: None,
+            when_enabled: Some(true),
+            applies: RuleWhen::Both,
+            on_missing: OnMissing::Skip,
+            note: None,
+            min_amps: None,
+            min_drop_volts: None,
+            max_current_cv: None,
+            window_ms: None,
+        };
+        let series = Series::Number(vec![(0, 11.0), (10, 8.0)]);
+        let out = check_samples(&rule, "/SystemStats/BatteryVoltage", &series).unwrap();
+        assert!(!out.ok);
+    }
+
+    #[test]
+    fn path_resistance_from_steady_current() {
+        let mut amps = Vec::new();
+        let mut volts = Vec::new();
+        let mut pdh = Vec::new();
+        for i in 0..40 {
+            let t = i * 10_000;
+            amps.push((t, 40.0));
+            volts.push((t, 11.2));
+            pdh.push((t, 12.0));
+        }
+        let (r, n) = estimate_resistance(&amps, &volts, &pdh, 0, 200_000, 20.0, 0.2, 0.2)
+            .expect("windows");
+        assert!(n > 0);
+        assert!((r - 0.02).abs() < 1e-6, "r={r}");
+    }
+
+    #[test]
+    fn intersect_keeps_overlap_only() {
+        let a = vec![(0, 10), (20, 30)];
+        let b = vec![(5, 25)];
+        assert_eq!(intersect_intervals(&a, &b), vec![(5, 10), (20, 25)]);
+    }
+
+    #[test]
+    fn match_spans_split_on_fms_and_number() {
+        let mut log = LogData {
+            leftover: 0,
+            series: BTreeMap::new(),
+        };
+        log.series.insert(
+            FMS_ATTACHED_FIELD.into(),
+            Series::Bool(vec![
+                (10, false),
+                (20, true),
+                (50, false),
+                (80, true),
+                (90, false),
+            ]),
+        );
+        log.series.insert(
+            "/DriverStation/MatchNumber".into(),
+            Series::Text(vec![(20, "Q1".into()), (80, "Q2".into())]),
+        );
+        log.series.insert(
+            "/DriverStation/EventName".into(),
+            Series::Text(vec![(20, "cc".into())]),
+        );
+        let ruleset = Ruleset {
+            name: "t".into(),
+            names: None,
+            photon: vec![],
+            header: HeaderFields {
+                event: Some("/DriverStation/EventName".into()),
+                match_number: Some("/DriverStation/MatchNumber".into()),
+                match_alias: None,
+            },
+            enabled_field: None,
+            only_when_enabled: true,
+            rules: vec![],
+        };
+        let spans = match_spans(&log, &ruleset);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].match_number, "Q1");
+        assert_eq!(spans[0].event.as_deref(), Some("cc"));
+        assert_eq!(spans[1].match_number, "Q2");
+    }
+
+    #[test]
+    fn leftover_match_number_without_fms_is_not_a_match() {
+        let mut log = LogData {
+            leftover: 0,
+            series: BTreeMap::new(),
+        };
+        log.series.insert(
+            FMS_ATTACHED_FIELD.into(),
+            Series::Bool(vec![(1, false)]),
+        );
+        log.series.insert(
+            "/DriverStation/MatchNumber".into(),
+            Series::Text(vec![(1, "Q1".into())]),
+        );
+        log.series.insert(
+            "/DriverStation/EventName".into(),
+            Series::Text(vec![(1, "cc".into())]),
+        );
+        let ruleset = Ruleset {
+            name: "t".into(),
+            names: None,
+            photon: vec![],
+            header: HeaderFields {
+                event: Some("/DriverStation/EventName".into()),
+                match_number: Some("/DriverStation/MatchNumber".into()),
+                match_alias: None,
+            },
+            enabled_field: None,
+            only_when_enabled: true,
+            rules: vec![],
+        };
+        assert!(match_spans(&log, &ruleset).is_empty());
+    }
+
+    #[test]
+    fn strips_powershell_escaped_trailing_quote() {
+        let cleaned = clean_user_path(
+            r#"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Rebuilt\ChezyChamps\cc_Q37""#,
+        );
+        assert_eq!(
+            cleaned,
+            PathBuf::from(
+                r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Rebuilt\ChezyChamps\cc_Q37"
+            )
+        );
+    }
+
+    #[test]
+    fn cel_expr_on_numeric_and_bool_checks() {
+        let yaml = r#"
+name: test
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: batt_cel
+    title: Battery CEL
+    field: /SystemStats/BatteryVoltage
+    check: min
+    expr: "value >= 8.0 && delta > -4.0 && count >= 2"
+  - id: batt_cel_fail
+    title: Battery Strict CEL
+    field: /SystemStats/BatteryVoltage
+    check: min
+    expr: "value >= 9.0"
+  - id: cam_glitch_ok
+    title: Camera Glitch Tolerated
+    field: /Vision/Camera0/Connected
+    check: always_true
+    expr: "bad_s < 0.5"
+  - id: cam_glitch_fail
+    title: Camera Zero Drop
+    field: /Vision/Camera0/Connected
+    check: always_true
+    expr: "bad_s == 0.0"
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let mut log = LogData {
+            leftover: 0,
+            series: BTreeMap::new(),
+        };
+        log.series.insert(
+            "/SystemStats/BatteryVoltage".into(),
+            Series::Number(vec![(0, 11.5), (1_000_000, 8.2)]),
+        );
+        log.series.insert(
+            "/Vision/Camera0/Connected".into(),
+            Series::Bool(vec![
+                (0, true),
+                (1_000_000, false),
+                (1_200_000, true),
+                (2_000_000, true),
+            ]),
+        );
+        let enabled = vec![(0, 2_000_000)];
+        let names = Names::default();
+        let mut cache = EvalCache::default();
+        let dummy_path = Path::new("dummy.wpilog");
+
+        let r0 = eval_rule(&ruleset.rules[0], &ruleset, &log, &enabled, None, &names, dummy_path, None, &mut cache);
+        assert_eq!(r0.verdict, Verdict::Pass, "detail={}", r0.detail);
+
+        let r1 = eval_rule(&ruleset.rules[1], &ruleset, &log, &enabled, None, &names, dummy_path, None, &mut cache);
+        assert_eq!(r1.verdict, Verdict::Fail, "detail={}", r1.detail);
+        assert!(r1.detail.contains("expr: value >= 9.0"));
+
+        let r2 = eval_rule(&ruleset.rules[2], &ruleset, &log, &enabled, None, &names, dummy_path, None, &mut cache);
+        assert_eq!(r2.verdict, Verdict::Pass, "detail={}", r2.detail);
+
+        let r3 = eval_rule(&ruleset.rules[3], &ruleset, &log, &enabled, None, &names, dummy_path, None, &mut cache);
+        assert_eq!(r3.verdict, Verdict::Fail, "detail={}", r3.detail);
+        assert!(r3.detail.contains("down 0.20s"));
+
+        // Cached measurements should have been populated once per (field, scoped).
+        assert_eq!(cache.numeric.len(), 1);
+        assert_eq!(cache.bools.len(), 1);
+    }
+
+    #[test]
+    fn cel_rejects_invalid_syntax_and_both_expr_and_op() {
+        let bad_syntax = r#"
+name: test
+rules:
+  - id: broken
+    title: Broken
+    field: /A
+    check: min
+    expr: "value >=="
+"#;
+        assert!(parse_ruleset(bad_syntax).is_err());
+
+        let both = r#"
+name: test
+rules:
+  - id: conflict
+    title: Conflict
+    field: /A
+    check: min
+    op: gte
+    value: 9.0
+    expr: "value >= 9.0"
+"#;
+        assert!(parse_ruleset(both).is_err());
+    }
+
+    #[test]
+    fn reboot_and_source_gap_rules_evaluate_from_timeline() {
+        let yaml = r#"
+name: test
+rules:
+  - id: reboot_during_match
+    title: Reboot during Match
+    check: reboot
+    expr: "reboots == 0 && max_gap_s <= 5.0"
+  - id: source_gaps
+    title: Missing Log Sources
+    sources: [rio, ds, photon]
+    check: source_gap
+    expr: "!missing"
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let tl = Timeline {
+            day: "2026-11-05".into(),
+            files: vec![
+                timeline::TimelineFile {
+                    name: "akit_1.wpilog".into(),
+                    kind: "akit".into(),
+                    start: 1000,
+                    end: Some(1040),
+                    size: 10,
+                },
+                timeline::TimelineFile {
+                    name: "akit_2.wpilog".into(),
+                    kind: "akit".into(),
+                    start: 1055,
+                    end: Some(1150),
+                    size: 10,
+                },
+                timeline::TimelineFile {
+                    name: "FIRST_DS_1.wpilog".into(),
+                    kind: "ds".into(),
+                    start: 990,
+                    end: Some(1160),
+                    size: 10,
+                },
+            ],
+            reports: vec![],
+        };
+        let tl_ctx = TimelineEvalCtx {
+            timeline: &tl,
+            start: 1000,
+            end: 1150,
+            match_pieces: 2,
+        };
+        let log = LogData {
+            leftover: 0,
+            series: BTreeMap::new(),
+        };
+        let names = Names::default();
+        let mut cache = EvalCache::default();
+        let dummy = Path::new("dummy.wpilog");
+
+        let reboot = eval_rule(&ruleset.rules[0], &ruleset, &log, &[], None, &names, dummy, Some(&tl_ctx), &mut cache);
+        assert_eq!(reboot.verdict, Verdict::Fail, "detail={}", reboot.detail);
+        assert!(reboot.detail.contains("1 reboot(s)"));
+
+        let gap = eval_rule(&ruleset.rules[1], &ruleset, &log, &[], None, &names, dummy, Some(&tl_ctx), &mut cache);
+        assert_eq!(gap.verdict, Verdict::Fail, "detail={}", gap.detail);
+        assert!(gap.detail.contains("photon missing"));
+        assert!(!gap.detail.contains("rio missing"));
+        assert!(!gap.detail.contains("ds missing"));
+    }
+
+    #[test]
+    fn names_resolves_can_id_with_bus() {
+        let mut names = Names::default();
+        names.devices.push(Device {
+            name: "Canivore Motor".into(),
+            can: Some(10),
+            bus: Some("canivore".into()),
+            fields: vec![],
+        });
+        names.devices.push(Device {
+            name: "Rio Motor".into(),
+            can: Some(10),
+            bus: Some("rio".into()),
+            fields: vec![],
+        });
+        assert_eq!(names.can_device(10, "canivore").unwrap().name, "Canivore Motor");
+        assert_eq!(names.can_device(10, "rio").unwrap().name, "Rio Motor");
+        assert!(names.can_device(10, "other").is_none());
+        // Ambiguous CAN ID 10 does not guess on "All networks", while unique CAN ID 39 resolves.
+        assert!(names.can_device(10, "All networks").is_none());
+        names.devices.push(Device {
+            name: "Flywheel".into(),
+            can: Some(39),
+            bus: Some("can_s0".into()),
+            fields: vec![],
+        });
+        assert_eq!(names.can_device(39, "All networks").unwrap().name, "Flywheel");
+    }
+
+    #[test]
+    fn load_deploy_reads_rules_and_names_from_deploy_dir() {
+        let root = std::env::temp_dir().join("pq-load-deploy");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        assert!(load_deploy(&root).is_err());
+
+        fs::write(
+            root.join("rules.yaml"),
+            r#"
+name: robot
+names: names.yaml
+rules:
+  - id: reboot
+    title: Reboot
+    check: reboot
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("names.yaml"),
+            r#"
+devices:
+  - name: Flywheel
+    can: 39
+    bus: canivore
+    fields: [/Shooter/FlywheelTalonConnected]
+"#,
+        )
+        .unwrap();
+
+        let (ruleset, names) = load_deploy(&root).unwrap();
+        assert_eq!(ruleset.name, "robot");
+        assert_eq!(names.field("/Shooter/FlywheelTalonConnected"), "Flywheel");
+        assert_eq!(names.can_device(39, "canivore").unwrap().name, "Flywheel");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn template_default_yaml_parses_and_compiles() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules").join("default.yaml");
+        let ruleset = load_ruleset(&path).unwrap();
+        assert!(ruleset.rules.iter().any(|r| r.id == "reboot_during_match"));
+        assert!(ruleset.rules.iter().any(|r| r.id == "source_gaps"));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_1000_rules() {
+        let cc_q67 = Path::new(
+            r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Rebuilt\ChezyChamps\cc_Q67\akit_26-09-20_18-01-20_cc_q67.wpilog",
+        );
+
+        let list_entries = |path: &Path| -> Vec<(String, String)> {
+            let bytes = fs::read(path).unwrap();
+            let extra_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let mut pos = 12 + extra_len;
+            let mut out = Vec::new();
+            while pos < bytes.len() {
+                match read_record(&bytes, &mut pos) {
+                    Ok(Some(rec))
+                        if rec.entry_id == 0
+                            && rec.payload.first() == Some(&0)
+                            && rec.payload.len() >= 13 =>
+                    {
+                        let mut p = 5;
+                        if let (Some(name), Some(ty)) = (
+                            read_len_string(&rec.payload, &mut p),
+                            read_len_string(&rec.payload, &mut p),
+                        ) {
+                            out.push((name, ty));
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            out
+        };
+
+        if cc_q67.is_file() {
+            let entries = list_entries(cc_q67);
+            let num_fields: Vec<&str> = entries
+                .iter()
+                .filter(|(_, ty)| matches!(ty.as_str(), "double" | "float" | "int64"))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            let bool_fields: Vec<&str> = entries
+                .iter()
+                .filter(|(_, ty)| ty == "boolean")
+                .map(|(n, _)| n.as_str())
+                .collect();
+            println!(
+                "\n=== REAL LOG: cc_Q67 ({:.1} MB, {} numeric fields, {} bool fields) ===",
+                fs::metadata(cc_q67).unwrap().len() as f64 / 1_048_576.0,
+                num_fields.len(),
+                bool_fields.len()
+            );
+
+            let mut yaml = String::from(
+                "name: bench1000\nheader:\n  event: /DriverStation/EventName\n  match: /DriverStation/MatchNumber\nenabled_field: /DriverStation/Enabled\nonly_when_enabled: true\nrules:\n",
+            );
+            for i in 0..1000 {
+                if i % 4 == 0 && !bool_fields.is_empty() {
+                    let f = bool_fields[i % bool_fields.len()];
+                    if i % 8 == 0 {
+                        yaml.push_str(&format!(
+                            "  - id: r{i}\n    title: R{i}\n    field: {f}\n    check: always_true\n    expr: \"bad_s <= 1.0\"\n"
+                        ));
+                    } else {
+                        yaml.push_str(&format!(
+                            "  - id: r{i}\n    title: R{i}\n    field: {f}\n    check: always_true\n"
+                        ));
+                    }
+                } else {
+                    let f = num_fields[i % num_fields.len()];
+                    let check = match i % 4 {
+                        1 => "min",
+                        2 => "max",
+                        3 => "last",
+                        _ => "delta",
+                    };
+                    if i % 2 == 0 {
+                        yaml.push_str(&format!(
+                            "  - id: r{i}\n    title: R{i}\n    field: {f}\n    check: {check}\n    expr: \"value >= -1e9 && count > 0\"\n"
+                        ));
+                    } else {
+                        yaml.push_str(&format!(
+                            "  - id: r{i}\n    title: R{i}\n    field: {f}\n    check: {check}\n    op: gte\n    value: -1000000000\n"
+                        ));
+                    }
+                }
+            }
+
+            let t0 = Instant::now();
+            let ruleset = parse_ruleset(&yaml).unwrap();
+            let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let names = Names::default();
+            let t1 = Instant::now();
+            let rep = evaluate_log(cc_q67, &ruleset, &names).unwrap();
+            let eval_total_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "1000 rules (500 CEL + 500 op) on cc_Q67: parse+compile={parse_ms:.1}ms, evaluate_log={eval_total_ms:.1}ms (results={})",
+                rep.results.len()
+            );
+
+            let mut wanted = HashSet::new();
+            wanted.insert("/DriverStation/Enabled".into());
+            for r in &ruleset.rules {
+                for f in r.field_names() {
+                    wanted.insert(f.to_string());
+                }
+            }
+            let t_read = Instant::now();
+            let log = read_wpilog(cc_q67, &wanted).unwrap();
+            let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+            let enabled = true_intervals(log.series.get("/DriverStation/Enabled").unwrap());
+
+            let t_eval = Instant::now();
+            let mut cache = EvalCache::default();
+            for r in &ruleset.rules {
+                let _ = eval_rule(r, &ruleset, &log, &enabled, None, &names, cc_q67, None, &mut cache);
+            }
+            let rules_only_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "  breakdown: read_wpilog ({} wanted fields)={read_ms:.1}ms, 1000 rules eval={rules_only_ms:.1}ms (cached num={}, bool={})",
+                wanted.len(),
+                cache.numeric.len(),
+                cache.bools.len()
+            );
+
+            let pr_yaml = r#"
+name: pr
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: pr
+    title: Motor power path
+    check: path_resistance
+    op: lte
+    value: 0.05
+"#;
+            let pr_rules = parse_ruleset(pr_yaml).unwrap();
+            let t_pr = Instant::now();
+            let _ = evaluate_log(cc_q67, &pr_rules, &names).unwrap();
+            let pr_ms = t_pr.elapsed().as_secs_f64() * 1000.0;
+            println!("  path_resistance on cc_Q67 (converted hoot cached): {pr_ms:.1}ms");
+        }
+
+        // Synthetic worst-case: 1000 UNIQUE fields x 2000 samples (2M samples), ALL 1000 UNIQUE CEL exprs.
+        let mut log = LogData {
+            leftover: 0,
+            series: BTreeMap::new(),
+        };
+        log.series.insert(
+            "/DriverStation/Enabled".into(),
+            Series::Bool(vec![(0, true), (150_000_000, false)]),
+        );
+
+        let mut yaml = String::from(
+            "name: synth1000\nenabled_field: /DriverStation/Enabled\nonly_when_enabled: true\nrules:\n",
+        );
+        for i in 0..1000 {
+            let field = format!("/Sub{}/Signal{i}", i / 50);
+            let samples: Vec<(u64, f64)> = (0..2000)
+                .map(|k| ((k as u64) * 75_000, 12.0 - (k as f64) * 0.001))
+                .collect();
+            log.series.insert(field.clone(), Series::Number(samples));
+            // Unique threshold per rule so CEL compile dedup does not mask worst-case compile time.
+            let thresh = 8.0 + (i as f64) * 0.001;
+            yaml.push_str(&format!(
+                "  - id: s{i}\n    title: S{i}\n    field: {field}\n    check: min\n    expr: \"value >= {thresh:.3} && delta > -5.0\"\n"
+            ));
+        }
+
+        let t0 = Instant::now();
+        let ruleset = parse_ruleset(&yaml).unwrap();
+        let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let enabled = vec![(0, 150_000_000)];
+        let names = Names::default();
+        let dummy = Path::new("dummy.wpilog");
+
+        let t1 = Instant::now();
+        let mut cache = EvalCache::default();
+        for r in &ruleset.rules {
+            let _ = eval_rule(r, &ruleset, &log, &enabled, None, &names, dummy, None, &mut cache);
+        }
+        let eval_cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        for r in &ruleset.rules {
+            let _ = eval_rule(r, &ruleset, &log, &enabled, None, &names, dummy, None, &mut cache);
+        }
+        let eval_warm_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        println!("\n=== SYNTHETIC: 1000 UNIQUE fields x 2000 samples (2M samples), ALL 1000 UNIQUE CEL ===");
+        println!(
+            "parse+compile={parse_ms:.1}ms, eval_cold={eval_cold_ms:.1}ms, eval_warm_1000_cel={eval_warm_ms:.1}ms"
+        );
+    }
+}

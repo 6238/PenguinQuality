@@ -1,5 +1,5 @@
-//! Barebones Sync: pull Log Files off SystemCore and the Driver Station,
-//! group them into Session folders named by deploy start, nested by day.
+﻿//! Sync: pull Log Files off SystemCore (rio), Driver Station, and PhotonVision
+//! into Pacific-Time Day folders, then rebuild each Day's Timeline and write Reports.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -14,13 +14,21 @@ use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::report::{self, PhotonHostSpec};
+use crate::settings;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ROBOT_USER: &str = "systemcore";
 const ROBOT_PASS: &str = "systemcore";
 const ROBOT_LOGS: &str = "/home/systemcore/logs";
-const CLUSTER_SECS: i64 = 15;
-const DS_ATTACH_SECS: i64 = 15 * 60;
+const PHOTON_HOST: &str = "photonvision.local";
+const PHOTON_USER: &str = "photon";
+const PHOTON_PASS: &str = "vision";
+const PHOTON_LEGACY_USER: &str = "pi";
+const PHOTON_LEGACY_PASS: &str = "raspberry";
+const PHOTON_LOGS: &str = "/opt/photonvision/photonvision_config/logs";
+const CONNECT_TIMEOUT_SECS: u64 = 4;
 const FMS_ATTACHED_BIT: i64 = 1 << 4;
 const POLL_SECS: u64 = 4;
 const IDLE_SECS: u64 = 12;
@@ -33,7 +41,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let rt = tokio::runtime::Runtime::new()?;
-    if cfg.once || cfg.from.is_some() {
+    if cfg.once || cfg.from.is_some() || cfg.photon_from.is_some() {
         rt.block_on(sync_once(&cfg))?;
     } else {
         rt.block_on(watch(&cfg))?;
@@ -41,27 +49,101 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PhotonTarget {
+    host: String,
+    label: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
+    logs: String,
+}
+
+impl PhotonTarget {
+    fn from_host(host: String, logs: &str) -> Self {
+        Self {
+            host,
+            label: None,
+            user: None,
+            password: None,
+            logs: logs.to_string(),
+        }
+    }
+
+    fn from_spec(spec: &PhotonHostSpec, default_logs: &str) -> Self {
+        match spec {
+            PhotonHostSpec::Host(h) => Self::from_host(h.clone(), default_logs),
+            PhotonHostSpec::Detailed {
+                host,
+                name,
+                user,
+                password,
+                logs,
+            } => Self {
+                host: host.clone(),
+                label: name.clone(),
+                user: user.clone(),
+                password: password.clone(),
+                logs: logs.clone().unwrap_or_else(|| default_logs.to_string()),
+            },
+        }
+    }
+
+    fn creds(&self) -> Vec<(String, String)> {
+        if let Some(u) = &self.user {
+            let p = self
+                .password
+                .clone()
+                .or_else(|| std::env::var("PENGUIN_QUALITY_PHOTON_PASSWORD").ok())
+                .unwrap_or_else(|| PHOTON_PASS.into());
+            return vec![(u.clone(), p)];
+        }
+        if let Ok(u) = std::env::var("PENGUIN_QUALITY_PHOTON_USER") {
+            if !u.trim().is_empty() {
+                let p = env_or("PENGUIN_QUALITY_PHOTON_PASSWORD", PHOTON_PASS);
+                return vec![(u, p)];
+            }
+        }
+        vec![
+            (PHOTON_USER.into(), PHOTON_PASS.into()),
+            (PHOTON_LEGACY_USER.into(), PHOTON_LEGACY_PASS.into()),
+        ]
+    }
+}
+
 #[derive(Clone)]
 struct SyncConfig {
     robot: String,
     robot_logs: String,
     from: Option<PathBuf>,
+    photons: Vec<PhotonTarget>,
+    photon_logs: String,
+    photon_from: Option<PathBuf>,
+    no_photon: bool,
+    cli_photons: Vec<String>,
     ds: PathBuf,
     out: PathBuf,
     cloud: Option<PathBuf>,
+    deploy: Option<PathBuf>,
     dry_run: bool,
     once: bool,
     help: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<SyncConfig> {
+    let photon_logs = env_or("PENGUIN_QUALITY_PHOTON_LOGS", PHOTON_LOGS);
     let mut cfg = SyncConfig {
         robot: env_or("PENGUIN_QUALITY_ROBOT", "robot.local"),
         robot_logs: ROBOT_LOGS.to_string(),
         from: None,
+        photons: Vec::new(),
+        photon_logs,
+        photon_from: None,
+        no_photon: false,
+        cli_photons: Vec::new(),
         ds: default_ds_dir(),
         out: default_out_dir(),
         cloud: Some(default_cloud_dir()),
+        deploy: None,
         dry_run: false,
         once: false,
         help: false,
@@ -72,6 +154,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
             "-h" | "--help" => cfg.help = true,
             "--dry-run" => cfg.dry_run = true,
             "--once" => cfg.once = true,
+            "--no-photon" => cfg.no_photon = true,
             "--robot" => {
                 i += 1;
                 cfg.robot = args.get(i).ok_or("--robot needs a host")?.clone();
@@ -83,6 +166,32 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
             "--from" => {
                 i += 1;
                 cfg.from = Some(PathBuf::from(args.get(i).ok_or("--from needs a path")?));
+            }
+            "--photon" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--photon needs a host")?;
+                for part in raw.split(',') {
+                    let h = part.trim();
+                    if !h.is_empty() {
+                        cfg.cli_photons.push(h.to_string());
+                    }
+                }
+            }
+            "--photon-logs" => {
+                i += 1;
+                cfg.photon_logs = args.get(i).ok_or("--photon-logs needs a path")?.clone();
+            }
+            "--photon-from" => {
+                i += 1;
+                cfg.photon_from = Some(PathBuf::from(
+                    args.get(i).ok_or("--photon-from needs a path")?,
+                ));
+            }
+            "--deploy" => {
+                i += 1;
+                cfg.deploy = Some(report::clean_user_path(
+                    args.get(i).ok_or("--deploy needs a path")?,
+                ));
             }
             "--ds" => {
                 i += 1;
@@ -107,18 +216,84 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
     if cfg.robot.chars().all(|c| c.is_ascii_digit()) {
         cfg.robot = "robot.local".into();
     }
+    let resolved_deploy = settings::resolve_deploy_dir(cfg.deploy.as_deref());
+    cfg.deploy = resolved_deploy;
+    cfg.photons = resolve_photon_targets(
+        cfg.no_photon,
+        &cfg.cli_photons,
+        cfg.deploy.as_deref(),
+        &cfg.photon_logs,
+    );
     Ok(cfg)
+}
+
+fn resolve_photon_targets(
+    no_photon: bool,
+    cli_hosts: &[String],
+    deploy: Option<&Path>,
+    default_logs: &str,
+) -> Vec<PhotonTarget> {
+    if no_photon {
+        return Vec::new();
+    }
+    if !cli_hosts.is_empty() {
+        return cli_hosts
+            .iter()
+            .map(|h| PhotonTarget::from_host(h.clone(), default_logs))
+            .collect();
+    }
+    if let Ok(env_hosts) = std::env::var("PENGUIN_QUALITY_PHOTON") {
+        let parsed: Vec<PhotonTarget> = env_hosts
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| PhotonTarget::from_host(h.to_string(), default_logs))
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if let Some(dir) = deploy {
+        if let Some(rules_path) = report::rules_path_in_deploy(dir) {
+            if let Ok(ruleset) = report::load_ruleset(&rules_path) {
+                if !ruleset.photon.is_empty() {
+                    return ruleset
+                        .photon
+                        .iter()
+                        .map(|spec| PhotonTarget::from_spec(spec, default_logs))
+                        .collect();
+                }
+            }
+        }
+    }
+    let saved = settings::load();
+    if !saved.photon_hosts.is_empty() {
+        return saved
+            .photon_hosts
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .map(|h| PhotonTarget::from_host(h, default_logs))
+            .collect();
+    }
+    vec![PhotonTarget::from_host(PHOTON_HOST.into(), default_logs)]
 }
 
 fn print_usage() {
     eprintln!(
         "Penguin Quality — Sync\n\n\
-         usage: penguin-quality sync [--robot HOST] [--from DIR] [--ds DIR] [--out DIR] [--cloud DIR] [--no-cloud] [--once] [--dry-run]\n\n\
-         Waits for the robot, then pulls missing .wpilog and .hoot files plus Driver Station logs.\n\
+         usage: penguin-quality sync [--robot HOST] [--photon HOST]... [--no-photon] [--deploy DIR] [--from DIR] [--photon-from DIR] [--ds DIR] [--out DIR] [--cloud DIR] [--no-cloud] [--once] [--dry-run]\n\n\
+         One cycle pulls rio + Driver Station + PhotonVision Log Files into Pacific-Time Day folders.\n\
+         A source that does not answer is a Gap, not a wait.\n\
          Does not sync while FMS is attached (USB tether can still reach SFTP on the field).\n\
-         When internet and the Drive folder are up, mirrors Sessions to --cloud.\n\
-         --once runs a single pass and exits. --from reads a local robot dump instead of SFTP."
+         When internet and the Drive folder are up, mirrors Days to --cloud.\n\
+         --photon may be repeated or comma-separated for multiple coprocessors (or set `photon:` in deploy rules.yaml).\n\
+         --once runs a single pass and exits. --from / --photon-from read local dumps instead of SFTP."
     );
+}
+
+pub fn library_dir() -> PathBuf {
+    default_out_dir()
 }
 
 fn default_out_dir() -> PathBuf {
@@ -157,13 +332,16 @@ enum FileKind {
     RobotWpilog,
     Hoot,
     DriverStation,
+    Photon,
 }
 
 #[derive(Debug, Clone)]
 struct IncomingFile {
     name: String,
+    #[allow(dead_code)]
     kind: FileKind,
     start: i64,
+    #[allow(dead_code)]
     stamped: bool,
     size: u64,
     source: FileSource,
@@ -171,14 +349,14 @@ struct IncomingFile {
 
 #[derive(Debug, Clone)]
 enum FileSource {
-    Remote(String),
+    RobotRemote(String),
+    PhotonRemote { target_idx: usize, path: String },
     Local(PathBuf),
 }
 
 #[derive(Debug, Clone)]
-struct SessionPlan {
-    start: i64,
-    stamped: bool,
+struct DayPlan {
+    day: String,
     files: Vec<IncomingFile>,
 }
 
@@ -190,7 +368,19 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
     if let Err(err) = rehome_store(&cfg.out) {
         println!("rehome skipped: {err}");
     }
-    println!("waiting for robot at {} …", cfg.robot);
+    let photon_summary = if cfg.photons.is_empty() {
+        "none".to_string()
+    } else {
+        cfg.photons
+            .iter()
+            .map(|p| p.host.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!(
+        "waiting for rio ({}) / PhotonVision ({photon_summary}) …",
+        cfg.robot
+    );
     let mut seen = false;
     let mut blocked = false;
     let mut cloud_offline = false;
@@ -200,9 +390,19 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             report_cloud(push_cloud(cfg).await, &mut cloud_offline);
             last_cloud = tokio::time::Instant::now();
         }
-        if !robot_reachable(&cfg.robot).await {
+        let rio_up = host_reachable(&cfg.robot).await;
+        let mut any_photon_up = false;
+        if !rio_up {
+            for target in &cfg.photons {
+                if host_reachable(&target.host).await {
+                    any_photon_up = true;
+                    break;
+                }
+            }
+        }
+        if !rio_up && !any_photon_up {
             if seen {
-                println!("robot disconnected, waiting …");
+                println!("robot/coprocessor disconnected, waiting …");
                 seen = false;
                 blocked = false;
             }
@@ -210,45 +410,59 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             continue;
         }
         if !seen {
-            println!("robot connected");
+            println!("connected");
             seen = true;
         }
 
-        match fms_state(&cfg.robot).await {
-            FmsState::Attached => {
-                if !blocked {
-                    println!("FMS attached — not syncing until the Match ends");
-                    blocked = true;
-                }
-                tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
-                continue;
-            }
-            FmsState::Clear => blocked = false,
-            FmsState::Unknown => {
-                if blocked {
-                    println!("FMS state unknown, waiting");
+        if rio_up {
+            match fms_state(&cfg.robot).await {
+                FmsState::Attached => {
+                    if !blocked {
+                        println!("FMS attached — not syncing until the Match ends");
+                        blocked = true;
+                    }
                     tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
                     continue;
+                }
+                FmsState::Clear => blocked = false,
+                FmsState::Unknown => {
+                    if blocked {
+                        println!("FMS state unknown, waiting");
+                        tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+                        continue;
+                    }
                 }
             }
         }
 
-        match sync_once(cfg).await {
+        // Refresh deploy/photon targets in case the user changed Deploy Directory in the app.
+        let mut live_cfg = cfg.clone();
+        if live_cfg.deploy.is_none() {
+            live_cfg.deploy = settings::resolve_deploy_dir(None);
+        }
+        live_cfg.photons = resolve_photon_targets(
+            live_cfg.no_photon,
+            &live_cfg.cli_photons,
+            live_cfg.deploy.as_deref(),
+            &live_cfg.photon_logs,
+        );
+
+        match sync_once(&live_cfg).await {
             Ok(copied) if copied > 0 => {
                 println!("idle — watching for new Log Files");
             }
             Ok(_) => {}
             Err(err) => println!("sync failed: {err}"),
         }
-        report_cloud(push_cloud(cfg).await, &mut cloud_offline);
+        report_cloud(push_cloud(&live_cfg).await, &mut cloud_offline);
         last_cloud = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_secs(IDLE_SECS)).await;
     }
 }
 
-async fn robot_reachable(host: &str) -> bool {
+async fn host_reachable(host: &str) -> bool {
     tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(CONNECT_TIMEOUT_SECS),
         tokio::net::TcpStream::connect((host, 22u16)),
     )
     .await
@@ -357,17 +571,61 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
         println!("rehome skipped: {err}");
     }
     let mut incoming = Vec::new();
+    let mut rio_ok = false;
 
+    // 1. Robot / SystemCore
     if let Some(from) = &cfg.from {
         println!("reading robot Log Files from {}", from.display());
-        incoming.extend(collect_local(from, false)?);
+        match collect_local(from, LocalSourceKind::Robot) {
+            Ok(files) => {
+                rio_ok = true;
+                incoming.extend(files);
+            }
+            Err(err) => println!("rio ({}) unreadable ({err}) — Gap", from.display()),
+        }
     } else {
-        println!("connecting to {} …", cfg.robot);
-        incoming.extend(collect_remote(&cfg.robot, &cfg.robot_logs).await?);
+        println!("connecting to rio ({}) …", cfg.robot);
+        match collect_remote_robot(&cfg.robot, &cfg.robot_logs).await {
+            Ok(files) => {
+                rio_ok = true;
+                incoming.extend(files);
+            }
+            Err(err) => println!("rio ({}) did not answer ({err}) — Gap", cfg.robot),
+        }
     }
 
+    // 2. Driver Station
     if cfg.ds.is_dir() {
-        incoming.extend(collect_local(&cfg.ds, true)?);
+        match collect_local(&cfg.ds, LocalSourceKind::DriverStation) {
+            Ok(files) => incoming.extend(files),
+            Err(err) => println!("Driver Station ({}) unreadable ({err}) — Gap", cfg.ds.display()),
+        }
+    } else {
+        println!("Driver Station folder missing ({}) — Gap", cfg.ds.display());
+    }
+
+    // 3. PhotonVision (one or more coprocessors)
+    if let Some(photon_from) = &cfg.photon_from {
+        println!("reading PhotonVision Log Files from {}", photon_from.display());
+        match collect_local(photon_from, LocalSourceKind::Photon) {
+            Ok(files) => incoming.extend(files),
+            Err(err) => println!(
+                "PhotonVision ({}) unreadable ({err}) — Gap",
+                photon_from.display()
+            ),
+        }
+    } else if !cfg.photons.is_empty() {
+        let multi = cfg.photons.len() > 1;
+        for (idx, target) in cfg.photons.iter().enumerate() {
+            println!("connecting to PhotonVision ({}) …", target.host);
+            match collect_remote_photon(target, idx, multi).await {
+                Ok(files) => incoming.extend(files),
+                Err(err) => println!(
+                    "PhotonVision ({}) did not answer ({err}) — Gap",
+                    target.host
+                ),
+            }
+        }
     }
 
     if incoming.is_empty() {
@@ -383,15 +641,15 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
         }
     }
 
-    let (sessions, _orphans) = group_sessions(&incoming);
+    let days = group_days(&incoming);
     let mut copied = 0usize;
 
-    for session in &sessions {
-        let dest = session_dir(&cfg.out, session);
+    for day in &days {
+        let dest = cfg.out.join(&day.day);
         if !cfg.dry_run {
             fs::create_dir_all(&dest)?;
         }
-        for file in &session.files {
+        for file in &day.files {
             match &file.source {
                 FileSource::Local(src) => {
                     if dest_for(&dest, &file.name, file.size).is_some() {
@@ -403,7 +661,7 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
                         copied += 1;
                     }
                 }
-                FileSource::Remote(_) => {
+                FileSource::RobotRemote(_) | FileSource::PhotonRemote { .. } => {
                     if dest_for(&dest, &file.name, file.size).is_some() {
                         if cfg.dry_run {
                             println!("    {}", file.name);
@@ -415,16 +673,45 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
         }
     }
 
-    if !cfg.dry_run && cfg.from.is_none() {
-        copied += pull_remote_files(&cfg.robot, &cfg.out, &sessions).await?;
+    if !cfg.dry_run {
+        if rio_ok && cfg.from.is_none() {
+            match pull_robot_remote_files(&cfg.robot, &cfg.out, &days).await {
+                Ok(n) => copied += n,
+                Err(err) => println!("rio download failed ({err}) — Gap"),
+            }
+        }
+        if cfg.photon_from.is_none() && !cfg.photons.is_empty() {
+            for (idx, target) in cfg.photons.iter().enumerate() {
+                match pull_photon_remote_files(target, idx, &cfg.out, &days).await {
+                    Ok(n) => copied += n,
+                    Err(err) => println!("PhotonVision ({}) download failed ({err}) — Gap", target.host),
+                }
+            }
+        }
+    }
+
+    if !cfg.dry_run {
+        for day in &days {
+            let day_dir = cfg.out.join(&day.day);
+            if let Err(err) = crate::timeline::rebuild(&day_dir) {
+                println!("timeline {}: {err}", day.day);
+            }
+            if let Some(deploy) = &cfg.deploy {
+                if deploy.is_dir() {
+                    if let Err(err) = report::maybe_write_day_reports(&day_dir, deploy) {
+                        println!("report {}: {err}", day.day);
+                    }
+                }
+            }
+        }
     }
 
     if copied == 0 {
         println!("up to date ({} Log File(s) already stored)", incoming.len());
     } else {
         println!(
-            "synced {copied} Log File(s) into {} Session(s) → {}",
-            sessions.len(),
+            "synced {copied} Log File(s) into {} Day(s) → {}",
+            days.len(),
             cfg.out.display()
         );
     }
@@ -445,70 +732,37 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
     Ok(copied)
 }
 
-/// Group robot files that start within CLUSTER_SECS into one Session.
-/// Driver Station logs attach to the nearest Session within DS_ATTACH_SECS;
-/// leftovers are dropped — a FIRST_DS file is not a Session by itself.
-fn group_sessions(files: &[IncomingFile]) -> (Vec<SessionPlan>, Vec<IncomingFile>) {
-    let mut robot: Vec<&IncomingFile> = files
-        .iter()
-        .filter(|f| f.kind != FileKind::DriverStation)
-        .collect();
-    robot.sort_by_key(|f| f.start);
-
-    let mut sessions: Vec<SessionPlan> = Vec::new();
-    for file in robot {
-        if file.stamped {
-            if let Some(existing) = sessions
-                .iter_mut()
-                .find(|s| s.stamped && (file.start - s.start).abs() <= CLUSTER_SECS)
-            {
-                existing.files.push(file.clone());
-                if file.start < existing.start {
-                    existing.start = file.start;
-                }
-                continue;
-            }
-        }
-        sessions.push(SessionPlan {
-            start: file.start,
-            stamped: file.stamped,
-            files: vec![file.clone()],
-        });
+/// Place every Log File on its Pacific-Time Day. DS files stay even with no robot log.
+fn group_days(files: &[IncomingFile]) -> Vec<DayPlan> {
+    use std::collections::BTreeMap;
+    let mut days: BTreeMap<String, Vec<IncomingFile>> = BTreeMap::new();
+    for file in files {
+        days.entry(crate::timeline::pacific_day(file.start))
+            .or_default()
+            .push(file.clone());
     }
-
-    let mut ds: Vec<&IncomingFile> = files
-        .iter()
-        .filter(|f| f.kind == FileKind::DriverStation)
-        .collect();
-    ds.sort_by_key(|f| f.start);
-
-    let mut orphans = Vec::new();
-    for file in ds {
-        if let Some(existing) = sessions
-            .iter_mut()
-            .filter(|s| s.stamped && (file.start - s.start).abs() <= DS_ATTACH_SECS)
-            .min_by_key(|s| (file.start - s.start).abs())
-        {
-            existing.files.push(file.clone());
-        } else {
-            orphans.push(file.clone());
-        }
-    }
-
-    sessions.sort_by_key(|s| s.start);
-    (sessions, orphans)
+    days.into_iter()
+        .map(|(day, files)| DayPlan { day, files })
+        .collect()
 }
 
-fn collect_local(root: &Path, force_ds: bool) -> Result<Vec<IncomingFile>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSourceKind {
+    Robot,
+    DriverStation,
+    Photon,
+}
+
+fn collect_local(root: &Path, source_kind: LocalSourceKind) -> Result<Vec<IncomingFile>> {
     let mut out = Vec::new();
-    visit_local(root, root, force_ds, &mut out)?;
+    visit_local(root, root, source_kind, &mut out)?;
     Ok(out)
 }
 
 fn visit_local(
     root: &Path,
     dir: &Path,
-    force_ds: bool,
+    source_kind: LocalSourceKind,
     out: &mut Vec<IncomingFile>,
 ) -> Result<()> {
     let entries = match fs::read_dir(dir) {
@@ -519,16 +773,33 @@ fn visit_local(
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            visit_local(root, &path, force_ds, out)?;
+            visit_local(root, &path, source_kind, out)?;
             continue;
         }
-        let name = path
+        let raw_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        let Some(kind) = classify_name(&name, force_ds) else {
-            continue;
+        let (name, kind) = match source_kind {
+            LocalSourceKind::Photon => {
+                if !is_photon_log_file(&raw_name) {
+                    continue;
+                }
+                (photon_dest_name(None, &raw_name, false), FileKind::Photon)
+            }
+            LocalSourceKind::DriverStation => {
+                let Some(k) = classify_name(&raw_name, true) else {
+                    continue;
+                };
+                (raw_name, k)
+            }
+            LocalSourceKind::Robot => {
+                let Some(k) = classify_name(&raw_name, false) else {
+                    continue;
+                };
+                (raw_name, k)
+            }
         };
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         if size == 0 {
@@ -551,16 +822,53 @@ fn visit_local(
     Ok(())
 }
 
+fn is_photon_log_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".log") || lower.ends_with(".wpilog")
+}
+
+fn photon_dest_name(host_label: Option<&str>, remote_name: &str, multi: bool) -> String {
+    let lower = remote_name.to_ascii_lowercase();
+    let has_photon = lower.contains("photon");
+    if let Some(label) = host_label {
+        let clean: String = label
+            .trim_end_matches(".local")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        if !clean.is_empty() && (multi || !has_photon) {
+            let prefix = if clean.to_ascii_lowercase().contains("photon") {
+                clean
+            } else {
+                format!("photon-{clean}")
+            };
+            return format!("{prefix}_{remote_name}");
+        }
+    }
+    if has_photon {
+        remote_name.to_string()
+    } else {
+        format!("photon_{remote_name}")
+    }
+}
+
 fn classify_name(name: &str, force_ds: bool) -> Option<FileKind> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".hoot") {
         return Some(FileKind::Hoot);
+    }
+    if lower.ends_with(".log") && lower.contains("photon") {
+        return Some(FileKind::Photon);
     }
     if !lower.ends_with(".wpilog") {
         return None;
     }
     if force_ds || lower.contains("first_ds") {
         Some(FileKind::DriverStation)
+    } else if lower.contains("photon") {
+        Some(FileKind::Photon)
     } else {
         Some(FileKind::RobotWpilog)
     }
@@ -570,13 +878,27 @@ fn start_from_path(path: &Path, root: &Path, mtime: SystemTime) -> (i64, bool) {
     if let Some(stamp) = path
         .file_name()
         .and_then(|n| n.to_str())
-        .and_then(parse_stamp)
+        .and_then(crate::timeline::parse_stamp)
     {
         return (stamp, true);
     }
+    if let Some(parent) = path.parent() {
+        if let Some(name) = parent.file_name().and_then(|n| n.to_str()) {
+            if let Some(noon) = crate::timeline::day_noon(name) {
+                return (noon, true);
+            }
+        }
+        if let Some(grand) = parent.parent() {
+            if let Some(name) = grand.file_name().and_then(|n| n.to_str()) {
+                if let Some(noon) = crate::timeline::day_noon(name) {
+                    return (noon, true);
+                }
+            }
+        }
+    }
     if let Ok(rel) = path.strip_prefix(root) {
         for part in rel.iter() {
-            if let Some(stamp) = part.to_str().and_then(parse_stamp) {
+            if let Some(stamp) = part.to_str().and_then(crate::timeline::parse_stamp) {
                 return (stamp, true);
             }
         }
@@ -588,191 +910,6 @@ fn start_from_path(path: &Path, root: &Path, mtime: SystemTime) -> (i64, bool) {
     (start, false)
 }
 
-fn parse_stamp(name: &str) -> Option<i64> {
-    compact_stamp(name)
-        .or_else(|| dashed_stamp(name))
-        .or_else(|| short_dashed_stamp(name))
-        .or_else(|| dotted_stamp(name))
-}
-
-/// WPILIB_20261105_232301 or …_20261105_232301_event_Q15
-fn compact_stamp(name: &str) -> Option<i64> {
-    let bytes = name.as_bytes();
-    if bytes.len() < 15 {
-        return None;
-    }
-    for i in 0..=bytes.len() - 15 {
-        if !is_ymd(&bytes[i..i + 8]) {
-            continue;
-        }
-        if bytes[i + 8] != b'_' {
-            continue;
-        }
-        if !is_hms(&bytes[i + 9..i + 15]) {
-            continue;
-        }
-        return ymd_hms_to_unix(
-            atoi(&bytes[i..i + 4])?,
-            atoi(&bytes[i + 4..i + 6])?,
-            atoi(&bytes[i + 6..i + 8])?,
-            atoi(&bytes[i + 9..i + 11])?,
-            atoi(&bytes[i + 11..i + 13])?,
-            atoi(&bytes[i + 13..i + 15])?,
-            true,
-        );
-    }
-    None
-}
-
-/// akit_2026-11-05_15-23-01
-fn dashed_stamp(name: &str) -> Option<i64> {
-    let bytes = name.as_bytes();
-    if bytes.len() < 19 {
-        return None;
-    }
-    for i in 0..=bytes.len() - 19 {
-        if !is_ymd_dashed(&bytes[i..i + 10]) {
-            continue;
-        }
-        if bytes[i + 10] != b'_' {
-            continue;
-        }
-        if !is_hms_sep(&bytes[i + 11..i + 19], b'-') {
-            continue;
-        }
-        return ymd_hms_to_unix(
-            atoi(&bytes[i..i + 4])?,
-            atoi(&bytes[i + 5..i + 7])?,
-            atoi(&bytes[i + 8..i + 10])?,
-            atoi(&bytes[i + 11..i + 13])?,
-            atoi(&bytes[i + 14..i + 16])?,
-            atoi(&bytes[i + 17..i + 19])?,
-            false,
-        );
-    }
-    None
-}
-
-/// akit_26-10-25_13-22-37 (AdvantageKit short year)
-fn short_dashed_stamp(name: &str) -> Option<i64> {
-    let bytes = name.as_bytes();
-    if bytes.len() < 17 {
-        return None;
-    }
-    for i in 0..=bytes.len() - 17 {
-        if !bytes[i..i + 2].iter().all(|c| c.is_ascii_digit())
-            || bytes[i + 2] != b'-'
-            || !bytes[i + 3..i + 5].iter().all(|c| c.is_ascii_digit())
-            || bytes[i + 5] != b'-'
-            || !bytes[i + 6..i + 8].iter().all(|c| c.is_ascii_digit())
-            || bytes[i + 8] != b'_'
-            || !is_hms_sep(&bytes[i + 9..i + 17], b'-')
-        {
-            continue;
-        }
-        let year = 2000 + atoi(&bytes[i..i + 2])?;
-        return ymd_hms_to_unix(
-            year,
-            atoi(&bytes[i + 3..i + 5])?,
-            atoi(&bytes[i + 6..i + 8])?,
-            atoi(&bytes[i + 9..i + 11])?,
-            atoi(&bytes[i + 12..i + 14])?,
-            atoi(&bytes[i + 15..i + 17])?,
-            false,
-        );
-    }
-    None
-}
-
-/// Phoenix folder 2026-11-05_15.23.01
-fn dotted_stamp(name: &str) -> Option<i64> {
-    let bytes = name.as_bytes();
-    if bytes.len() < 19 {
-        return None;
-    }
-    for i in 0..=bytes.len() - 19 {
-        if !is_ymd_dashed(&bytes[i..i + 10]) {
-            continue;
-        }
-        if bytes[i + 10] != b'_' {
-            continue;
-        }
-        if !is_hms_sep(&bytes[i + 11..i + 19], b'.') {
-            continue;
-        }
-        return ymd_hms_to_unix(
-            atoi(&bytes[i..i + 4])?,
-            atoi(&bytes[i + 5..i + 7])?,
-            atoi(&bytes[i + 8..i + 10])?,
-            atoi(&bytes[i + 11..i + 13])?,
-            atoi(&bytes[i + 14..i + 16])?,
-            atoi(&bytes[i + 17..i + 19])?,
-            false,
-        );
-    }
-    None
-}
-
-fn is_ymd(b: &[u8]) -> bool {
-    b.len() >= 8 && b[..8].iter().all(|c| c.is_ascii_digit())
-}
-
-fn is_hms(b: &[u8]) -> bool {
-    b.len() >= 6 && b[..6].iter().all(|c| c.is_ascii_digit())
-}
-
-fn is_ymd_dashed(b: &[u8]) -> bool {
-    b.len() >= 10
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-}
-
-fn is_hms_sep(b: &[u8], sep: u8) -> bool {
-    b.len() >= 8
-        && b[0..2].iter().all(|c| c.is_ascii_digit())
-        && b[2] == sep
-        && b[3..5].iter().all(|c| c.is_ascii_digit())
-        && b[5] == sep
-        && b[6..8].iter().all(|c| c.is_ascii_digit())
-}
-
-fn atoi(b: &[u8]) -> Option<i32> {
-    let s = std::str::from_utf8(b).ok()?;
-    s.parse().ok()
-}
-
-fn ymd_hms_to_unix(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32, utc: bool) -> Option<i64> {
-    use chrono::TimeZone;
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
-        return None;
-    }
-    if !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&s) {
-        return None;
-    }
-    let date = chrono::NaiveDate::from_ymd_opt(y, mo as u32, d as u32)?;
-    let time = chrono::NaiveTime::from_hms_opt(h as u32, mi as u32, s as u32)?;
-    let naive = date.and_time(time);
-    if utc {
-        Some(naive.and_utc().timestamp())
-    } else {
-        chrono::Local
-            .from_local_datetime(&naive)
-            .single()
-            .map(|t| t.timestamp())
-    }
-}
-
-fn stamp_label(unix: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local
-        .timestamp_opt(unix, 0)
-        .single()
-        .map(|t| t.format("%Y-%m-%d_%H-%M-%S").to_string())
-        .unwrap_or_else(|| "1970-01-01_00-00-00".into())
-}
 
 fn dest_for(dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
     let dest = dir.join(name);
@@ -822,11 +959,6 @@ async fn push_cloud(cfg: &SyncConfig) -> Result<CloudPush> {
     };
     if !cloud_root_ready(cloud) {
         return Ok(CloudPush::Unavailable);
-    }
-    let dropped = drop_ds_only(cloud)?;
-    if dropped > 0 {
-        println!("dropped {dropped} Driver Station Log File(s) with no robot Session from cloud");
-        remove_empty_dirs(cloud)?;
     }
     if !internet_up().await {
         return Ok(CloudPush::Unavailable);
@@ -880,7 +1012,7 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        if classify_name(&name, false).is_none() {
+        if !should_mirror(&name) {
             continue;
         }
         let size = path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -920,15 +1052,10 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
     Ok(copied)
 }
 
-fn session_dir(out: &Path, session: &SessionPlan) -> PathBuf {
-    let (day, time) = stamp_parts(session.start);
-    out.join(day).join(time)
-}
-
-fn stamp_parts(unix: i64) -> (String, String) {
-    let label = stamp_label(unix);
-    let (day, time) = label.split_once('_').unwrap_or((label.as_str(), "00-00-00"));
-    (day.to_string(), time.to_string())
+fn should_mirror(name: &str) -> bool {
+    classify_name(name, false).is_some()
+        || name == crate::timeline::TIMELINE_FILE
+        || ((name.starts_with("prematch") || name.starts_with("postmatch")) && name.ends_with(".json"))
 }
 
 fn copy_local(src: &Path, dest_dir: &Path, name: &str, size: u64) -> Result<()> {
@@ -955,72 +1082,126 @@ fn rehome_store(out: &Path) -> Result<usize> {
         return Ok(0);
     }
     drop_empty_logs(out)?;
-    let dropped = drop_ds_only(out)?;
-    if dropped > 0 {
-        println!("dropped {dropped} Driver Station Log File(s) with no robot Session");
-    }
-    let files = collect_local(out, false)?;
-    let mut moved = 0usize;
+    let mut moved = flatten_time_subdirs(out)?;
+    moved += rehome_nested_sidecars(out)?;
+    let files = collect_local(out, LocalSourceKind::Robot)?;
     if !files.is_empty() {
-        let (sessions, _) = group_sessions(&files);
-        for session in &sessions {
-            let dest = session_dir(out, session);
+        for day in group_days(&files) {
+            let dest = out.join(&day.day);
             fs::create_dir_all(&dest)?;
-            for file in &session.files {
+            for file in &day.files {
                 if let FileSource::Local(src) = &file.source {
                     moved += relocate(src, &dest, &file.name)?;
                 }
             }
+            let _ = crate::timeline::rebuild(&dest);
         }
     }
     remove_empty_dirs(out)?;
     if moved > 0 {
-        println!("rehomed {moved} Log File(s) under day folders");
+        println!("rehomed {moved} Log File(s) into Day folders");
     }
     Ok(moved)
 }
 
-fn drop_ds_only(root: &Path) -> Result<usize> {
-    drop_ds_only_dir(root)
+fn flatten_time_subdirs(out: &Path) -> Result<usize> {
+    let Ok(days) = fs::read_dir(out) else {
+        return Ok(0);
+    };
+    let mut moved = 0usize;
+    for day in days.flatten() {
+        let day_dir = day.path();
+        if !day_dir.is_dir() {
+            continue;
+        }
+        let Some(day_name) = day_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !crate::timeline::is_day_name(day_name) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&day_dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let nested = child.path();
+            if !nested.is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&nested) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let src = file.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let name = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if classify_name(&name, false).is_none() {
+                    continue;
+                }
+                moved += relocate(&src, &day_dir, &name)?;
+            }
+        }
+    }
+    Ok(moved)
 }
 
-fn drop_ds_only_dir(dir: &Path) -> Result<usize> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(0),
+fn rehome_nested_sidecars(out: &Path) -> Result<usize> {
+    let Ok(days) = fs::read_dir(out) else {
+        return Ok(0);
     };
-    let mut files = Vec::new();
-    let mut dirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            dirs.push(path);
-        } else {
-            files.push(path);
+    let mut moved = 0usize;
+    for day in days.flatten() {
+        let day_dir = day.path();
+        if !day_dir.is_dir() {
+            continue;
+        }
+        let Some(day_name) = day_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !crate::timeline::is_day_name(day_name) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&day_dir) else {
+            continue;
+        };
+        for child in children.flatten() {
+            let nested = child.path();
+            if !nested.is_dir() {
+                continue;
+            }
+            let time = nested
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("session");
+            let Ok(files) = fs::read_dir(&nested) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let src = file.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let dest_name = if fname == "postmatch.json" {
+                    format!("postmatch-{time}.json")
+                } else if fname == "prematch.json" {
+                    format!("prematch-{time}.json")
+                } else if should_mirror(fname) && classify_name(fname, false).is_none() {
+                    fname.to_string()
+                } else {
+                    continue;
+                };
+                moved += relocate(&src, &day_dir, &dest_name)?;
+            }
         }
     }
-    let mut dropped = 0usize;
-    for child in &dirs {
-        dropped += drop_ds_only_dir(child)?;
-    }
-    let mut has_robot = false;
-    let mut ds = Vec::new();
-    for path in files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        match classify_name(name, false) {
-            Some(FileKind::DriverStation) => ds.push(path),
-            Some(_) => has_robot = true,
-            None => {}
-        }
-    }
-    if !has_robot {
-        for path in ds {
-            fs::remove_file(&path)
-                .map_err(|e| format!("deleting {}: {e}", path.display()))?;
-            dropped += 1;
-        }
-    }
-    Ok(dropped)
+    Ok(moved)
 }
 
 fn relocate(src: &Path, dest_dir: &Path, name: &str) -> Result<usize> {
@@ -1085,48 +1266,93 @@ impl client::Handler for AcceptAll {
     }
 }
 
-async fn connect(host: &str) -> Result<(Handle<AcceptAll>, SftpSession)> {
-    let config = client::Config::default();
-    let addr = (host, 22u16);
-    let stream = tokio::time::timeout(Duration::from_secs(8), tokio::net::TcpStream::connect(addr))
+async fn connect_sftp(host: &str, creds: &[(String, String)]) -> Result<(Handle<AcceptAll>, SftpSession)> {
+    let mut last_err: Option<String> = None;
+    for (user, pass) in creds {
+        let config = client::Config::default();
+        let addr = (host, 22u16);
+        let stream = tokio::time::timeout(
+            Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            tokio::net::TcpStream::connect(addr),
+        )
         .await
         .map_err(|_| format!("timed out connecting to {host}:22"))?
         .map_err(|e| format!("connecting to {host}:22: {e}"))?;
-    let mut handle = client::connect_stream(std::sync::Arc::new(config), stream, AcceptAll)
-        .await
-        .map_err(|e| format!("ssh to {host}: {e}"))?;
-    let user = env_or("PENGUIN_QUALITY_ROBOT_USER", ROBOT_USER);
-    let pass = env_or("PENGUIN_QUALITY_ROBOT_PASSWORD", ROBOT_PASS);
-    let ok = handle
-        .authenticate_password(&user, &pass)
-        .await
-        .map_err(|e| format!("auth: {e}"))?;
-    if !ok.success() {
-        return Err(format!("password auth failed for {user}@{host}").into());
+        let mut handle = client::connect_stream(std::sync::Arc::new(config), stream, AcceptAll)
+            .await
+            .map_err(|e| format!("ssh to {host}: {e}"))?;
+        let ok = handle
+            .authenticate_password(user, pass)
+            .await
+            .map_err(|e| format!("auth: {e}"))?;
+        if !ok.success() {
+            last_err = Some(format!("password auth failed for {user}@{host}"));
+            continue;
+        }
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("ssh channel: {e}"))?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| format!("sftp subsystem: {e}"))?;
+        let sftp = SftpSession::new(channel.into_stream())
+            .await
+            .map_err(|e| format!("sftp session: {e}"))?;
+        return Ok((handle, sftp));
     }
-    let channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("ssh channel: {e}"))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| format!("sftp subsystem: {e}"))?;
-    let sftp = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| format!("sftp session: {e}"))?;
-    Ok((handle, sftp))
+    Err(last_err
+        .unwrap_or_else(|| format!("no credentials for {host}"))
+        .into())
 }
 
-async fn collect_remote(host: &str, remote_dir: &str) -> Result<Vec<IncomingFile>> {
-    let (_handle, sftp) = connect(host).await?;
+async fn connect_robot(host: &str) -> Result<(Handle<AcceptAll>, SftpSession)> {
+    let user = env_or("PENGUIN_QUALITY_ROBOT_USER", ROBOT_USER);
+    let pass = env_or("PENGUIN_QUALITY_ROBOT_PASSWORD", ROBOT_PASS);
+    connect_sftp(host, &[(user, pass)]).await
+}
+
+async fn connect_photon(target: &PhotonTarget) -> Result<(Handle<AcceptAll>, SftpSession)> {
+    let creds = target.creds();
+    connect_sftp(&target.host, &creds).await
+}
+
+async fn collect_remote_robot(host: &str, remote_dir: &str) -> Result<Vec<IncomingFile>> {
+    let (_handle, sftp) = connect_robot(host).await?;
     let mut out = Vec::new();
-    list_remote(&sftp, remote_dir, remote_dir, &mut out).await?;
+    list_remote_robot(&sftp, remote_dir, remote_dir, &mut out).await?;
     println!("found {} robot Log Files on {host}", out.len());
     Ok(out)
 }
 
-async fn list_remote(
+async fn collect_remote_photon(
+    target: &PhotonTarget,
+    target_idx: usize,
+    multi: bool,
+) -> Result<Vec<IncomingFile>> {
+    let (_handle, sftp) = connect_photon(target).await?;
+    let mut out = Vec::new();
+    let label = target.label.as_deref().or(Some(target.host.as_str()));
+    list_remote_photon(
+        &sftp,
+        &target.logs,
+        &target.logs,
+        target_idx,
+        label,
+        multi,
+        &mut out,
+    )
+    .await?;
+    println!(
+        "found {} PhotonVision Log File(s) on {}",
+        out.len(),
+        target.host
+    );
+    Ok(out)
+}
+
+async fn list_remote_robot(
     sftp: &SftpSession,
     root: &str,
     dir: &str,
@@ -1147,7 +1373,7 @@ async fn list_remote(
             format!("{dir}/{name}")
         };
         if entry.file_type().is_dir() {
-            Box::pin(list_remote(sftp, root, &path, out)).await?;
+            Box::pin(list_remote_robot(sftp, root, &path, out)).await?;
             continue;
         }
         let Some(kind) = classify_name(&name, false) else {
@@ -1166,19 +1392,72 @@ async fn list_remote(
             start,
             stamped,
             size,
-            source: FileSource::Remote(path),
+            source: FileSource::RobotRemote(path),
+        });
+    }
+    Ok(())
+}
+
+async fn list_remote_photon(
+    sftp: &SftpSession,
+    root: &str,
+    dir: &str,
+    target_idx: usize,
+    host_label: Option<&str>,
+    multi: bool,
+    out: &mut Vec<IncomingFile>,
+) -> Result<()> {
+    let entries = sftp
+        .read_dir(dir)
+        .await
+        .map_err(|e| format!("listing {dir}: {e}"))?;
+    for entry in entries {
+        let raw_name = entry.file_name();
+        if raw_name == "." || raw_name == ".." {
+            continue;
+        }
+        let path = if dir.ends_with('/') {
+            format!("{dir}{raw_name}")
+        } else {
+            format!("{dir}/{raw_name}")
+        };
+        if entry.file_type().is_dir() {
+            Box::pin(list_remote_photon(
+                sftp, root, &path, target_idx, host_label, multi, out,
+            ))
+            .await?;
+            continue;
+        }
+        if !is_photon_log_file(&raw_name) {
+            continue;
+        }
+        let attrs = entry.metadata();
+        let size = attrs.size.unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        let mtime = attrs.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let (start, stamped) = start_from_remote(&path, root, &raw_name, mtime);
+        let dest_name = photon_dest_name(host_label, &raw_name, multi);
+        out.push(IncomingFile {
+            name: dest_name,
+            kind: FileKind::Photon,
+            start,
+            stamped,
+            size,
+            source: FileSource::PhotonRemote { target_idx, path },
         });
     }
     Ok(())
 }
 
 fn start_from_remote(path: &str, root: &str, name: &str, mtime: SystemTime) -> (i64, bool) {
-    if let Some(stamp) = parse_stamp(name) {
+    if let Some(stamp) = crate::timeline::parse_stamp(name) {
         return (stamp, true);
     }
     let rel = path.strip_prefix(root).unwrap_or(path);
     for part in rel.split('/') {
-        if let Some(stamp) = parse_stamp(part) {
+        if let Some(stamp) = crate::timeline::parse_stamp(part) {
             return (stamp, true);
         }
     }
@@ -1189,14 +1468,14 @@ fn start_from_remote(path: &str, root: &str, name: &str, mtime: SystemTime) -> (
     (start, false)
 }
 
-async fn pull_remote_files(host: &str, out: &Path, sessions: &[SessionPlan]) -> Result<usize> {
-    let needed: Vec<(String, PathBuf, u64, i64)> = sessions
+async fn pull_robot_remote_files(host: &str, out: &Path, days: &[DayPlan]) -> Result<usize> {
+    let needed: Vec<(String, PathBuf, u64, i64)> = days
         .iter()
-        .flat_map(|s| {
-            s.files.iter().filter_map(|f| match &f.source {
-                FileSource::Remote(remote) => dest_for(&session_dir(out, s), &f.name, f.size)
+        .flat_map(|d| {
+            d.files.iter().filter_map(|f| match &f.source {
+                FileSource::RobotRemote(remote) => dest_for(&out.join(&d.day), &f.name, f.size)
                     .map(|dest| (remote.clone(), dest, f.size, f.start)),
-                FileSource::Local(_) => None,
+                _ => None,
             })
         })
         .collect();
@@ -1204,18 +1483,59 @@ async fn pull_remote_files(host: &str, out: &Path, sessions: &[SessionPlan]) -> 
         return Ok(0);
     }
     println!("downloading {} file(s) from {host} …", needed.len());
-    let (_handle, sftp) = connect(host).await?;
+    let (_handle, sftp) = connect_robot(host).await?;
+    pull_needed(&sftp, needed).await
+}
+
+async fn pull_photon_remote_files(
+    target: &PhotonTarget,
+    target_idx: usize,
+    out: &Path,
+    days: &[DayPlan],
+) -> Result<usize> {
+    let needed: Vec<(String, PathBuf, u64, i64)> = days
+        .iter()
+        .flat_map(|d| {
+            d.files.iter().filter_map(|f| match &f.source {
+                FileSource::PhotonRemote {
+                    target_idx: idx,
+                    path: remote,
+                } if *idx == target_idx => dest_for(&out.join(&d.day), &f.name, f.size)
+                    .map(|dest| (remote.clone(), dest, f.size, f.start)),
+                _ => None,
+            })
+        })
+        .collect();
+    if needed.is_empty() {
+        return Ok(0);
+    }
+    println!(
+        "downloading {} PhotonVision file(s) from {} …",
+        needed.len(),
+        target.host
+    );
+    let (_handle, sftp) = connect_photon(target).await?;
+    pull_needed(&sftp, needed).await
+}
+
+async fn pull_needed(sftp: &SftpSession, needed: Vec<(String, PathBuf, u64, i64)>) -> Result<usize> {
     let mut copied = 0usize;
     for (remote, dest, _size, start) in needed {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         if dest.exists() {
-            println!("    replace {} ← {remote}", dest.file_name().unwrap().to_string_lossy());
+            println!(
+                "    replace {} ← {remote}",
+                dest.file_name().unwrap().to_string_lossy()
+            );
         } else {
-            println!("    {} ← {remote}", dest.file_name().unwrap().to_string_lossy());
+            println!(
+                "    {} ← {remote}",
+                dest.file_name().unwrap().to_string_lossy()
+            );
         }
-        download_file(&sftp, &remote, &dest, start).await?;
+        download_file(sftp, &remote, &dest, start).await?;
         copied += 1;
     }
     Ok(copied)
@@ -1311,132 +1631,50 @@ mod tests {
         }
     }
 
-    fn unstamped(name: &str, kind: FileKind, start: i64) -> IncomingFile {
-        IncomingFile {
-            name: name.into(),
-            kind,
-            start,
-            stamped: false,
-            size: 1,
-            source: FileSource::Local(PathBuf::from(name)),
-        }
-    }
-
     #[test]
-    fn parses_wpilib_compact_stamp() {
-        let t = parse_stamp("WPILIB_20261105_152301.wpilog").unwrap();
-        assert_eq!(t, ymd_hms_to_unix(2026, 11, 5, 15, 23, 1, true).unwrap());
-    }
-
-    #[test]
-    fn parses_akit_dashed_stamp() {
-        let t = parse_stamp("akit_2026-11-05_15-23-01.wpilog").unwrap();
-        assert_eq!(stamp_label(t), "2026-11-05_15-23-01");
-    }
-
-    #[test]
-    fn parses_phoenix_folder_stamp() {
-        let t = parse_stamp("2026-11-05_15.23.01").unwrap();
-        assert_eq!(stamp_label(t), "2026-11-05_15-23-01");
-    }
-
-    #[test]
-    fn parses_akit_short_year() {
-        let t = parse_stamp("akit_26-10-25_13-22-37.wpilog").unwrap();
-        assert_eq!(stamp_label(t), "2026-10-25_13-22-37");
-    }
-
-    #[test]
-    fn ds_utc_name_matches_local_hoot_day() {
-        let hoot = parse_stamp("2026-11-05_16-08-09.hoot").unwrap();
-        let ds = parse_stamp("FIRST_DS_20261106_000809.wpilog").unwrap();
-        let (hoot_day, hoot_time) = stamp_parts(hoot);
-        let (ds_day, ds_time) = stamp_parts(ds);
-        assert_eq!(hoot_day, "2026-11-05");
-        assert_eq!(hoot_time, "16-08-09");
-        assert_eq!(ds_day, hoot_day);
-        assert_eq!(ds_time, hoot_time);
-    }
-
-    #[test]
-    fn same_deploy_clusters() {
+    fn same_pacific_day_keeps_all_files() {
+        let t = crate::timeline::ymd_hms_to_unix(2026, 11, 5, 15, 23, 1, false).unwrap();
         let files = vec![
-            file("akit_2026-11-05_15-23-01.wpilog", FileKind::RobotWpilog, 1_000),
-            file("rio.hoot", FileKind::Hoot, 1_010),
-            file("canivore.hoot", FileKind::Hoot, 1_012),
+            file("akit_2026-11-05_15-23-01.wpilog", FileKind::RobotWpilog, t),
+            file("rio.hoot", FileKind::Hoot, t + 10),
+            file("canivore.hoot", FileKind::Hoot, t + 12),
+            file("FIRST_DS.wpilog", FileKind::DriverStation, t + 20 * 60),
         ];
-        let (sessions, orphans) = group_sessions(&files);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].files.len(), 3);
-        assert!(orphans.is_empty());
+        let days = group_days(&files);
+        assert_eq!(days.len(), 1);
+        assert_eq!(days[0].day, "2026-11-05");
+        assert_eq!(days[0].files.len(), 4);
     }
 
     #[test]
-    fn later_deploy_is_its_own_session() {
+    fn later_day_is_its_own_folder() {
+        let a = crate::timeline::ymd_hms_to_unix(2026, 11, 5, 15, 23, 1, false).unwrap();
+        let b = crate::timeline::ymd_hms_to_unix(2026, 11, 6, 9, 0, 0, false).unwrap();
         let files = vec![
-            file("akit_a.wpilog", FileKind::RobotWpilog, 1_000),
-            file("a.hoot", FileKind::Hoot, 1_005),
-            file("akit_b.wpilog", FileKind::RobotWpilog, 1_000 + 29),
-            file("b.hoot", FileKind::Hoot, 1_000 + 34),
+            file("akit_a.wpilog", FileKind::RobotWpilog, a),
+            file("akit_b.wpilog", FileKind::RobotWpilog, b),
         ];
-        let (sessions, _) = group_sessions(&files);
-        assert_eq!(sessions.len(), 2);
-        assert_eq!(sessions[0].files.len(), 2);
-        assert_eq!(sessions[1].files.len(), 2);
+        let days = group_days(&files);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].day, "2026-11-05");
+        assert_eq!(days[1].day, "2026-11-06");
     }
 
     #[test]
-    fn ds_attaches_to_nearby_session() {
-        let files = vec![
-            file("akit.wpilog", FileKind::RobotWpilog, 1_000),
-            file("FIRST_DS_20261105_152301.wpilog", FileKind::DriverStation, 1_020),
-        ];
-        let (sessions, orphans) = group_sessions(&files);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].files.len(), 2);
-        assert!(orphans.is_empty());
-    }
-
-    #[test]
-    fn ds_far_away_is_orphan() {
-        let files = vec![
-            file("akit.wpilog", FileKind::RobotWpilog, 1_000),
-            file("FIRST_DS.wpilog", FileKind::DriverStation, 1_000 + 20 * 60),
-        ];
-        let (sessions, orphans) = group_sessions(&files);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(orphans.len(), 1);
-    }
-
-    #[test]
-    fn drop_ds_only_keeps_sessions_with_robot_logs() {
-        let root = std::env::temp_dir().join("pq-drop-ds");
+    fn rehome_flattens_session_subfolders() {
+        let root = std::env::temp_dir().join("pq-rehome-days");
         let _ = fs::remove_dir_all(&root);
-        let session = root.join("2026-11-05").join("16-08-09");
-        let orphan = root.join("2026-08-08").join("driverstation");
-        fs::create_dir_all(&session).unwrap();
-        fs::create_dir_all(&orphan).unwrap();
-        fs::write(session.join("akit.wpilog"), b"robot").unwrap();
-        fs::write(session.join("FIRST_DS_20261105_160809.wpilog"), b"keep").unwrap();
-        fs::write(orphan.join("FIRST_DS_20260808_152226.wpilog"), b"gone").unwrap();
-        assert_eq!(drop_ds_only(&root).unwrap(), 1);
-        remove_empty_dirs(&root).unwrap();
-        assert!(session.join("akit.wpilog").is_file());
-        assert!(session.join("FIRST_DS_20261105_160809.wpilog").is_file());
-        assert!(!orphan.exists());
+        let nested = root.join("2026-11-05").join("16-08-09");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("akit.wpilog"), b"robot").unwrap();
+        fs::write(nested.join("FIRST_DS_20261106_000809.wpilog"), b"ds").unwrap();
+        fs::write(nested.join("postmatch.json"), b"{}").unwrap();
+        assert!(rehome_store(&root).unwrap() >= 2);
+        let day = root.join("2026-11-05");
+        assert!(day.join("akit.wpilog").is_file());
+        assert!(day.join("FIRST_DS_20261106_000809.wpilog").is_file());
+        assert!(!nested.exists() || fs::read_dir(&nested).map(|i| i.count()).unwrap_or(0) == 0);
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn unstamped_akit_files_are_each_a_session() {
-        let files = vec![
-            unstamped("akit_238a0c424e5b0193.wpilog", FileKind::RobotWpilog, 1_000),
-            unstamped("akit_655e9d5753584540.wpilog", FileKind::RobotWpilog, 1_002),
-            unstamped("akit_b72d7a588ed44175.wpilog", FileKind::RobotWpilog, 1_004),
-        ];
-        let (sessions, _) = group_sessions(&files);
-        assert_eq!(sessions.len(), 3);
-        assert!(sessions.iter().all(|s| s.files.len() == 1 && !s.stamped));
     }
 
     #[test]
@@ -1492,5 +1730,124 @@ mod tests {
         assert!(!fms_from_control_word(0b001011)); // enabled + auto + ds
         assert!(fms_from_control_word(FMS_ATTACHED_BIT));
         assert!(fms_from_control_word(0b110000)); // fms + ds
+    }
+
+    #[test]
+    fn classify_and_disambiguate_photon_logs() {
+        assert_eq!(
+            classify_name("photonvision-2026-11-05_15-23-01.log", false),
+            Some(FileKind::Photon)
+        );
+        assert_eq!(
+            classify_name("photon_2026-11-05_15-23-01.wpilog", false),
+            Some(FileKind::Photon)
+        );
+        assert_eq!(
+            photon_dest_name(Some("photonvision.local"), "photonvision-2026-11-05_15-23-01.log", false),
+            "photonvision-2026-11-05_15-23-01.log"
+        );
+        let multi_name = photon_dest_name(
+            Some("10.62.38.11"),
+            "photonvision-2026-11-05_15-23-01.log",
+            true,
+        );
+        assert_eq!(multi_name, "photon-10-62-38-11_photonvision-2026-11-05_15-23-01.log");
+        assert_eq!(crate::timeline::log_kind(&multi_name), Some("photon"));
+        assert!(crate::timeline::parse_stamp(&multi_name).is_some());
+    }
+
+    #[test]
+    fn resolves_multiple_photon_hosts_from_deploy_rules() {
+        let root = std::env::temp_dir().join("pq-sync-deploy-photon");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("rules.yaml"),
+            r#"
+name: 6238
+photon:
+  - photon-front.local
+  - host: 10.62.38.12
+    name: back
+    user: pi
+    password: raspberry
+rules:
+  - id: reboot
+    title: Reboot
+    check: reboot
+"#,
+        )
+        .unwrap();
+
+        let targets = resolve_photon_targets(false, &[], Some(&root), PHOTON_LOGS);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].host, "photon-front.local");
+        assert_eq!(targets[1].host, "10.62.38.12");
+        assert_eq!(targets[1].label.as_deref(), Some("back"));
+        assert_eq!(targets[1].user.as_deref(), Some("pi"));
+        assert_eq!(targets[1].password.as_deref(), Some("raspberry"));
+
+        // CLI overrides deploy
+        let cli = resolve_photon_targets(false, &["10.62.38.99".into()], Some(&root), PHOTON_LOGS);
+        assert_eq!(cli.len(), 1);
+        assert_eq!(cli[0].host, "10.62.38.99");
+
+        // --no-photon disables
+        assert!(resolve_photon_targets(true, &[], Some(&root), PHOTON_LOGS).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_once_places_rio_ds_and_photon_on_same_day_timeline() {
+        let root = std::env::temp_dir().join("pq-sync-three-sources");
+        let _ = fs::remove_dir_all(&root);
+        let rio = root.join("rio");
+        let ds = root.join("ds");
+        let photon = root.join("photon");
+        let out = root.join("library");
+        fs::create_dir_all(&rio).unwrap();
+        fs::create_dir_all(&ds).unwrap();
+        fs::create_dir_all(&photon).unwrap();
+
+        fs::write(rio.join("akit_2026-11-05_16-08-09.wpilog"), b"robotdata").unwrap();
+        fs::write(ds.join("FIRST_DS_20261106_000809.wpilog"), b"dsdata").unwrap();
+        fs::write(
+            photon.join("photonvision-2026-11-05_16-08-09.log"),
+            "[2026-11-05 16:08:09] [General] [INFO] boot\n\
+             [2026-11-05 16:10:09] [General] [INFO] end\n",
+        )
+        .unwrap();
+
+        let cfg = SyncConfig {
+            robot: "robot.local".into(),
+            robot_logs: ROBOT_LOGS.into(),
+            from: Some(rio),
+            photons: vec![],
+            photon_logs: PHOTON_LOGS.into(),
+            photon_from: Some(photon),
+            no_photon: false,
+            cli_photons: vec![],
+            ds,
+            out: out.clone(),
+            cloud: None,
+            deploy: None,
+            dry_run: false,
+            once: true,
+            help: false,
+        };
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let copied = rt.block_on(sync_once(&cfg)).unwrap();
+        assert_eq!(copied, 3);
+
+        let day = out.join("2026-11-05");
+        let tl = crate::timeline::Timeline::load(&day).expect("timeline.json written");
+        let kinds: Vec<&str> = tl.files.iter().map(|f| f.kind.as_str()).collect();
+        assert!(kinds.contains(&"akit"), "kinds={kinds:?}");
+        assert!(kinds.contains(&"ds"), "kinds={kinds:?}");
+        assert!(kinds.contains(&"photon"), "kinds={kinds:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
