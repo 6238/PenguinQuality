@@ -1,16 +1,18 @@
-//! Small pit-crew window. eframe for now; a richer toolkit can wait for phase 2.
+//! Pit-crew UI. Full-window scroll, Postmatch (<15 min auto-load) + Prematch (Utility Mode & Checklist),
+//! automatic NT4 Verdict publishing, zero manual LED buttons.
 
 use crate::checklist::{self, ChecklistConfig, MatchChecklist};
 use crate::nt;
 use crate::report::{self, SavedReport, SessionEntry};
-use crate::settings::{self, Settings};
-use crate::sync;
+use crate::settings::{self, DeploySource, Settings};
+use crate::sync::{self, LiveStatus};
+use crate::timeline;
 use eframe::egui::{
     self, Color32, FontFamily, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BG: Color32 = Color32::from_rgb(10, 14, 20);
 const PANEL: Color32 = Color32::from_rgb(16, 21, 29);
@@ -23,8 +25,16 @@ const RED: Color32 = Color32::from_rgb(224, 62, 74);
 const GREEN: Color32 = Color32::from_rgb(46, 186, 118);
 const AMBER: Color32 = Color32::from_rgb(214, 164, 72);
 
-const CHEZY_Q67: &str =
-    r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Rebuilt\ChezyChamps\cc_Q67";
+/// Auto-load a Match on Postmatch only if it ended less than 15 minutes ago.
+const RECENT_MATCH_WINDOW_SECS: i64 = 15 * 60;
+/// Auto-show a Prematch Report from the last 60 minutes.
+const RECENT_PREMATCH_WINDOW_SECS: i64 = 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Postmatch,
+    Prematch,
+}
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -43,121 +53,46 @@ pub fn run() -> eframe::Result {
 
 struct App {
     settings: Settings,
-    photon_input: String,
     library: PathBuf,
-    session: Option<SessionEntry>,
+    view: View,
+    postmatch_session: Option<SessionEntry>,
+    prematch_session: Option<SessionEntry>,
     checklist_cfg: Option<ChecklistConfig>,
+    checklist_match_input: String,
     checklist_state: Option<(PathBuf, MatchChecklist)>,
+    live: Arc<Mutex<LiveStatus>>,
+    last_seen_utility: Option<String>,
     last_published_key: Option<String>,
-    publish_status: Arc<Mutex<String>>,
     last_scan: Instant,
-    status: String,
+    error_banner: Option<String>,
     sync_started: bool,
     themed: bool,
-    following_latest: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_theme(&cc.egui_ctx);
         let settings = settings::load();
-        let photon_input = settings.photon_hosts.join(", ");
         let library = sync::library_dir();
         let mut app = Self {
             settings,
-            photon_input,
             library,
-            session: None,
+            view: View::Postmatch,
+            postmatch_session: None,
+            prematch_session: None,
             checklist_cfg: None,
+            checklist_match_input: String::new(),
             checklist_state: None,
+            live: Arc::new(Mutex::new(LiveStatus::default())),
+            last_seen_utility: None,
             last_published_key: None,
-            publish_status: Arc::new(Mutex::new("idle".into())),
             last_scan: Instant::now() - Duration::from_secs(10),
-            status: "starting".into(),
+            error_banner: None,
             sync_started: false,
             themed: true,
-            following_latest: true,
         };
-        if app.settings.opened_folder.is_none()
-            && report::latest_match(&app.library).is_none()
-            && Path::new(CHEZY_Q67).is_dir()
-        {
-            app.settings.opened_folder = Some(PathBuf::from(CHEZY_Q67));
-            app.following_latest = false;
-            settings::save(&app.settings);
-        }
-        if app.settings.opened_folder.is_some() {
-            app.following_latest = false;
-        }
         app.refresh();
         app
-    }
-
-    fn reload_checklist(&mut self) {
-        self.checklist_cfg = self.deploy().and_then(checklist::load_items);
-        let Some(session) = &self.session else {
-            self.checklist_state = None;
-            return;
-        };
-        // Shop days (Work Sessions with no competition Match) have no Checklist.
-        let Some(match_num) = session
-            .postmatch
-            .as_ref()
-            .and_then(|r| r.match_number.as_deref())
-            .filter(|m| !m.trim().is_empty())
-        else {
-            self.checklist_state = None;
-            return;
-        };
-        let event = session
-            .postmatch
-            .as_ref()
-            .and_then(|r| r.event.as_deref());
-        let same = self.checklist_state.as_ref().is_some_and(|(dir, st)| {
-            dir == &session.path
-                && st.event.as_deref() == event
-                && st.match_number == match_num
-        });
-        if !same {
-            let loaded = checklist::load_match_state(&session.path, event, match_num);
-            self.checklist_state = Some((session.path.clone(), loaded));
-        }
-    }
-
-    fn maybe_publish_verdict(&mut self, force: bool) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        let Some(rep) = session.latest_report().cloned() else {
-            return;
-        };
-        let key = format!(
-            "{}|{}|{}|{:?}|{:?}|{:?}",
-            session.path.display(),
-            rep.kind,
-            rep.verdict,
-            rep.event,
-            rep.match_number,
-            rep.utility_mode
-        );
-        if !force && self.last_published_key.as_deref() == Some(key.as_str()) {
-            return;
-        }
-        self.last_published_key = Some(key);
-        let host = sync::default_robot_host();
-        let status = Arc::clone(&self.publish_status);
-        if let Ok(mut s) = status.lock() {
-            *s = "publishing…".into();
-        }
-        std::thread::spawn(move || {
-            let text = match nt::publish_saved_blocking(&host, &rep) {
-                Ok(()) => format!("{}", rep.verdict.to_ascii_uppercase()),
-                Err(_) => "robot offline".into(),
-            };
-            if let Ok(mut s) = status.lock() {
-                *s = text;
-            }
-        });
     }
 
     fn start_sync(&mut self) {
@@ -165,103 +100,236 @@ impl App {
             return;
         }
         self.sync_started = true;
-        std::thread::spawn(|| {
-            if let Err(err) = sync::run(&[]) {
+        let live = Arc::clone(&self.live);
+        std::thread::spawn(move || {
+            if let Err(err) = sync::run_watch_with_status(live) {
                 eprintln!("sync: {err}");
             }
         });
-        self.status = "Sync watching".into();
     }
 
-    fn deploy(&self) -> Option<&Path> {
-        self.settings.deploy_directory.as_deref()
+    fn active_deploy(&self) -> Option<(PathBuf, DeploySource)> {
+        if let Some(p) = &self.settings.deploy_directory {
+            return Some((p.clone(), DeploySource::Override));
+        }
+        settings::resolve_deploy_with_source(None)
+    }
+
+    fn deploy(&self) -> Option<PathBuf> {
+        self.active_deploy().map(|(p, _)| p)
     }
 
     fn load_folder(&mut self, path: &Path) -> Option<SessionEntry> {
-        match report::session_with_reports(path, self.deploy()) {
-            Ok(entry) => Some(entry),
+        let deploy = self.deploy();
+        match report::session_with_reports(path, deploy.as_deref()) {
+            Ok(entry) => {
+                self.error_banner = None;
+                Some(entry)
+            }
             Err(err) => {
-                self.status = format!("evaluate: {err}");
+                self.error_banner = Some(format!("evaluate: {err}"));
                 Some(SessionEntry::from_dir(path))
             }
         }
     }
 
-    fn refresh(&mut self) {
-        if let Some(existing) = &self.session {
-            if existing.latest_report().is_some()
-                && self.settings.opened_folder.as_ref() == Some(&existing.path)
-            {
-                self.last_scan = Instant::now();
-                return;
-            }
+    fn today_dir(&self) -> PathBuf {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.library.join(timeline::pacific_day(now))
+    }
+
+    fn reload_checklist(&mut self) {
+        self.checklist_cfg = self.deploy().as_deref().and_then(checklist::load_items);
+        let trimmed = self.checklist_match_input.trim().to_string();
+        if trimmed.is_empty() {
+            self.checklist_state = None;
+            return;
         }
+        let event = self
+            .postmatch_session
+            .as_ref()
+            .and_then(|s| s.postmatch.as_ref())
+            .and_then(|r| r.event.as_deref());
+        let folder = self.today_dir();
+        let same = self.checklist_state.as_ref().is_some_and(|(dir, st)| {
+            dir == &folder
+                && st.event.as_deref() == event
+                && st.match_number.eq_ignore_ascii_case(&trimmed)
+        });
+        if !same {
+            let loaded = checklist::load_match_state(&folder, event, &trimmed);
+            self.checklist_state = Some((folder, loaded));
+        }
+    }
+
+    fn auto_publish_if_new(&mut self, path: &Path, rep: &SavedReport) {
+        let key = format!(
+            "{}|{}|{}|{:?}|{:?}|{:?}",
+            path.display(),
+            rep.kind,
+            rep.verdict,
+            rep.event,
+            rep.match_number,
+            rep.utility_mode
+        );
+        if self.last_published_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_published_key = Some(key);
+        let host = sync::default_robot_host();
+        let rep = rep.clone();
+        let live = Arc::clone(&self.live);
+        std::thread::spawn(move || {
+            let word = match nt::publish_saved_blocking(&host, &rep) {
+                Ok(()) => rep.verdict.to_ascii_uppercase(),
+                Err(_) => "offline".into(),
+            };
+            if let Ok(mut st) = live.lock() {
+                st.last_led = Some(word);
+            }
+        });
+    }
+
+    fn refresh(&mut self) {
+        // React immediately if Sync saw a Utility Mode start or just wrote a brand-new Report.
+        let (live_utility, live_report) = self
+            .live
+            .lock()
+            .map(|st| (st.active_utility_mode.clone(), st.last_report.clone()))
+            .unwrap_or((None, None));
+
+        if live_utility.is_some() && live_utility != self.last_seen_utility {
+            // Auto-switch to Prematch when Utility Mode starts running on the robot!
+            self.view = View::Prematch;
+        }
+        self.last_seen_utility = live_utility;
+
+        // Postmatch source: explicitly opened folder, OR a Match that ended < 15 min ago.
         if let Some(path) = self.settings.opened_folder.clone() {
-            self.session = self.load_folder(&path);
-            self.following_latest = false;
-        } else if let Some(latest) = report::latest_match(&self.library) {
-            self.session = self.load_folder(&latest.path);
-            self.following_latest = true;
+            let already_loaded = self
+                .postmatch_session
+                .as_ref()
+                .is_some_and(|s| s.path == path && s.latest_report().is_some());
+            if !already_loaded {
+                self.postmatch_session = self.load_folder(&path);
+            }
         } else {
-            if let Some(deploy) = self.deploy().map(Path::to_path_buf) {
-                if deploy.is_dir() {
-                    for session in report::scan_library(&self.library).into_iter().take(12) {
-                        let _ = report::session_with_reports(&session.path, Some(&deploy));
-                    }
+            self.postmatch_session =
+                report::recent_match(&self.library, RECENT_MATCH_WINDOW_SECS);
+        }
+
+        // Prematch source: newest Prematch Report from Sync or recent Library Prematch.
+        if let Some((day_dir, rep)) = live_report {
+            if rep.kind == "prematch" {
+                let label = rep
+                    .utility_mode
+                    .clone()
+                    .unwrap_or_else(|| "Prematch".into());
+                self.prematch_session = Some(SessionEntry {
+                    path: day_dir.clone(),
+                    label,
+                    kind: "Prematch".into(),
+                    prematch: Some(rep.clone()),
+                    postmatch: None,
+                    ended_unix: None,
+                });
+                self.auto_publish_if_new(&day_dir, &rep);
+            } else if self.settings.opened_folder.is_none() {
+                let label = match (&rep.event, &rep.match_number) {
+                    (Some(e), Some(n)) => format!("{e} {n}"),
+                    (None, Some(n)) => n.clone(),
+                    _ => "Match".into(),
+                };
+                self.postmatch_session = Some(SessionEntry {
+                    path: day_dir.clone(),
+                    label,
+                    kind: "Match".into(),
+                    prematch: None,
+                    postmatch: Some(rep.clone()),
+                    ended_unix: None,
+                });
+                self.auto_publish_if_new(&day_dir, &rep);
+            }
+        } else {
+            self.prematch_session =
+                report::recent_prematch(&self.library, RECENT_PREMATCH_WINDOW_SECS);
+        }
+
+        // Auto-suggest next Match number for Prematch Checklist if a recent Match just ran.
+        if self.checklist_match_input.trim().is_empty() {
+            if let Some(num) = self
+                .postmatch_session
+                .as_ref()
+                .and_then(|s| s.postmatch.as_ref())
+                .and_then(|r| r.match_number.as_deref())
+            {
+                if let Some(next) = next_match_label(num) {
+                    self.checklist_match_input = next;
                 }
             }
-            self.session = report::latest_match(&self.library)
-                .and_then(|s| self.load_folder(&s.path));
-            self.following_latest = true;
         }
+
         self.reload_checklist();
-        self.maybe_publish_verdict(false);
         self.last_scan = Instant::now();
     }
 
     fn pick_deploy(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Deploy Directory")
+            .set_title("Override Deploy Directory (e.g. past ruleset)")
             .pick_folder()
         {
             self.settings.deploy_directory = Some(path);
             settings::save(&self.settings);
+            self.postmatch_session = None;
             self.refresh();
         }
     }
 
-    fn save_photon_hosts(&mut self) {
-        self.settings.photon_hosts = self
-            .photon_input
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+    fn use_robot_deploy(&mut self) {
+        self.settings.deploy_directory = None;
         settings::save(&self.settings);
+        self.postmatch_session = None;
+        self.refresh();
     }
 
     fn pick_match_folder(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Match folder");
+        let mut dialog = rfd::FileDialog::new().set_title("Open match or Day folder");
         if let Some(open) = &self.settings.opened_folder {
             dialog = dialog.set_directory(open);
-        } else if Path::new(CHEZY_Q67).is_dir() {
-            dialog = dialog.set_directory(Path::new(CHEZY_Q67).parent().unwrap_or(Path::new(CHEZY_Q67)));
+        } else if let Some(season) = &self.settings.season_directory {
+            if season.is_dir() {
+                dialog = dialog.set_directory(season);
+            }
         }
         if let Some(path) = dialog.pick_folder() {
             self.settings.opened_folder = Some(path);
-            self.following_latest = false;
+            self.view = View::Postmatch;
+            self.postmatch_session = None;
             settings::save(&self.settings);
             self.refresh();
         }
     }
 
-    fn follow_latest(&mut self) {
+    fn close_opened_folder(&mut self) {
         self.settings.opened_folder = None;
-        self.following_latest = true;
+        self.postmatch_session = None;
         settings::save(&self.settings);
         self.refresh();
     }
+}
+
+fn next_match_label(current: &str) -> Option<String> {
+    let trimmed = current.trim();
+    if let Ok(n) = trimmed.parse::<u32>() {
+        return Some(format!("Q{}", n + 1));
+    }
+    let idx = trimmed.find(|c: char| c.is_ascii_digit())?;
+    let (prefix, digits) = trimmed.split_at(idx);
+    let n: u32 = digits.parse().ok()?;
+    Some(format!("{prefix}{}", n + 1))
 }
 
 impl eframe::App for App {
@@ -273,47 +341,78 @@ impl eframe::App for App {
         if !self.sync_started {
             self.start_sync();
         }
-        if self.last_scan.elapsed() > Duration::from_millis(800) {
+        if self.last_scan.elapsed() > Duration::from_millis(600) {
             self.refresh();
         }
-        ctx.request_repaint_after(Duration::from_millis(400));
+        ctx.request_repaint_after(Duration::from_millis(300));
 
         egui::TopBottomPanel::top("top")
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 14)))
+            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 12)))
             .show(ctx, |ui| header(ui, self));
 
         egui::TopBottomPanel::bottom("bottom")
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 12)))
+            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 10)))
             .show(ctx, |ui| footer(ui, self));
 
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(28)))
-            .show(ctx, |ui| detail(ui, self));
+            .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(24)))
+            .show(ctx, |ui| {
+                // Full-window vertical scroll bar (not trapped inside a small failures box).
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        match self.view {
+                            View::Postmatch => postmatch_view(ui, self),
+                            View::Prematch => prematch_view(ui, self),
+                        }
+                    });
+            });
     }
 }
 
 fn header(ui: &mut Ui, app: &mut App) {
+    let live = app
+        .live
+        .lock()
+        .map(|st| st.clone())
+        .unwrap_or_default();
+
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Penguin Quality").color(ICE).size(22.0).strong());
+        ui.label(RichText::new("Penguin Quality").color(ICE).size(20.0).strong());
         ui.add_space(12.0);
-        chip(ui, "Sync", &app.status, ICE);
-        let pub_text = app
-            .publish_status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| "idle".into());
-        let pub_color = match pub_text.as_str() {
-            "GREEN" => GREEN,
-            "RED" => RED,
-            _ => MUTED,
-        };
-        chip(ui, "Robot LED", &pub_text, pub_color);
-        let source = if app.following_latest {
-            "latest Match"
+
+        // Postmatch | Prematch tab switcher
+        for (v, label) in [(View::Postmatch, "Postmatch"), (View::Prematch, "Prematch")] {
+            let active = app.view == v;
+            let fill = if active { ICE } else { CARD };
+            let fg = if active { BG } else { TEXT };
+            if ui
+                .add(egui::Button::new(RichText::new(label).color(fg).strong()).fill(fill))
+                .clicked()
+            {
+                app.view = v;
+            }
+        }
+
+        ui.add_space(12.0);
+        let sync_color = if live.active_utility_mode.is_some() || live.analyzing_utility_mode.is_some() {
+            AMBER
+        } else if live.phase == "Watching" || live.phase == "Connected" {
+            GREEN
         } else {
-            "opened folder"
+            ICE
         };
-        chip(ui, "Showing", source, MUTED);
+        chip(ui, "Sync", &live.phase, sync_color);
+
+        if let Some(led) = &live.last_led {
+            let led_color = match led.as_str() {
+                "GREEN" => GREEN,
+                "RED" => RED,
+                _ => MUTED,
+            };
+            chip(ui, "Robot LED", led, led_color);
+        }
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add(egui::Button::new(RichText::new("Open match folder").color(BG).strong()).fill(ICE))
@@ -321,74 +420,233 @@ fn header(ui: &mut Ui, app: &mut App) {
             {
                 app.pick_match_folder();
             }
-            if app.session.as_ref().and_then(|s| s.latest_report()).is_some()
+            if app.settings.opened_folder.is_some()
                 && ui
-                    .add(egui::Button::new(RichText::new("Publish LED").color(TEXT)).fill(CARD))
+                    .add(egui::Button::new(RichText::new("Close folder").color(TEXT)).fill(CARD))
                     .clicked()
             {
-                app.maybe_publish_verdict(true);
-            }
-            if !app.following_latest
-                && ui
-                    .add(egui::Button::new(RichText::new("Latest match").color(TEXT)).fill(CARD))
-                    .clicked()
-            {
-                app.follow_latest();
+                app.close_opened_folder();
             }
         });
     });
 }
 
 fn footer(ui: &mut Ui, app: &mut App) {
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Deploy Directory").color(MUTED).size(13.0));
-            let path = app
-                .settings
-                .deploy_directory
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "not set — pick the robot deploy folder".into());
-            ui.label(RichText::new(path).color(TEXT).size(13.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new(RichText::new("Browse").color(BG).strong()).fill(ICE))
-                    .clicked()
-                {
-                    app.pick_deploy();
-                }
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("PhotonVision hosts").color(MUTED).size(13.0));
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut app.photon_input)
-                    .hint_text("photonvision.local (comma-separated, or set photon: in deploy rules.yaml)")
-                    .desired_width(420.0),
-            );
-            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                app.save_photon_hosts();
-            }
+    let active = app.active_deploy();
+    ui.horizontal(|ui| {
+        let (label, label_color, path_text, is_override) = match active {
+            Some((p, DeploySource::Override)) => (
+                "Deploy Directory (override)",
+                AMBER,
+                p.display().to_string(),
+                true,
+            ),
+            Some((p, DeploySource::RobotCache)) => (
+                "Deploy Directory (robot cache)",
+                GREEN,
+                p.display().to_string(),
+                false,
+            ),
+            None => (
+                "Deploy Directory",
+                MUTED,
+                "waiting for robot deploy (or pick an override)".into(),
+                false,
+            ),
+        };
+        ui.label(RichText::new(label).color(label_color).size(12.0));
+        ui.label(RichText::new(path_text).color(TEXT).size(12.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(egui::Button::new(RichText::new("Save").color(TEXT)).fill(CARD))
+                .add(egui::Button::new(RichText::new("Override…").color(BG).strong()).fill(ICE))
                 .clicked()
             {
-                app.save_photon_hosts();
+                app.pick_deploy();
+            }
+            if is_override
+                && ui
+                    .add(egui::Button::new(RichText::new("Use robot").color(TEXT)).fill(CARD))
+                    .clicked()
+            {
+                app.use_robot_deploy();
             }
         });
     });
 }
 
-fn detail(ui: &mut Ui, app: &mut App) {
-    let Some(session) = app.session.clone() else {
+fn postmatch_view(ui: &mut Ui, app: &App) {
+    if let Some(err) = &app.error_banner {
+        ui.label(RichText::new(err).color(AMBER).size(13.0));
+        ui.add_space(8.0);
+    }
+
+    let Some(session) = &app.postmatch_session else {
         empty_state(
             ui,
-            "No Match yet",
-            "Sync a Match from the robot, or open a match folder (Chezy Champs cc_Q67, etc.).",
+            "Ready for Postmatch",
+            "Nothing loaded. A Match auto-loads here when it ended less than 15 minutes ago — or click \"Open match folder\" to inspect an older Match, or switch to Prematch.",
         );
         return;
     };
+
     let report = session.latest_report();
+    verdict_card(ui, session, report, app.deploy().is_some());
+    ui.add_space(16.0);
+    verdict_body(ui, report);
+}
+
+fn prematch_view(ui: &mut Ui, app: &mut App) {
+    let live = app
+        .live
+        .lock()
+        .map(|st| st.clone())
+        .unwrap_or_default();
+
+    // 1. Live Utility Mode / Prematch Verdict card
+    if let Some(mode) = &live.active_utility_mode {
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(16)
+            .inner_margin(Margin::same(24))
+            .stroke(Stroke::new(1.5_f32, AMBER))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Prematch · Utility Mode Running").color(AMBER).size(14.0).strong());
+                ui.add_space(6.0);
+                ui.label(RichText::new(mode).color(TEXT).size(42.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Penguin Quality detected this Utility Mode over NetworkTables. When it finishes, Sync + analysis + LED Verdict publish run automatically.")
+                        .color(MUTED)
+                        .size(14.0),
+                );
+            });
+    } else if let Some(mode) = &live.analyzing_utility_mode {
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(16)
+            .inner_margin(Margin::same(24))
+            .stroke(Stroke::new(1.5_f32, ICE))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Prematch · Analyzing").color(ICE).size(14.0).strong());
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Syncing {mode}…")).color(TEXT).size(36.0).strong());
+                ui.label(
+                    RichText::new("Pulling Log Files, evaluating Rules, and publishing Verdict to robot LEDs.")
+                        .color(MUTED)
+                        .size(14.0),
+                );
+            });
+    } else if let Some(session) = &app.prematch_session {
+        let report = session.prematch.as_ref().or_else(|| session.latest_report());
+        verdict_card(ui, session, report, app.deploy().is_some());
+        ui.add_space(12.0);
+        verdict_body(ui, report);
+    } else {
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(16)
+            .inner_margin(Margin::same(24))
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .show(ui, |ui| {
+                ui.label(RichText::new("Prematch").color(MUTED).size(14.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new("WAITING FOR UTILITY MODE").color(ICE).size(32.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Select and run a Utility Mode on the Driver Station. Penguin Quality automatically detects it, syncs when it ends, evaluates Rules, and publishes Green/Red back to the robot LEDs.")
+                        .color(MUTED)
+                        .size(14.0),
+                );
+            });
+    }
+
+    // 2. Pit-crew Match Checklist (per-item checkboxes, fresh per Match, none on shop days)
+    ui.add_space(18.0);
+    checklist_card(ui, app);
+}
+
+fn checklist_card(ui: &mut Ui, app: &mut App) {
+    Frame::NONE
+        .fill(CARD)
+        .corner_radius(14)
+        .inner_margin(Margin::symmetric(20, 16))
+        .stroke(Stroke::new(1.0_f32, LINE))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Match Checklist").color(ICE).size(16.0).strong());
+                ui.add_space(8.0);
+                ui.label(RichText::new("Upcoming Match:").color(MUTED).size(13.0));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.checklist_match_input)
+                        .hint_text("e.g. Q12 (blank = shop day)")
+                        .desired_width(160.0),
+                );
+                if resp.changed() {
+                    app.reload_checklist();
+                }
+                if !app.checklist_match_input.trim().is_empty()
+                    && ui
+                        .add(egui::Button::new(RichText::new("Shop day (clear)").color(TEXT)).fill(PANEL))
+                        .clicked()
+                {
+                    app.checklist_match_input.clear();
+                    app.reload_checklist();
+                }
+            });
+            ui.label(
+                RichText::new("Human checkoffs from deploy/checklist.yaml · fresh each Match · never makes Prematch Red")
+                    .color(MUTED)
+                    .size(12.0),
+            );
+            ui.add_space(10.0);
+
+            let Some(cfg) = &app.checklist_cfg else {
+                ui.label(
+                    RichText::new("No checklist.yaml found in the Deploy Directory.")
+                        .color(MUTED)
+                        .size(13.0),
+                );
+                return;
+            };
+
+            let Some((folder, state)) = &mut app.checklist_state else {
+                ui.label(
+                    RichText::new("Shop day — enter an upcoming Match number above to start a fresh Match Checklist.")
+                        .color(MUTED)
+                        .size(14.0),
+                );
+                return;
+            };
+
+            let done = state.checked_count(&cfg.items);
+            let total = cfg.items.len();
+            let count_color = if done == total { GREEN } else { TEXT };
+            ui.label(
+                RichText::new(format!("{} — {done}/{total} checked", state.match_number))
+                    .color(count_color)
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+
+            let mut changed = false;
+            for item in &cfg.items {
+                let mut checked = state.is_checked(&item.id);
+                if ui.checkbox(&mut checked, &item.label).changed() {
+                    state.set_checked(&item.id, checked);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = std::fs::create_dir_all(folder.as_path());
+                if let Err(err) = checklist::save_match_state(folder.as_path(), state) {
+                    app.error_banner = Some(format!("checklist: {err}"));
+                }
+            }
+        });
+}
+
+fn verdict_card(ui: &mut Ui, session: &SessionEntry, report: Option<&SavedReport>, has_deploy: bool) {
     let (color, word) = match report {
         Some(r) if r.is_red() => (RED, "RED"),
         Some(_) => (GREEN, "GREEN"),
@@ -411,63 +669,22 @@ fn detail(ui: &mut Ui, app: &mut App) {
             ui.label(RichText::new(session.path.display().to_string()).color(MUTED).size(13.0));
             if report.is_none() {
                 ui.add_space(8.0);
-                if app.settings.deploy_directory.is_none() {
+                if !has_deploy {
                     ui.label(
                         RichText::new("Set the Deploy Directory to write the first Report.")
                             .color(AMBER),
                     );
                 } else {
                     ui.label(
-                        RichText::new(
-                            "No Prematch Utility Mode and no FMS Match in this folder.",
-                        )
-                        .color(MUTED),
+                        RichText::new("No Prematch Utility Mode and no FMS Match in this folder.")
+                            .color(MUTED),
                     );
                 }
             }
         });
+}
 
-    if let (Some(cfg), Some((folder, state))) = (&app.checklist_cfg, &mut app.checklist_state) {
-        ui.add_space(16.0);
-        let done = state.checked_count(&cfg.items);
-        let total = cfg.items.len();
-        Frame::NONE
-            .fill(CARD)
-            .corner_radius(12)
-            .inner_margin(Margin::symmetric(18, 14))
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Match Checklist ({done}/{total})"))
-                            .color(ICE)
-                            .size(15.0)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new("· human checkoffs, does not affect Verdict")
-                            .color(MUTED)
-                            .size(12.0),
-                    );
-                });
-                ui.add_space(6.0);
-                let mut changed = false;
-                for item in &cfg.items {
-                    let mut checked = state.is_checked(&item.id);
-                    if ui.checkbox(&mut checked, &item.label).changed() {
-                        state.set_checked(&item.id, checked);
-                        changed = true;
-                    }
-                }
-                if changed {
-                    if let Err(err) = checklist::save_match_state(folder, state) {
-                        app.status = format!("checklist: {err}");
-                    }
-                }
-            });
-    }
-
-    ui.add_space(16.0);
+fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>) {
     match report {
         Some(r) if r.is_red() => failures(ui, r),
         Some(_) => {
@@ -501,32 +718,29 @@ fn report_title(report: &SavedReport) -> String {
 fn failures(ui: &mut Ui, report: &SavedReport) {
     ui.label(RichText::new("Failures").color(MUTED).size(13.0));
     ui.add_space(8.0);
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for fail in &report.failures {
-            Frame::NONE
-                .fill(CARD)
-                .corner_radius(12)
-                .inner_margin(Margin::symmetric(16, 14))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(80, 28, 34)))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(&fail.title).color(RED).size(18.0).strong());
-                    ui.label(RichText::new(&fail.detail).color(TEXT).size(14.0));
-                    if let Some(note) = &fail.note {
-                        ui.label(RichText::new(note).color(MUTED).size(13.0));
-                    }
-                });
-            ui.add_space(8.0);
-        }
-    });
+    for fail in &report.failures {
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(16, 14))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(80, 28, 34)))
+            .show(ui, |ui| {
+                ui.label(RichText::new(&fail.title).color(RED).size(18.0).strong());
+                ui.label(RichText::new(&fail.detail).color(TEXT).size(14.0));
+                if let Some(note) = &fail.note {
+                    ui.label(RichText::new(note).color(MUTED).size(13.0));
+                }
+            });
+        ui.add_space(8.0);
+    }
 }
 
 fn empty_state(ui: &mut Ui, title: &str, body: &str) {
-    ui.centered_and_justified(|ui| {
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(title).color(TEXT).size(24.0).strong());
-            ui.add_space(8.0);
-            ui.label(RichText::new(body).color(MUTED).size(15.0));
-        });
+    ui.add_space(48.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(title).color(TEXT).size(24.0).strong());
+        ui.add_space(8.0);
+        ui.label(RichText::new(body).color(MUTED).size(15.0));
     });
 }
 
@@ -534,7 +748,7 @@ fn chip(ui: &mut Ui, key: &str, value: &str, color: Color32) {
     Frame::NONE
         .fill(CARD)
         .corner_radius(8)
-        .inner_margin(Margin::symmetric(10, 6))
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(key).color(MUTED).size(12.0));

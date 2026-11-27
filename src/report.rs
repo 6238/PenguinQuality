@@ -19,6 +19,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub const PREMATCH_REPORT: &str = "prematch.json";
 pub const POSTMATCH_REPORT: &str = "postmatch.json";
 pub const UTILITY_MODE_FIELD: &str = "/PenguinQuality/UtilityMode";
+pub const REAL_OUTPUTS_UTILITY_MODE_FIELD: &str = "/RealOutputs/PenguinQuality/UtilityMode";
 pub const FMS_ATTACHED_FIELD: &str = "/DriverStation/FMSAttached";
 
 /// PowerShell turns `"C:\foo\"` into `C:\foo"` (the `\"` escapes the quote).
@@ -1243,6 +1244,7 @@ fn evaluate_log_filtered(
 ) -> Result<Report> {
     let mut wanted = HashSet::new();
     wanted.insert(ruleset.header.utility_mode_field().to_string());
+    wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
     wanted.insert(FMS_ATTACHED_FIELD.into());
     if let Some(f) = &ruleset.enabled_field {
         wanted.insert(f.clone());
@@ -1405,7 +1407,8 @@ fn any_true(log: &LogData, field: &str) -> bool {
 
 fn utility_mode_name(log: &LogData, ruleset: &Ruleset) -> Option<String> {
     let field = ruleset.header.utility_mode_field();
-    let text = last_text(log, Some(field))?;
+    let text = last_text(log, Some(field))
+        .or_else(|| last_text(log, Some(REAL_OUTPUTS_UTILITY_MODE_FIELD)))?;
     let t = text.trim();
     if ruleset.header.is_utility_mode_active(t) {
         Some(t.to_string())
@@ -1448,6 +1451,7 @@ pub fn maybe_write_session_reports(
     let probe_log = {
         let mut wanted = HashSet::new();
         wanted.insert(ruleset.header.utility_mode_field().to_string());
+        wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
         wanted.insert(FMS_ATTACHED_FIELD.into());
         if let Some(f) = &ruleset.header.event {
             wanted.insert(f.clone());
@@ -1605,6 +1609,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
     for wpilog in &logs {
         let mut wanted = HashSet::new();
         wanted.insert(ruleset.header.utility_mode_field().to_string());
+        wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
         wanted.insert(FMS_ATTACHED_FIELD.into());
         if let Some(f) = &ruleset.header.event {
             wanted.insert(f.clone());
@@ -1880,7 +1885,11 @@ fn match_spans(log: &LogData, ruleset: &Ruleset) -> Vec<MatchSpan> {
 }
 
 fn prematch_spans(log: &LogData, ruleset: &Ruleset) -> Vec<PrematchSpan> {
-    let Some(series) = log.series.get(ruleset.header.utility_mode_field()) else {
+    let Some(series) = log
+        .series
+        .get(ruleset.header.utility_mode_field())
+        .or_else(|| log.series.get(REAL_OUTPUTS_UTILITY_MODE_FIELD))
+    else {
         return Vec::new();
     };
     if series.is_empty() {
@@ -2072,6 +2081,7 @@ pub struct SessionEntry {
     pub kind: String,
     pub prematch: Option<SavedReport>,
     pub postmatch: Option<SavedReport>,
+    pub ended_unix: Option<i64>,
 }
 
 impl SessionEntry {
@@ -2080,8 +2090,17 @@ impl SessionEntry {
     }
 
     pub fn from_dir(path: &Path) -> Self {
-        let prematch = SavedReport::load(&path.join(PREMATCH_REPORT));
-        let postmatch = SavedReport::load(&path.join(POSTMATCH_REPORT));
+        let prematch_path = path.join(PREMATCH_REPORT);
+        let postmatch_path = path.join(POSTMATCH_REPORT);
+        let prematch = SavedReport::load(&prematch_path);
+        let postmatch = SavedReport::load(&postmatch_path);
+        let ended_unix = if postmatch.is_some() {
+            file_mtime_unix(&postmatch_path)
+        } else if prematch.is_some() {
+            file_mtime_unix(&prematch_path)
+        } else {
+            None
+        };
         let kind = if postmatch.is_some() {
             "Match".into()
         } else if prematch.is_some() {
@@ -2100,14 +2119,40 @@ impl SessionEntry {
             kind,
             prematch,
             postmatch,
+            ended_unix,
         }
     }
 }
 
-pub fn latest_match(library: &Path) -> Option<SessionEntry> {
-    scan_library(library)
-        .into_iter()
-        .find(|s| s.postmatch.is_some())
+fn file_mtime_unix(path: &Path) -> Option<i64> {
+    path.metadata()
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64)
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn recent_match(library: &Path, max_age_secs: i64) -> Option<SessionEntry> {
+    let cutoff = now_unix().saturating_sub(max_age_secs);
+    scan_library(library).into_iter().find(|s| {
+        s.postmatch.is_some() && s.ended_unix.is_some_and(|t| t >= cutoff)
+    })
+}
+
+pub fn recent_prematch(library: &Path, max_age_secs: i64) -> Option<SessionEntry> {
+    let cutoff = now_unix().saturating_sub(max_age_secs);
+    scan_library(library).into_iter().find(|s| {
+        s.prematch.is_some() && s.ended_unix.is_some_and(|t| t >= cutoff)
+    })
 }
 
 pub fn scan_library(library: &Path) -> Vec<SessionEntry> {
@@ -2140,7 +2185,11 @@ fn scan_day(day: &Path) -> Vec<SessionEntry> {
     let mut out = Vec::new();
     if let Some(tl) = Timeline::load(day) {
         for report in tl.reports.iter().rev() {
-            if let Some(entry) = entry_from_report_file(day, &report.file) {
+            let tl_end = report
+                .end
+                .filter(|&t| t > 0)
+                .or_else(|| (report.start > 0).then_some(report.start));
+            if let Some(entry) = entry_from_report_file(day, &report.file, tl_end) {
                 out.push(entry);
             }
         }
@@ -2164,7 +2213,7 @@ fn scan_day(day: &Path) -> Vec<SessionEntry> {
         {
             continue;
         }
-        if let Some(entry) = entry_from_report_file(day, name) {
+        if let Some(entry) = entry_from_report_file(day, name, None) {
             out.push(entry);
         }
     }
@@ -2189,8 +2238,9 @@ fn scan_legacy_times(day: &Path) -> Vec<SessionEntry> {
     out
 }
 
-fn entry_from_report_file(day: &Path, file: &str) -> Option<SessionEntry> {
-    let saved = SavedReport::load(&day.join(file))?;
+fn entry_from_report_file(day: &Path, file: &str, ended_unix: Option<i64>) -> Option<SessionEntry> {
+    let full = day.join(file);
+    let saved = SavedReport::load(&full)?;
     let kind = if saved.kind == "prematch" {
         "Prematch"
     } else {
@@ -2211,6 +2261,7 @@ fn entry_from_report_file(day: &Path, file: &str) -> Option<SessionEntry> {
         kind: kind.into(),
         prematch: None,
         postmatch: None,
+        ended_unix: ended_unix.or_else(|| file_mtime_unix(&full)),
     };
     if saved.kind == "prematch" {
         entry.prematch = Some(saved);

@@ -6,6 +6,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::client::{self, Handle};
@@ -13,7 +14,7 @@ use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
 
 use crate::nt::{self, FmsState, VerdictPayload};
-use crate::report::{self, PhotonHostSpec};
+use crate::report::{self, PhotonHostSpec, SavedReport};
 use crate::settings;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -21,6 +22,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const ROBOT_USER: &str = "systemcore";
 const ROBOT_PASS: &str = "systemcore";
 const ROBOT_LOGS: &str = "/home/systemcore/logs";
+const ROBOT_DEPLOY_DIRS: &[&str] = &["/home/systemcore/deploy", "/home/lvuser/deploy"];
 const PHOTON_HOST: &str = "photonvision.local";
 const PHOTON_USER: &str = "photon";
 const PHOTON_PASS: &str = "vision";
@@ -32,6 +34,27 @@ const POLL_SECS: u64 = 4;
 const IDLE_SECS: u64 = 12;
 const DEFAULT_CLOUD: &str = r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
 
+#[derive(Debug, Clone)]
+pub struct LiveStatus {
+    pub phase: String,
+    pub active_utility_mode: Option<String>,
+    pub analyzing_utility_mode: Option<String>,
+    pub last_led: Option<String>,
+    pub last_report: Option<(PathBuf, SavedReport)>,
+}
+
+impl Default for LiveStatus {
+    fn default() -> Self {
+        Self {
+            phase: "Waiting for robot".into(),
+            active_utility_mode: None,
+            analyzing_utility_mode: None,
+            last_led: None,
+            last_report: None,
+        }
+    }
+}
+
 pub fn run(args: &[String]) -> Result<ExitCode> {
     let cfg = parse_args(args)?;
     if cfg.help {
@@ -39,12 +62,26 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let rt = tokio::runtime::Runtime::new()?;
-    if cfg.once || cfg.from.is_some() || cfg.photon_from.is_some() {
-        rt.block_on(sync_once(&cfg))?;
+    if cfg.once || cfg.cli_from || cfg.photon_from.is_some() {
+        rt.block_on(sync_once(&cfg, None))?;
     } else {
-        rt.block_on(watch(&cfg))?;
+        rt.block_on(watch(&cfg, None))?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub fn run_watch_with_status(status: Arc<Mutex<LiveStatus>>) -> Result<()> {
+    let cfg = parse_args(&[])?;
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(watch(&cfg, Some(status)))
+}
+
+fn update_status(status: Option<&Arc<Mutex<LiveStatus>>>, f: impl FnOnce(&mut LiveStatus)) {
+    if let Some(s) = status {
+        if let Ok(mut guard) = s.lock() {
+            f(&mut guard);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +149,9 @@ impl PhotonTarget {
 struct SyncConfig {
     robot: String,
     robot_logs: String,
+    robot_deploy: Option<String>,
     from: Option<PathBuf>,
+    cli_from: bool,
     photons: Vec<PhotonTarget>,
     photon_logs: String,
     photon_from: Option<PathBuf>,
@@ -122,17 +161,28 @@ struct SyncConfig {
     out: PathBuf,
     cloud: Option<PathBuf>,
     deploy: Option<PathBuf>,
+    cli_deploy: Option<PathBuf>,
     dry_run: bool,
     once: bool,
     help: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<SyncConfig> {
+    let saved = settings::load();
     let photon_logs = env_or("PENGUIN_QUALITY_PHOTON_LOGS", PHOTON_LOGS);
+    let local_logs = std::env::var_os("PENGUIN_QUALITY_ROBOT_LOCAL_LOGS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or(saved.local_robot_logs);
+    let robot_deploy = std::env::var("PENGUIN_QUALITY_ROBOT_DEPLOY")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let mut cfg = SyncConfig {
-        robot: env_or("PENGUIN_QUALITY_ROBOT", "robot.local"),
+        robot: default_robot_host(),
         robot_logs: ROBOT_LOGS.to_string(),
-        from: None,
+        robot_deploy,
+        from: local_logs,
+        cli_from: false,
         photons: Vec::new(),
         photon_logs,
         photon_from: None,
@@ -142,6 +192,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
         out: default_out_dir(),
         cloud: Some(default_cloud_dir()),
         deploy: None,
+        cli_deploy: None,
         dry_run: false,
         once: false,
         help: false,
@@ -161,9 +212,14 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
                 i += 1;
                 cfg.robot_logs = args.get(i).ok_or("--robot-logs needs a path")?.clone();
             }
+            "--robot-deploy" => {
+                i += 1;
+                cfg.robot_deploy = Some(args.get(i).ok_or("--robot-deploy needs a path")?.clone());
+            }
             "--from" => {
                 i += 1;
                 cfg.from = Some(PathBuf::from(args.get(i).ok_or("--from needs a path")?));
+                cfg.cli_from = true;
             }
             "--photon" => {
                 i += 1;
@@ -187,7 +243,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
             }
             "--deploy" => {
                 i += 1;
-                cfg.deploy = Some(report::clean_user_path(
+                cfg.cli_deploy = Some(report::clean_user_path(
                     args.get(i).ok_or("--deploy needs a path")?,
                 ));
             }
@@ -214,7 +270,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
     if cfg.robot.chars().all(|c| c.is_ascii_digit()) {
         cfg.robot = "robot.local".into();
     }
-    let resolved_deploy = settings::resolve_deploy_dir(cfg.deploy.as_deref());
+    let resolved_deploy = settings::resolve_deploy_dir(cfg.cli_deploy.as_deref());
     cfg.deploy = resolved_deploy;
     cfg.photons = resolve_photon_targets(
         cfg.no_photon,
@@ -306,7 +362,17 @@ pub fn default_cloud_dir() -> PathBuf {
 }
 
 pub fn default_robot_host() -> String {
-    env_or("PENGUIN_QUALITY_ROBOT", "robot.local")
+    if let Ok(v) = std::env::var("PENGUIN_QUALITY_ROBOT") {
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    if let Some(h) = settings::load().robot_host {
+        if !h.trim().is_empty() {
+            return h;
+        }
+    }
+    "robot.local".into()
 }
 
 fn default_ds_dir() -> PathBuf {
@@ -362,7 +428,7 @@ struct DayPlan {
     files: Vec<IncomingFile>,
 }
 
-async fn watch(cfg: &SyncConfig) -> Result<()> {
+async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Result<()> {
     println!("Penguin Quality Sync");
     if let Some(cloud) = &cfg.cloud {
         println!("cloud → {}", cloud.display());
@@ -394,7 +460,11 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             report_cloud(push_cloud(cfg).await, &mut cloud_offline);
             last_cloud = tokio::time::Instant::now();
         }
-        let rio_up = host_reachable(&cfg.robot).await;
+        let rio_up = if cfg.from.is_some() {
+            nt4_reachable(&cfg.robot).await
+        } else {
+            host_reachable(&cfg.robot).await || nt4_reachable(&cfg.robot).await
+        };
         let mut any_photon_up = false;
         if !rio_up {
             for target in &cfg.photons {
@@ -411,19 +481,25 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
                 blocked = false;
                 active_utility = None;
             }
+            update_status(status.as_ref(), |st| {
+                st.phase = "Waiting for robot".into();
+                st.active_utility_mode = None;
+                st.analyzing_utility_mode = None;
+            });
             tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
             continue;
         }
         if !seen {
             println!("connected");
             seen = true;
+            update_status(status.as_ref(), |st| {
+                st.phase = "Connected".into();
+            });
         }
 
-        // Refresh deploy/photon targets in case the user changed Deploy Directory in the app.
+        // Refresh deploy/photon targets in case the user changed Deploy Directory override or robot cache updated.
         let mut live_cfg = cfg.clone();
-        if live_cfg.deploy.is_none() {
-            live_cfg.deploy = settings::resolve_deploy_dir(None);
-        }
+        live_cfg.deploy = settings::resolve_deploy_dir(live_cfg.cli_deploy.as_deref());
         live_cfg.photons = resolve_photon_targets(
             live_cfg.no_photon,
             &live_cfg.cli_photons,
@@ -439,6 +515,7 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             .unwrap_or_else(|| report::UTILITY_MODE_FIELD.to_string());
 
         let mut immediate_sync = false;
+        let mut ended_utility: Option<String> = None;
         if rio_up {
             let state = nt::read_robot_state(&cfg.robot, &utility_field).await;
             match state.fms {
@@ -447,6 +524,10 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
                         println!("FMS attached — not syncing until the Match ends");
                         blocked = true;
                     }
+                    update_status(status.as_ref(), |st| {
+                        st.phase = "In Match (FMS)".into();
+                        st.active_utility_mode = None;
+                    });
                     tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
                     continue;
                 }
@@ -469,17 +550,27 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             match (&active_utility, state.utility_mode) {
                 (None, Some(mode)) => {
                     println!("Utility Mode '{mode}' active — waiting for it to finish");
+                    update_status(status.as_ref(), |st| {
+                        st.phase = format!("Running {mode}");
+                        st.active_utility_mode = Some(mode.clone());
+                        st.analyzing_utility_mode = None;
+                    });
                     active_utility = Some(mode);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
                 (Some(_), Some(mode)) => {
+                    update_status(status.as_ref(), |st| {
+                        st.phase = format!("Running {mode}");
+                        st.active_utility_mode = Some(mode.clone());
+                    });
                     active_utility = Some(mode);
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
                 (Some(prev), None) => {
                     println!("Utility Mode '{prev}' ended — syncing immediately");
+                    ended_utility = Some(prev.clone());
                     active_utility = None;
                     immediate_sync = true;
                 }
@@ -488,17 +579,41 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
         }
 
         if !immediate_sync && last_sync.elapsed() < Duration::from_secs(IDLE_SECS) {
+            update_status(status.as_ref(), |st| {
+                st.phase = "Watching".into();
+                st.active_utility_mode = None;
+                st.analyzing_utility_mode = None;
+            });
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
 
-        match sync_once(&live_cfg).await {
+        update_status(status.as_ref(), |st| {
+            st.phase = if let Some(m) = &ended_utility {
+                format!("Analyzing {m}…")
+            } else {
+                "Syncing…".into()
+            };
+            st.active_utility_mode = None;
+            st.analyzing_utility_mode = ended_utility.clone();
+        });
+
+        if ended_utility.is_some() {
+            // Give AdvantageKit WPILOGWriter a brief moment to flush the final samples.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        match sync_once(&live_cfg, status.as_ref()).await {
             Ok(copied) if copied > 0 => {
                 println!("idle — watching for new Log Files");
             }
             Ok(_) => {}
             Err(err) => println!("sync failed: {err}"),
         }
+        update_status(status.as_ref(), |st| {
+            st.phase = "Watching".into();
+            st.analyzing_utility_mode = None;
+        });
         last_sync = tokio::time::Instant::now();
         report_cloud(push_cloud(&live_cfg).await, &mut cloud_offline);
         last_cloud = tokio::time::Instant::now();
@@ -517,14 +632,29 @@ async fn host_reachable(host: &str) -> bool {
     .is_some()
 }
 
-async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
+async fn nt4_reachable(host: &str) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::TcpStream::connect((host, 5810u16)),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .is_some()
+}
+
+async fn sync_once(
+    cfg: &SyncConfig,
+    status: Option<&Arc<Mutex<LiveStatus>>>,
+) -> Result<usize> {
     if let Err(err) = rehome_store(&cfg.out) {
         println!("rehome skipped: {err}");
     }
     let mut incoming = Vec::new();
     let mut rio_ok = false;
 
-    // 1. Robot / SystemCore
+    // 1. Robot / SystemCore (Log Files + Deploy Directory cache)
+    let deploy_cache = settings::robot_deploy_cache_dir();
     if let Some(from) = &cfg.from {
         println!("reading robot Log Files from {}", from.display());
         match collect_local(from, LocalSourceKind::Robot) {
@@ -534,6 +664,18 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
             }
             Err(err) => println!("rio ({}) unreadable ({err}) — Gap", from.display()),
         }
+        // In local Simulation mode (`<robot-repo>/logs`), also cache `<robot-repo>/src/main/deploy`.
+        if !cfg.dry_run {
+            if let Some(local_deploy) = from.parent().map(|p| p.join("src").join("main").join("deploy")) {
+                if local_deploy.is_dir() {
+                    if let Ok(n) = sync_robot_deploy_local(&local_deploy, &deploy_cache) {
+                        if n > 0 {
+                            println!("cached {n} robot deploy file(s) → {}", deploy_cache.display());
+                        }
+                    }
+                }
+            }
+        }
     } else {
         println!("connecting to rio ({}) …", cfg.robot);
         match collect_remote_robot(&cfg.robot, &cfg.robot_logs).await {
@@ -542,6 +684,17 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
                 incoming.extend(files);
             }
             Err(err) => println!("rio ({}) did not answer ({err}) — Gap", cfg.robot),
+        }
+        if rio_ok && !cfg.dry_run {
+            match sync_robot_deploy_remote(&cfg.robot, cfg.robot_deploy.as_deref(), &deploy_cache)
+                .await
+            {
+                Ok(n) if n > 0 => {
+                    println!("cached {n} robot deploy file(s) → {}", deploy_cache.display());
+                }
+                Ok(_) => {}
+                Err(err) => println!("robot deploy cache skipped ({err})"),
+            }
         }
     }
 
@@ -642,33 +795,45 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
     }
 
     if !cfg.dry_run {
-        let mut newest_report = None;
+        // Resolve Deploy Directory AFTER caching from the robot so the very first Sync uses it.
+        let active_deploy = settings::resolve_deploy_dir(cfg.cli_deploy.as_deref())
+            .or_else(|| cfg.deploy.clone());
+        let mut newest_report: Option<(PathBuf, SavedReport)> = None;
         for day in &days {
             let day_dir = cfg.out.join(&day.day);
             if let Err(err) = crate::timeline::rebuild(&day_dir) {
                 println!("timeline {}: {err}", day.day);
             }
-            if let Some(deploy) = &cfg.deploy {
+            if let Some(deploy) = &active_deploy {
                 if deploy.is_dir() {
                     match report::maybe_write_day_reports(&day_dir, deploy) {
-                        Ok(Some(saved)) => newest_report = Some(saved),
+                        Ok(Some(saved)) => newest_report = Some((day_dir.clone(), saved)),
                         Ok(None) => {}
                         Err(err) => println!("report {}: {err}", day.day),
                     }
                 }
             }
         }
-        if let Some(saved) = newest_report {
-            if rio_ok && cfg.from.is_none() {
+        if let Some((day_dir, saved)) = newest_report {
+            update_status(status, |st| {
+                st.last_report = Some((day_dir.clone(), saved.clone()));
+            });
+            if rio_ok && nt4_reachable(&cfg.robot).await {
                 let payload = VerdictPayload::from_saved(&saved);
                 match nt::publish_verdict(&cfg.robot, &payload).await {
-                    Ok(()) => println!(
-                        "published {} ({}) to {}",
-                        payload.verdict.to_ascii_uppercase(),
-                        payload.kind,
-                        cfg.robot
-                    ),
-                    Err(err) => println!("verdict publish skipped ({err})"),
+                    Ok(()) => {
+                        let word = payload.verdict.to_ascii_uppercase();
+                        println!("published {word} ({}) to {}", payload.kind, cfg.robot);
+                        update_status(status, |st| {
+                            st.last_led = Some(word);
+                        });
+                    }
+                    Err(err) => {
+                        println!("verdict publish skipped ({err})");
+                        update_status(status, |st| {
+                            st.last_led = Some("offline".into());
+                        });
+                    }
                 }
             }
         }
@@ -1297,6 +1462,172 @@ async fn collect_remote_robot(host: &str, remote_dir: &str) -> Result<Vec<Incomi
     Ok(out)
 }
 
+fn is_deploy_yaml(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".yaml") || lower.ends_with(".yml")
+}
+
+async fn sync_robot_deploy_remote(
+    host: &str,
+    custom_dir: Option<&str>,
+    cache_dir: &Path,
+) -> Result<usize> {
+    let (_handle, sftp) = connect_robot(host).await?;
+    let candidates: Vec<&str> = match custom_dir {
+        Some(d) => vec![d],
+        None => ROBOT_DEPLOY_DIRS.to_vec(),
+    };
+    let mut found_dir: Option<&str> = None;
+    let mut entries = Vec::new();
+    for dir in candidates {
+        if let Ok(list) = sftp.read_dir(dir).await {
+            found_dir = Some(dir);
+            entries = list.collect();
+            break;
+        }
+    }
+    let Some(remote_dir) = found_dir else {
+        return Err("no /home/systemcore/deploy or /home/lvuser/deploy on robot".into());
+    };
+
+    let mut remote_files: Vec<(String, String, u64, i64)> = Vec::new();
+    for entry in entries {
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if !is_deploy_yaml(&name) {
+            continue;
+        }
+        let attrs = entry.metadata();
+        let size = attrs.size.unwrap_or(0);
+        if size == 0 {
+            continue;
+        }
+        let mtime = attrs
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let remote_path = if remote_dir.ends_with('/') {
+            format!("{remote_dir}{name}")
+        } else {
+            format!("{remote_dir}/{name}")
+        };
+        remote_files.push((name, remote_path, size, mtime));
+    }
+    if remote_files.is_empty() {
+        return Ok(0);
+    }
+
+    fs::create_dir_all(cache_dir)?;
+    let mut updated = 0usize;
+    let mut seen_names = std::collections::HashSet::new();
+    for (name, remote_path, size, mtime) in remote_files {
+        seen_names.insert(name.clone());
+        let dest = cache_dir.join(&name);
+        if deploy_file_unchanged(&dest, size, mtime) {
+            continue;
+        }
+        download_file(&sftp, &remote_path, &dest, mtime).await?;
+        updated += 1;
+    }
+    prune_stale_deploy_yamls(cache_dir, &seen_names);
+    Ok(updated)
+}
+
+fn sync_robot_deploy_local(src_deploy: &Path, cache_dir: &Path) -> Result<usize> {
+    let entries = fs::read_dir(src_deploy)?;
+    let mut local_files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_deploy_yaml(name) {
+            continue;
+        }
+        let Ok(meta) = path.metadata() else {
+            continue;
+        };
+        let size = meta.len();
+        if size == 0 {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        local_files.push((name.to_string(), path, size, mtime));
+    }
+    if local_files.is_empty() {
+        return Ok(0);
+    }
+    fs::create_dir_all(cache_dir)?;
+    let mut updated = 0usize;
+    let mut seen_names = std::collections::HashSet::new();
+    for (name, src, size, mtime) in local_files {
+        seen_names.insert(name.clone());
+        let dest = cache_dir.join(&name);
+        if deploy_file_unchanged(&dest, size, mtime) {
+            continue;
+        }
+        let tmp = dest.with_extension("part");
+        fs::copy(&src, &tmp)?;
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp, &dest)?;
+        set_mtime(&dest, mtime);
+        updated += 1;
+    }
+    prune_stale_deploy_yamls(cache_dir, &seen_names);
+    Ok(updated)
+}
+
+fn deploy_file_unchanged(dest: &Path, size: u64, mtime: i64) -> bool {
+    let Ok(meta) = dest.metadata() else {
+        return false;
+    };
+    if meta.len() != size {
+        return false;
+    }
+    if mtime <= 0 {
+        return true;
+    }
+    let cur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    cur == mtime
+}
+
+fn prune_stale_deploy_yamls(cache_dir: &Path, keep: &std::collections::HashSet<String>) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_deploy_yaml(name) && !keep.contains(name) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 async fn collect_remote_photon(
     target: &PhotonTarget,
     target_idx: usize,
@@ -1785,7 +2116,9 @@ rules:
         let cfg = SyncConfig {
             robot: "robot.local".into(),
             robot_logs: ROBOT_LOGS.into(),
+            robot_deploy: None,
             from: Some(rio),
+            cli_from: true,
             photons: vec![],
             photon_logs: PHOTON_LOGS.into(),
             photon_from: Some(photon),
@@ -1795,13 +2128,14 @@ rules:
             out: out.clone(),
             cloud: None,
             deploy: None,
+            cli_deploy: None,
             dry_run: false,
             once: true,
             help: false,
         };
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let copied = rt.block_on(sync_once(&cfg)).unwrap();
+        let copied = rt.block_on(sync_once(&cfg, None)).unwrap();
         assert_eq!(copied, 3);
 
         let day = out.join("2026-11-05");
@@ -1810,6 +2144,41 @@ rules:
         assert!(kinds.contains(&"akit"), "kinds={kinds:?}");
         assert!(kinds.contains(&"ds"), "kinds={kinds:?}");
         assert!(kinds.contains(&"photon"), "kinds={kinds:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caches_robot_deploy_yamls_and_prunes_removed() {
+        let root = std::env::temp_dir().join("pq-deploy-cache-test");
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("robot_deploy");
+        let cache = root.join("cache");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("rules.yaml"), "name: v1\nrules: []\n").unwrap();
+        fs::write(src.join("names.yaml"), "devices: []\n").unwrap();
+        fs::write(src.join("checklist.yaml"), "items: []\n").unwrap();
+        fs::write(src.join("big_asset.json"), "{}").unwrap();
+
+        // First sync caches only YAML files.
+        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 3);
+        assert!(cache.join("rules.yaml").is_file());
+        assert!(cache.join("names.yaml").is_file());
+        assert!(cache.join("checklist.yaml").is_file());
+        assert!(!cache.join("big_asset.json").exists());
+
+        // Second sync with unchanged files copies 0.
+        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 0);
+
+        // Removing a YAML on robot prunes it from cache; updating rules.yaml recaches it.
+        fs::remove_file(src.join("checklist.yaml")).unwrap();
+        fs::write(src.join("rules.yaml"), "name: v2-updated\nrules: []\n").unwrap();
+        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 1);
+        assert!(!cache.join("checklist.yaml").exists());
+        assert!(fs::read_to_string(cache.join("rules.yaml"))
+            .unwrap()
+            .contains("v2-updated"));
 
         let _ = fs::remove_dir_all(&root);
     }

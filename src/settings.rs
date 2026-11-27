@@ -5,8 +5,12 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::report;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Settings {
+    /// Optional local override Deploy Directory (e.g., to run a past ruleset or local git tree).
+    /// When `None`, Penguin Quality uses the cached Deploy Directory pulled from the robot.
     #[serde(default)]
     pub deploy_directory: Option<PathBuf>,
     #[serde(default)]
@@ -15,15 +19,32 @@ pub struct Settings {
     pub photon_hosts: Vec<String>,
     #[serde(default)]
     pub season_directory: Option<PathBuf>,
+    #[serde(default)]
+    pub robot_host: Option<String>,
+    #[serde(default)]
+    pub local_robot_logs: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeploySource {
+    Override,
+    RobotCache,
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(base) = env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(base).join("PenguinQuality");
+    }
+    env::temp_dir().join("PenguinQuality")
 }
 
 pub fn settings_path() -> PathBuf {
-    if let Some(base) = env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base).join("PenguinQuality").join("settings.json");
-    }
-    env::temp_dir()
-        .join("PenguinQuality")
-        .join("settings.json")
+    app_data_dir().join("settings.json")
+}
+
+/// Local cache of `/home/systemcore/deploy` (or `/home/lvuser/deploy`) pulled from the robot.
+pub fn robot_deploy_cache_dir() -> PathBuf {
+    app_data_dir().join("deploy-cache")
 }
 
 pub fn load() -> Settings {
@@ -45,16 +66,29 @@ pub fn save(settings: &Settings) {
     }
 }
 
-/// Resolve the live robot Deploy Directory: CLI `--deploy` > `PENGUIN_QUALITY_DEPLOY` > `settings.json`.
-pub fn resolve_deploy_dir(cli_deploy: Option<&Path>) -> Option<PathBuf> {
+/// Resolve the active Deploy Directory and whether it came from an explicit override or the robot cache:
+/// CLI `--deploy` > `PENGUIN_QUALITY_DEPLOY` > `settings.json` override > cached robot deploy.
+pub fn resolve_deploy_with_source(cli_deploy: Option<&Path>) -> Option<(PathBuf, DeploySource)> {
     if let Some(p) = cli_deploy {
-        return Some(p.to_path_buf());
+        return Some((p.to_path_buf(), DeploySource::Override));
     }
     if let Ok(val) = env::var("PENGUIN_QUALITY_DEPLOY") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+            return Some((PathBuf::from(trimmed), DeploySource::Override));
         }
     }
-    load().deploy_directory
+    if let Some(p) = load().deploy_directory {
+        return Some((p, DeploySource::Override));
+    }
+    let cache = robot_deploy_cache_dir();
+    if report::rules_path_in_deploy(&cache).is_some() {
+        return Some((cache, DeploySource::RobotCache));
+    }
+    None
+}
+
+/// Resolve the live Deploy Directory (override or cached robot deploy).
+pub fn resolve_deploy_dir(cli_deploy: Option<&Path>) -> Option<PathBuf> {
+    resolve_deploy_with_source(cli_deploy).map(|(p, _)| p)
 }
