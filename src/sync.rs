@@ -8,12 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt};
 use russh::client::{self, Handle};
 use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
-use tokio_tungstenite::tungstenite::Message;
 
+use crate::nt::{self, FmsState, VerdictPayload};
 use crate::report::{self, PhotonHostSpec};
 use crate::settings;
 
@@ -29,7 +28,6 @@ const PHOTON_LEGACY_USER: &str = "pi";
 const PHOTON_LEGACY_PASS: &str = "raspberry";
 const PHOTON_LOGS: &str = "/opt/photonvision/photonvision_config/logs";
 const CONNECT_TIMEOUT_SECS: u64 = 4;
-const FMS_ATTACHED_BIT: i64 = 1 << 4;
 const POLL_SECS: u64 = 4;
 const IDLE_SECS: u64 = 12;
 const DEFAULT_CLOUD: &str = r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
@@ -303,8 +301,12 @@ fn default_out_dir() -> PathBuf {
     std::env::temp_dir().join("PenguinQuality").join("sessions")
 }
 
-fn default_cloud_dir() -> PathBuf {
+pub fn default_cloud_dir() -> PathBuf {
     PathBuf::from(env_or("PENGUIN_QUALITY_CLOUD", DEFAULT_CLOUD))
+}
+
+pub fn default_robot_host() -> String {
+    env_or("PENGUIN_QUALITY_ROBOT", "robot.local")
 }
 
 fn default_ds_dir() -> PathBuf {
@@ -383,6 +385,8 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
     );
     let mut seen = false;
     let mut blocked = false;
+    let mut active_utility: Option<String> = None;
+    let mut last_sync = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     let mut cloud_offline = false;
     let mut last_cloud = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     loop {
@@ -405,6 +409,7 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
                 println!("robot/coprocessor disconnected, waiting …");
                 seen = false;
                 blocked = false;
+                active_utility = None;
             }
             tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
             continue;
@@ -412,27 +417,6 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
         if !seen {
             println!("connected");
             seen = true;
-        }
-
-        if rio_up {
-            match fms_state(&cfg.robot).await {
-                FmsState::Attached => {
-                    if !blocked {
-                        println!("FMS attached — not syncing until the Match ends");
-                        blocked = true;
-                    }
-                    tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
-                    continue;
-                }
-                FmsState::Clear => blocked = false,
-                FmsState::Unknown => {
-                    if blocked {
-                        println!("FMS state unknown, waiting");
-                        tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
-                        continue;
-                    }
-                }
-            }
         }
 
         // Refresh deploy/photon targets in case the user changed Deploy Directory in the app.
@@ -446,6 +430,67 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             live_cfg.deploy.as_deref(),
             &live_cfg.photon_logs,
         );
+        let utility_field = live_cfg
+            .deploy
+            .as_deref()
+            .and_then(report::rules_path_in_deploy)
+            .and_then(|p| report::load_ruleset(&p).ok())
+            .map(|r| report::ruleset_utility_mode_field(&r).to_string())
+            .unwrap_or_else(|| report::UTILITY_MODE_FIELD.to_string());
+
+        let mut immediate_sync = false;
+        if rio_up {
+            let state = nt::read_robot_state(&cfg.robot, &utility_field).await;
+            match state.fms {
+                FmsState::Attached => {
+                    if !blocked {
+                        println!("FMS attached — not syncing until the Match ends");
+                        blocked = true;
+                    }
+                    tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+                    continue;
+                }
+                FmsState::Clear => {
+                    if blocked {
+                        println!("FMS detached — syncing after Match");
+                        immediate_sync = true;
+                    }
+                    blocked = false;
+                }
+                FmsState::Unknown => {
+                    if blocked {
+                        println!("FMS state unknown, waiting");
+                        tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+                        continue;
+                    }
+                }
+            }
+
+            match (&active_utility, state.utility_mode) {
+                (None, Some(mode)) => {
+                    println!("Utility Mode '{mode}' active — waiting for it to finish");
+                    active_utility = Some(mode);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                (Some(_), Some(mode)) => {
+                    active_utility = Some(mode);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                (Some(prev), None) => {
+                    println!("Utility Mode '{prev}' ended — syncing immediately");
+                    active_utility = None;
+                    immediate_sync = true;
+                }
+                (None, None) => {}
+            }
+        }
+
+        if !immediate_sync && last_sync.elapsed() < Duration::from_secs(IDLE_SECS) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
 
         match sync_once(&live_cfg).await {
             Ok(copied) if copied > 0 => {
@@ -454,9 +499,10 @@ async fn watch(cfg: &SyncConfig) -> Result<()> {
             Ok(_) => {}
             Err(err) => println!("sync failed: {err}"),
         }
+        last_sync = tokio::time::Instant::now();
         report_cloud(push_cloud(&live_cfg).await, &mut cloud_offline);
         last_cloud = tokio::time::Instant::now();
-        tokio::time::sleep(Duration::from_secs(IDLE_SECS)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -469,101 +515,6 @@ async fn host_reachable(host: &str) -> bool {
     .ok()
     .and_then(|r| r.ok())
     .is_some()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FmsState {
-    Attached,
-    Clear,
-    Unknown,
-}
-
-fn fms_from_control_word(word: i64) -> bool {
-    word & FMS_ATTACHED_BIT != 0
-}
-
-async fn fms_state(host: &str) -> FmsState {
-    match tokio::time::timeout(Duration::from_secs(2), read_fms_control_word(host)).await {
-        Ok(Ok(Some(word))) => {
-            if fms_from_control_word(word) {
-                FmsState::Attached
-            } else {
-                FmsState::Clear
-            }
-        }
-        Ok(Ok(None)) => FmsState::Unknown,
-        Ok(Err(_)) | Err(_) => FmsState::Unknown,
-    }
-}
-
-async fn read_fms_control_word(host: &str) -> Result<Option<i64>> {
-    let url = format!("ws://{host}:5810/nt/PenguinQuality");
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .map_err(|e| format!("networktables {url}: {e}"))?;
-    let sub = serde_json::json!([{
-        "method": "subscribe",
-        "params": {
-            "topics": ["/FMSInfo/FMSControlData", "/DriverStation/FMSAttached"],
-            "subuid": 1,
-            "options": { "periodic": 0.05 }
-        }
-    }]);
-    ws.send(Message::Text(sub.to_string()))
-        .await
-        .map_err(|e| format!("networktables subscribe: {e}"))?;
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let next = tokio::time::timeout(remaining, ws.next())
-            .await
-            .ok()
-            .and_then(|m| m);
-        let Some(Ok(msg)) = next else {
-            break;
-        };
-        match msg {
-            Message::Binary(data) => {
-                if let Some(word) = nt_control_word(&data) {
-                    return Ok(Some(word));
-                }
-                if let Some(attached) = nt_bool(&data) {
-                    return Ok(Some(if attached { FMS_ATTACHED_BIT } else { 0 }));
-                }
-            }
-            Message::Text(_) | Message::Ping(_) | Message::Pong(_) => {}
-            Message::Close(_) => break,
-            Message::Frame(_) => {}
-        }
-    }
-    Ok(None)
-}
-
-fn nt_control_word(bytes: &[u8]) -> Option<i64> {
-    let value = rmpv::decode::read_value(&mut &bytes[..]).ok()?;
-    let arr = value.as_array()?;
-    if arr.len() < 4 {
-        return None;
-    }
-    let ty = arr[2].as_i64().or_else(|| arr[2].as_u64().map(|n| n as i64))?;
-    if ty != 2 {
-        return None;
-    }
-    arr[3].as_i64().or_else(|| arr[3].as_u64().map(|n| n as i64))
-}
-
-fn nt_bool(bytes: &[u8]) -> Option<bool> {
-    let value = rmpv::decode::read_value(&mut &bytes[..]).ok()?;
-    let arr = value.as_array()?;
-    if arr.len() < 4 {
-        return None;
-    }
-    let ty = arr[2].as_i64().or_else(|| arr[2].as_u64().map(|n| n as i64))?;
-    if ty != 0 {
-        return None;
-    }
-    arr[3].as_bool()
 }
 
 async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
@@ -691,6 +642,7 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
     }
 
     if !cfg.dry_run {
+        let mut newest_report = None;
         for day in &days {
             let day_dir = cfg.out.join(&day.day);
             if let Err(err) = crate::timeline::rebuild(&day_dir) {
@@ -698,9 +650,25 @@ async fn sync_once(cfg: &SyncConfig) -> Result<usize> {
             }
             if let Some(deploy) = &cfg.deploy {
                 if deploy.is_dir() {
-                    if let Err(err) = report::maybe_write_day_reports(&day_dir, deploy) {
-                        println!("report {}: {err}", day.day);
+                    match report::maybe_write_day_reports(&day_dir, deploy) {
+                        Ok(Some(saved)) => newest_report = Some(saved),
+                        Ok(None) => {}
+                        Err(err) => println!("report {}: {err}", day.day),
                     }
+                }
+            }
+        }
+        if let Some(saved) = newest_report {
+            if rio_ok && cfg.from.is_none() {
+                let payload = VerdictPayload::from_saved(&saved);
+                match nt::publish_verdict(&cfg.robot, &payload).await {
+                    Ok(()) => println!(
+                        "published {} ({}) to {}",
+                        payload.verdict.to_ascii_uppercase(),
+                        payload.kind,
+                        cfg.robot
+                    ),
+                    Err(err) => println!("verdict publish skipped ({err})"),
                 }
             }
         }
@@ -1055,7 +1023,10 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
 fn should_mirror(name: &str) -> bool {
     classify_name(name, false).is_some()
         || name == crate::timeline::TIMELINE_FILE
-        || ((name.starts_with("prematch") || name.starts_with("postmatch")) && name.ends_with(".json"))
+        || ((name.starts_with("prematch")
+            || name.starts_with("postmatch")
+            || name.starts_with("checklist-"))
+            && name.ends_with(".json"))
 }
 
 fn copy_local(src: &Path, dest_dir: &Path, name: &str, size: u64) -> Result<()> {
@@ -1722,14 +1693,6 @@ mod tests {
             Some(FileKind::RobotWpilog)
         );
         assert_eq!(classify_name("canivore.hoot", false), Some(FileKind::Hoot));
-    }
-
-    #[test]
-    fn fms_bit_is_fourth() {
-        assert!(!fms_from_control_word(0));
-        assert!(!fms_from_control_word(0b001011)); // enabled + auto + ds
-        assert!(fms_from_control_word(FMS_ATTACHED_BIT));
-        assert!(fms_from_control_word(0b110000)); // fms + ds
     }
 
     #[test]

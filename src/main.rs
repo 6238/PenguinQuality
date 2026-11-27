@@ -1,5 +1,8 @@
-//! Penguin Quality — pit-crew UI. CLI `sync`, `rebuild`, and `report` work directly.
+//! Penguin Quality — pit-crew UI. CLI `sync`, `rebuild`, `backtest`, `publish`, and `report` work directly.
 
+mod backtest;
+mod checklist;
+mod nt;
 mod report;
 mod settings;
 mod sync;
@@ -16,6 +19,20 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("sync") => match sync::run(&args[1..]) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        Some("backtest") => match backtest::run(&args[1..]) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        Some("publish") => match nt::run_cli(&args[1..]) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -174,8 +191,10 @@ fn print_usage() {
          usage:\n\
          penguin-quality\n\
          penguin-quality sync [--robot HOST] [--photon HOST]... [--no-photon] [--deploy DIR] [--from DIR] [--photon-from DIR] [--ds DIR] [--out DIR] [--cloud DIR] [--no-cloud] [--once] [--dry-run]\n\
+         penguin-quality backtest [--rule-file FILE | --rule-yaml YAML] [--rule-id ID] [--deploy DIR] [--season DIR] [--day YYYY-MM-DD] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--event NAME] [--json]\n\
+         penguin-quality publish [--robot HOST] [--verdict green|red] [--kind prematch|postmatch] [--label TEXT] [--summary TEXT]\n\
          penguin-quality rebuild\n\
          penguin-quality [report] <wpilog-or-folder> [--deploy DIR] [--rules FILE]\n\n\
-         No args opens the app. sync pulls rio + DS + PhotonVision Log Files into Day folders. report prints a Match or .wpilog."
+         No args opens the app. sync pulls rio + DS + PhotonVision Log Files into Day folders. backtest evaluates candidate Rules read-only. report prints a Match or .wpilog."
     );
 }

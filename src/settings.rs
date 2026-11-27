@@ -13,6 +13,8 @@ pub struct Settings {
     pub opened_folder: Option<PathBuf>,
     #[serde(default)]
     pub photon_hosts: Vec<String>,
+    #[serde(default)]
+    pub season_directory: Option<PathBuf>,
 }
 
 pub fn settings_path() -> PathBuf {

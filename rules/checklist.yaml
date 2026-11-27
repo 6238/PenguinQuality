@@ -1,0 +1,15 @@
+# Pit-crew human Checklist for competition Matches.
+# Lives in the robot Deploy Directory (`checklist.yaml`).
+# Fresh checkoffs each Match. None on a shop day. Never affects Red/Green Verdict.
+
+items:
+  - id: battery_fresh
+    label: Fresh charged battery installed & strapped
+  - id: bumpers
+    label: Bumpers bolted & correct alliance color
+  - id: swerve_bolts
+    label: Swerve module & wheel fasteners checked
+  - id: cameras_clean
+    label: Camera lenses clean & mounts tight
+  - id: mechanisms
+    label: Intake, hopper & shooter fasteners checked

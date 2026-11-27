@@ -1,5 +1,7 @@
 //! Small pit-crew window. eframe for now; a richer toolkit can wait for phase 2.
 
+use crate::checklist::{self, ChecklistConfig, MatchChecklist};
+use crate::nt;
 use crate::report::{self, SavedReport, SessionEntry};
 use crate::settings::{self, Settings};
 use crate::sync;
@@ -7,6 +9,7 @@ use eframe::egui::{
     self, Color32, FontFamily, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BG: Color32 = Color32::from_rgb(10, 14, 20);
@@ -43,6 +46,10 @@ struct App {
     photon_input: String,
     library: PathBuf,
     session: Option<SessionEntry>,
+    checklist_cfg: Option<ChecklistConfig>,
+    checklist_state: Option<(PathBuf, MatchChecklist)>,
+    last_published_key: Option<String>,
+    publish_status: Arc<Mutex<String>>,
     last_scan: Instant,
     status: String,
     sync_started: bool,
@@ -61,6 +68,10 @@ impl App {
             photon_input,
             library,
             session: None,
+            checklist_cfg: None,
+            checklist_state: None,
+            last_published_key: None,
+            publish_status: Arc::new(Mutex::new("idle".into())),
             last_scan: Instant::now() - Duration::from_secs(10),
             status: "starting".into(),
             sync_started: false,
@@ -80,6 +91,73 @@ impl App {
         }
         app.refresh();
         app
+    }
+
+    fn reload_checklist(&mut self) {
+        self.checklist_cfg = self.deploy().and_then(checklist::load_items);
+        let Some(session) = &self.session else {
+            self.checklist_state = None;
+            return;
+        };
+        // Shop days (Work Sessions with no competition Match) have no Checklist.
+        let Some(match_num) = session
+            .postmatch
+            .as_ref()
+            .and_then(|r| r.match_number.as_deref())
+            .filter(|m| !m.trim().is_empty())
+        else {
+            self.checklist_state = None;
+            return;
+        };
+        let event = session
+            .postmatch
+            .as_ref()
+            .and_then(|r| r.event.as_deref());
+        let same = self.checklist_state.as_ref().is_some_and(|(dir, st)| {
+            dir == &session.path
+                && st.event.as_deref() == event
+                && st.match_number == match_num
+        });
+        if !same {
+            let loaded = checklist::load_match_state(&session.path, event, match_num);
+            self.checklist_state = Some((session.path.clone(), loaded));
+        }
+    }
+
+    fn maybe_publish_verdict(&mut self, force: bool) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let Some(rep) = session.latest_report().cloned() else {
+            return;
+        };
+        let key = format!(
+            "{}|{}|{}|{:?}|{:?}|{:?}",
+            session.path.display(),
+            rep.kind,
+            rep.verdict,
+            rep.event,
+            rep.match_number,
+            rep.utility_mode
+        );
+        if !force && self.last_published_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_published_key = Some(key);
+        let host = sync::default_robot_host();
+        let status = Arc::clone(&self.publish_status);
+        if let Ok(mut s) = status.lock() {
+            *s = "publishing…".into();
+        }
+        std::thread::spawn(move || {
+            let text = match nt::publish_saved_blocking(&host, &rep) {
+                Ok(()) => format!("{}", rep.verdict.to_ascii_uppercase()),
+                Err(_) => "robot offline".into(),
+            };
+            if let Ok(mut s) = status.lock() {
+                *s = text;
+            }
+        });
     }
 
     fn start_sync(&mut self) {
@@ -136,6 +214,8 @@ impl App {
                 .and_then(|s| self.load_folder(&s.path));
             self.following_latest = true;
         }
+        self.reload_checklist();
+        self.maybe_publish_verdict(false);
         self.last_scan = Instant::now();
     }
 
@@ -217,6 +297,17 @@ fn header(ui: &mut Ui, app: &mut App) {
         ui.label(RichText::new("Penguin Quality").color(ICE).size(22.0).strong());
         ui.add_space(12.0);
         chip(ui, "Sync", &app.status, ICE);
+        let pub_text = app
+            .publish_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "idle".into());
+        let pub_color = match pub_text.as_str() {
+            "GREEN" => GREEN,
+            "RED" => RED,
+            _ => MUTED,
+        };
+        chip(ui, "Robot LED", &pub_text, pub_color);
         let source = if app.following_latest {
             "latest Match"
         } else {
@@ -229,6 +320,13 @@ fn header(ui: &mut Ui, app: &mut App) {
                 .clicked()
             {
                 app.pick_match_folder();
+            }
+            if app.session.as_ref().and_then(|s| s.latest_report()).is_some()
+                && ui
+                    .add(egui::Button::new(RichText::new("Publish LED").color(TEXT)).fill(CARD))
+                    .clicked()
+            {
+                app.maybe_publish_verdict(true);
             }
             if !app.following_latest
                 && ui
@@ -281,8 +379,8 @@ fn footer(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn detail(ui: &mut Ui, app: &App) {
-    let Some(session) = &app.session else {
+fn detail(ui: &mut Ui, app: &mut App) {
+    let Some(session) = app.session.clone() else {
         empty_state(
             ui,
             "No Match yet",
@@ -328,6 +426,46 @@ fn detail(ui: &mut Ui, app: &App) {
                 }
             }
         });
+
+    if let (Some(cfg), Some((folder, state))) = (&app.checklist_cfg, &mut app.checklist_state) {
+        ui.add_space(16.0);
+        let done = state.checked_count(&cfg.items);
+        let total = cfg.items.len();
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(18, 14))
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Match Checklist ({done}/{total})"))
+                            .color(ICE)
+                            .size(15.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("· human checkoffs, does not affect Verdict")
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                });
+                ui.add_space(6.0);
+                let mut changed = false;
+                for item in &cfg.items {
+                    let mut checked = state.is_checked(&item.id);
+                    if ui.checkbox(&mut checked, &item.label).changed() {
+                        state.set_checked(&item.id, checked);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if let Err(err) = checklist::save_match_state(folder, state) {
+                        app.status = format!("checklist: {err}");
+                    }
+                }
+            });
+    }
 
     ui.add_space(16.0);
     match report {
