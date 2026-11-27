@@ -1,21 +1,47 @@
 # Penguin Quality
 
-Main goal: Penguin Quality is a tool to help pit crews diagnose and fix issues efficiently and give them confidence in their robot going into the next match.
+A Red/Green Prematch and Postmatch checker for FRC pit crews.
 
-Core Features:
+See [CONTEXT.md](CONTEXT.md) for the domain glossary and [docs/adr/](docs/adr/) for architecture decisions.
 
-- Semi-Automatic Log Sync and Storage from Robot -> Laptop -> Cloud
-- Post Match Report Card showing actionable detected issues during a match
-- Prematch Checklist and automatic robot utility mode to detect issues
-- Highly configurable post and prematch rules with good default configs
-- USB stick quick debug for simple issues that require no extra logged data
+## What It Does
 
-## Post-match report (console prototype)
+- **Sync & Day Timeline**: pulls Log Files from SystemCore/rio, the Driver Station, and PhotonVision (`photonvision.local` or multiple coprocessors) into Pacific-Time Day folders (`%LOCALAPPDATA%\PenguinQuality\sessions\<YYYY-MM-DD>\`) with a `timeline.json` index, then mirrors Days to Google Drive when online. Never edits or splits Log Files.
+- **Deploy Directory & Robot Cache**: Rules (`rules.yaml`), pit-crew device names (`names.yaml`, wpilog fields + CAN ID/bus for `.hoot` logs), and Match Checklist items (`checklist.yaml`) live in the robot's `src/main/deploy/`. On connect, Sync pulls and caches them from `/home/systemcore/deploy` (or `/home/lvuser/deploy`) into `%LOCALAPPDATA%\PenguinQuality\deploy-cache`. An explicit Deploy Directory override lets you evaluate against a local repo or past ruleset.
+- **Prematch & Postmatch**:
+  - **Prematch**: detects a robot Utility Mode (`/PenguinQuality/UtilityMode` or configured OpMode) over NT4, syncs immediately when it ends, evaluates Rules over the Utility Mode sample window, shows the Verdict alongside the per-Match human **Checklist**, and publishes retained `/PenguinQuality/Verdict*` topics back to the robot for LEDs.
+  - **Postmatch**: runs once after a Match (auto-loaded in the UI if a Match ended less than 15 minutes ago). Missing Sync sources and mid-Match reboots are Timeline Gaps handled by deletable Rules (`reboot`, `source_gap`).
+- **Fast Rules & CEL**: named single-pass checks (`min`, `max`, `last`, `delta`, `always_true`, `never_true`, `path_resistance`, `reboot`, `source_gap`) with cached measurements, supporting both `op`/`value` and optional CEL `expr:` predicates.
+- **Read-Only Backtest**: tests candidate Rules against past Matches in the local Library and Google Drive season folder without rewriting Reports, reporting Red rate, failing Matches, and measured `min`/`p50`/`p90`/`max` distributions.
 
-Single-file Rust executable. Rules live in `rules/default.yaml`. Point it at an AdvantageKit `.wpilog` or a match/event folder of them:
+## Usage
 
+Run the pit-crew UI (starts background Sync automatically):
+
+```powershell
+cargo run --release
 ```
-cargo run --release -- report "G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Rebuilt\ChezyChamps\cc_Q67"
+
+### CLI
+
+```powershell
+# One Sync cycle (rio + Driver Station + PhotonVision -> Day Timeline -> Report -> Robot LED)
+cargo run --release -- sync --once
+
+# Evaluate a .wpilog or match folder (uses Deploy Directory override or cached robot deploy)
+cargo run --release -- report "G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Rebuilt\ChezyChamps\cc_Q67" [--deploy DIR]
+
+# Read-only Backtest against Library + Google Drive season folder
+cargo run --release -- backtest [--rule-file FILE | --rule-yaml YAML] [--rule-id ID] [--season DIR] [--event NAME] [--json]
+
+# Rebuild every Day timeline.json in the Library
+cargo run --release -- rebuild
+
+# Publish a Verdict to robot NT4 (/PenguinQuality/Verdict*) for bench testing
+cargo run --release -- publish [--robot HOST] [--verdict green|red]
 ```
 
-Device names come from `rules/names.yaml` (wpilog fields and CAN ID / bus). Sibling Phoenix `.hoot` logs are converted with [owlet](https://docs.ctr-electronics.com/cli-tools.html) (`%LOCALAPPDATA%\PenguinQuality\owlet.exe` or PATH) for the motor power-path resistance check.
+## Templates & Dependencies
+
+- Starter templates live in [rules/default.yaml](rules/default.yaml), [rules/names.yaml](rules/names.yaml), and [rules/checklist.yaml](rules/checklist.yaml) — copy them into your robot repo's `src/main/deploy/` as `rules.yaml`, `names.yaml`, and `checklist.yaml`.
+- Motor power-path resistance converts sibling `.hoot` logs with [owlet](https://docs.ctr-electronics.com/cli-tools.html) (`%LOCALAPPDATA%\PenguinQuality\owlet.exe`, `PENGUIN_QUALITY_OWLET`, or `PATH`).
