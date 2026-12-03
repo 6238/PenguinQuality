@@ -7,6 +7,8 @@ use crate::report::{self, SavedReport, SessionEntry};
 use crate::settings::{self, DeploySource, Settings};
 use crate::sync::{self, LiveStatus};
 use crate::timeline;
+use crate::wiring::Diagnosis;
+use crate::wiring_view::{self, WiringTab};
 use eframe::egui::{
     self, Color32, FontFamily, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui, Vec2,
 };
@@ -14,16 +16,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BG: Color32 = Color32::from_rgb(10, 14, 20);
-const PANEL: Color32 = Color32::from_rgb(16, 21, 29);
-const CARD: Color32 = Color32::from_rgb(24, 31, 42);
-const LINE: Color32 = Color32::from_rgb(42, 52, 66);
-const TEXT: Color32 = Color32::from_rgb(230, 236, 242);
-const MUTED: Color32 = Color32::from_rgb(132, 146, 160);
-const ICE: Color32 = Color32::from_rgb(120, 188, 224);
-const RED: Color32 = Color32::from_rgb(224, 62, 74);
-const GREEN: Color32 = Color32::from_rgb(46, 186, 118);
-const AMBER: Color32 = Color32::from_rgb(214, 164, 72);
+pub(crate) const BG: Color32 = Color32::from_rgb(10, 14, 20);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(16, 21, 29);
+pub(crate) const CARD: Color32 = Color32::from_rgb(24, 31, 42);
+pub(crate) const LINE: Color32 = Color32::from_rgb(42, 52, 66);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(230, 236, 242);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(132, 146, 160);
+pub(crate) const ICE: Color32 = Color32::from_rgb(120, 188, 224);
+pub(crate) const RED: Color32 = Color32::from_rgb(224, 62, 74);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(46, 186, 118);
+pub(crate) const AMBER: Color32 = Color32::from_rgb(214, 164, 72);
 
 /// Auto-load a Match on Postmatch only if it ended less than 15 minutes ago.
 const RECENT_MATCH_WINDOW_SECS: i64 = 15 * 60;
@@ -34,6 +36,7 @@ const RECENT_PREMATCH_WINDOW_SECS: i64 = 60 * 60;
 enum View {
     Postmatch,
     Prematch,
+    Wiring,
 }
 
 pub fn run() -> eframe::Result {
@@ -67,6 +70,7 @@ struct App {
     error_banner: Option<String>,
     sync_started: bool,
     themed: bool,
+    wiring: WiringTab,
 }
 
 impl App {
@@ -90,6 +94,7 @@ impl App {
             error_banner: None,
             sync_started: false,
             themed: true,
+            wiring: WiringTab::new(),
         };
         app.refresh();
         app
@@ -364,6 +369,7 @@ impl eframe::App for App {
                         match self.view {
                             View::Postmatch => postmatch_view(ui, self),
                             View::Prematch => prematch_view(ui, self),
+                            View::Wiring => wiring_view(ui, self),
                         }
                     });
             });
@@ -382,10 +388,33 @@ fn header(ui: &mut Ui, app: &mut App) {
         ui.add_space(12.0);
 
         // Postmatch | Prematch tab switcher
-        for (v, label) in [(View::Postmatch, "Postmatch"), (View::Prematch, "Prematch")] {
+        let wiring_bad = app
+            .postmatch_session
+            .as_ref()
+            .and_then(|s| s.latest_report())
+            .and_then(|r| r.wiring.as_ref())
+            .is_some_and(|d| !d.is_clean());
+        let wiring_label = if app.wiring.is_live() {
+            "Wiring · live"
+        } else if wiring_bad {
+            "Wiring ●"
+        } else {
+            "Wiring"
+        };
+        for (v, label) in [
+            (View::Postmatch, "Postmatch"),
+            (View::Prematch, "Prematch"),
+            (View::Wiring, wiring_label),
+        ] {
             let active = app.view == v;
             let fill = if active { ICE } else { CARD };
-            let fg = if active { BG } else { TEXT };
+            let fg = if active {
+                BG
+            } else if v == View::Wiring && wiring_bad {
+                RED
+            } else {
+                TEXT
+            };
             if ui
                 .add(egui::Button::new(RichText::new(label).color(fg).strong()).fill(fill))
                 .clicked()
@@ -474,7 +503,31 @@ fn footer(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn postmatch_view(ui: &mut Ui, app: &App) {
+fn open_wiring(app: &mut App, opened: Option<(String, Diagnosis)>) {
+    if let Some(pinned) = opened {
+        app.wiring.pinned = Some(pinned);
+        app.wiring.source = wiring_view::Source::Report;
+        app.view = View::Wiring;
+    }
+}
+
+fn wiring_view(ui: &mut Ui, app: &mut App) {
+    let deploy = app.deploy();
+    let mut reports: Vec<(String, &SavedReport)> = Vec::new();
+    for session in [&app.postmatch_session, &app.prematch_session].into_iter().flatten() {
+        for r in [session.postmatch.as_ref(), session.prematch.as_ref()].into_iter().flatten() {
+            reports.push((report_title(r), r));
+        }
+    }
+    wiring_view::tab(ui, &mut app.wiring, deploy, &reports);
+}
+
+fn postmatch_view(ui: &mut Ui, app: &mut App) {
+    let opened = postmatch_body(ui, app);
+    open_wiring(app, opened);
+}
+
+fn postmatch_body(ui: &mut Ui, app: &App) -> Option<(String, Diagnosis)> {
     if let Some(err) = &app.error_banner {
         ui.label(RichText::new(err).color(AMBER).size(13.0));
         ui.add_space(8.0);
@@ -486,13 +539,13 @@ fn postmatch_view(ui: &mut Ui, app: &App) {
             "Ready for Postmatch",
             "Nothing loaded. A Match auto-loads here when it ended less than 15 minutes ago — or click \"Open match folder\" to inspect an older Match, or switch to Prematch.",
         );
-        return;
+        return None;
     };
 
     let report = session.latest_report();
     verdict_card(ui, session, report, app.deploy().is_some());
     ui.add_space(16.0);
-    verdict_body(ui, report);
+    verdict_body(ui, report)
 }
 
 fn prematch_view(ui: &mut Ui, app: &mut App) {
@@ -540,7 +593,8 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
         let report = session.prematch.as_ref().or_else(|| session.latest_report());
         verdict_card(ui, session, report, app.deploy().is_some());
         ui.add_space(12.0);
-        verdict_body(ui, report);
+        let opened = verdict_body(ui, report);
+        open_wiring(app, opened);
     } else {
         Frame::NONE
             .fill(CARD)
@@ -684,17 +738,30 @@ fn verdict_card(ui: &mut Ui, session: &SessionEntry, report: Option<&SavedReport
         });
 }
 
-fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>) {
+/// Returns a Wiring Map to open in the Wiring tab when the user asks for it.
+fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>) -> Option<(String, Diagnosis)> {
     match report {
         Some(r) if r.is_red() => failures(ui, r),
-        Some(_) => {
+        Some(r) => {
             ui.label(
                 RichText::new("No Failures. Pit does not need to act.")
                     .color(GREEN)
                     .size(16.0),
             );
+            if let Some(d) = &r.wiring {
+                ui.add_space(6.0);
+                let mut open = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Wiring: {}", d.summary())).color(MUTED).size(13.0));
+                    if ui.link("Open in Wiring tab →").clicked() {
+                        open = Some((report_title(r), d.clone()));
+                    }
+                });
+                return open;
+            }
+            None
         }
-        None => {}
+        None => None,
     }
 }
 
@@ -715,10 +782,11 @@ fn report_title(report: &SavedReport) -> String {
     }
 }
 
-fn failures(ui: &mut Ui, report: &SavedReport) {
+fn failures(ui: &mut Ui, report: &SavedReport) -> Option<(String, Diagnosis)> {
+    let mut open = None;
     ui.label(RichText::new("Failures").color(MUTED).size(13.0));
     ui.add_space(8.0);
-    for fail in &report.failures {
+    for (i, fail) in report.failures.iter().enumerate() {
         Frame::NONE
             .fill(CARD)
             .corner_radius(12)
@@ -726,13 +794,46 @@ fn failures(ui: &mut Ui, report: &SavedReport) {
             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(80, 28, 34)))
             .show(ui, |ui| {
                 ui.label(RichText::new(&fail.title).color(RED).size(18.0).strong());
-                ui.label(RichText::new(&fail.detail).color(TEXT).size(14.0));
+                match report.wiring.as_ref().filter(|_| fail.wiring) {
+                    Some(d) => {
+                        ui.label(RichText::new(d.summary()).color(TEXT).size(14.0));
+                        wiring_view::findings(ui, d);
+                        for bus in &d.buses {
+                            if !bus.status.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&bus.name).color(MUTED).size(12.0));
+                                    wiring_view::status_chips(ui, bus);
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(
+                            RichText::new("Wiring map").color(ICE).size(14.0),
+                        )
+                        .id_salt(("failure-wiring", i))
+                        .default_open(false)
+                        .show(ui, |ui| wiring_view::report_maps(ui, d, &format!("failure-{i}")));
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Open in Wiring tab →").color(BG).strong())
+                                    .fill(ICE),
+                            )
+                            .clicked()
+                        {
+                            open = Some((report_title(report), d.clone()));
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new(&fail.detail).color(TEXT).size(14.0));
+                    }
+                }
                 if let Some(note) = &fail.note {
                     ui.label(RichText::new(note).color(MUTED).size(13.0));
                 }
             });
         ui.add_space(8.0);
     }
+    open
 }
 
 fn empty_state(ui: &mut Ui, title: &str, body: &str) {

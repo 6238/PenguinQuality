@@ -97,8 +97,12 @@ A skill that turns a condition or error into a Rule, Backtests and tunes it, and
 _Avoid_: auto rule, generate rules, copilot, pit button, on-robot edit
 
 **Names File**:
-The robot's map of pit-crew device names, CAN IDs, and buses. Lives in the Deploy Directory next to the Rules File.
-_Avoid_: names.yaml as a Penguin Quality file
+The robot's map of pit-crew device names, CAN IDs, and buses. Lives in the Deploy Directory next to the Rules File. Its `buses:` section lists each CAN bus's devices in physical wire order, which is what the Wiring Map draws.
+_Avoid_: names.yaml as a Penguin Quality file, wiring file
+
+**Wiring Map**:
+The robot's CAN buses drawn from the Names File, each device marked connected, dropped, flaky, rebooted, or missing. From the chain order it says where to look first: a chain wire, one device's connector, a whole bus, or power. It comes from a Report (the `wiring` Rule) or live from the robot. Not a Verdict; the `wiring` Rule is.
+_Avoid_: CAN debugger, electrical diagram, debug mode
 
 **Deploy Directory**:
 The robot-code deploy folder Penguin Quality is aimed at. It holds the Rules File and the Names File.

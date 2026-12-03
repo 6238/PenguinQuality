@@ -84,15 +84,27 @@ pub fn fms_from_control_word(word: i64) -> bool {
     word & FMS_ATTACHED_BIT != 0
 }
 
-async fn connect_nt4(
-    host: &str,
-    client_name: &str,
-) -> Result<
-    tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-> {
-    let url = format!("ws://{host}:{NT4_PORT}/nt/{client_name}");
+type Nt4Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_nt4(host: &str, client_name: &str) -> Result<Nt4Socket> {
+    let (host, port) = split_host_port(host);
+    connect_nt4_at(&host, port, client_name).await
+}
+
+/// `10.62.38.2`, `localhost`, or `localhost:5811`.
+fn split_host_port(address: &str) -> (String, u16) {
+    let address = address.trim();
+    if let Some((host, port)) = address.rsplit_once(':') {
+        if let Ok(port) = port.parse() {
+            return (host.to_string(), port);
+        }
+    }
+    (address.to_string(), NT4_PORT)
+}
+
+async fn connect_nt4_at(host: &str, port: u16, client_name: &str) -> Result<Nt4Socket> {
+    let url = format!("ws://{host}:{port}/nt/{client_name}");
     let mut req = url
         .as_str()
         .into_client_request()
@@ -408,6 +420,125 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+// --- live Wiring Map ---------------------------------------------------------
+
+/// What the live wiring watcher reports.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveEvent {
+    Connecting(String),
+    Connected(String),
+    Disconnected(String),
+    Bool(String, bool),
+    Number(String, f64),
+    /// About once a second while connected and quiet, so "ago" labels move.
+    Idle,
+}
+
+/// Subscribe to `prefix` on the robot and report updates until `emit` returns
+/// false or `alive` says stop. Read-only. Reconnects every second.
+pub fn watch_prefix_blocking(
+    address: &str,
+    prefix: &str,
+    mut emit: impl FnMut(LiveEvent) -> bool,
+    alive: impl Fn() -> bool,
+) {
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        emit(LiveEvent::Disconnected("could not start a runtime".into()));
+        return;
+    };
+    rt.block_on(async {
+        while alive() {
+            if !emit(LiveEvent::Connecting(address.to_string())) {
+                return;
+            }
+            match watch_session(address, prefix, &mut emit, &alive).await {
+                Ok(()) => return,
+                Err(reason) => {
+                    if !emit(LiveEvent::Disconnected(reason.to_string())) {
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+/// Ok(()) means the caller asked to stop. Err is a dropped connection.
+async fn watch_session(
+    address: &str,
+    prefix: &str,
+    emit: &mut impl FnMut(LiveEvent) -> bool,
+    alive: &impl Fn() -> bool,
+) -> Result<()> {
+    let mut ws = connect_nt4(address, "PenguinQualityWiring").await?;
+    let sub = serde_json::json!([{
+        "method": "subscribe",
+        "params": {
+            "topics": [prefix],
+            "subuid": 2,
+            "options": { "prefix": true, "periodic": 0.1 }
+        }
+    }]);
+    ws.send(Message::Text(sub.to_string()))
+        .await
+        .map_err(|e| format!("networktables subscribe: {e}"))?;
+    if !emit(LiveEvent::Connected(address.to_string())) {
+        let _ = ws.close(None).await;
+        return Ok(());
+    }
+    let mut topics: HashMap<i64, String> = HashMap::new();
+    let mut last_idle = tokio::time::Instant::now();
+    loop {
+        if !alive() {
+            let _ = ws.close(None).await;
+            return Ok(());
+        }
+        let next = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
+        let msg = match next {
+            Err(_) => {
+                if last_idle.elapsed() >= Duration::from_secs(1) {
+                    last_idle = tokio::time::Instant::now();
+                    if !emit(LiveEvent::Idle) {
+                        let _ = ws.close(None).await;
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            Ok(None) => return Err("robot closed the connection".into()),
+            Ok(Some(Err(e))) => return Err(format!("connection lost: {e}").into()),
+            Ok(Some(Ok(msg))) => msg,
+        };
+        match msg {
+            Message::Text(text) => parse_announcements(&text, &mut topics),
+            Message::Binary(data) => {
+                for (id, _ty, value) in decode_nt4_frames(&data) {
+                    let Some(topic) = topics.get(&id) else {
+                        continue;
+                    };
+                    let event = if let Some(b) = value.as_bool() {
+                        LiveEvent::Bool(topic.clone(), b)
+                    } else if let Some(n) = value.as_f64().or_else(|| mp_as_i64(&value).map(|n| n as f64)) {
+                        LiveEvent::Number(topic.clone(), n)
+                    } else {
+                        continue;
+                    };
+                    if !emit(event) {
+                        let _ = ws.close(None).await;
+                        return Ok(());
+                    }
+                }
+            }
+            Message::Close(_) => return Err("robot closed the connection".into()),
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,6 +587,84 @@ mod tests {
         assert_eq!(
             map.get(&42).map(String::as_str),
             Some("/PenguinQuality/UtilityMode")
+        );
+    }
+    #[test]
+    fn address_defaults_to_nt4_port() {
+        assert_eq!(split_host_port("10.62.38.2"), ("10.62.38.2".to_string(), 5810));
+        assert_eq!(split_host_port("localhost:5811"), ("localhost".to_string(), 5811));
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // tungstenite handshake callback type
+    fn watches_a_prefix_and_reports_values() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                listener.set_nonblocking(true).unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        resp.headers_mut()
+                            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static(NT4_SUBPROTOCOL));
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                let Some(Ok(Message::Text(sub))) = ws.next().await else {
+                    panic!("expected subscribe");
+                };
+                assert!(sub.contains("/PenguinQuality/Wiring/"));
+                ws.send(Message::Text(
+                    r#"[{"method":"announce","params":{"name":"/PenguinQuality/Wiring/rio/TalonFX-1/Connected","id":7,"type":"boolean","properties":{}}},
+                       {"method":"announce","params":{"name":"/PenguinQuality/Wiring/rio/Status/OffCount","id":8,"type":"int","properties":{}}}]"#
+                        .to_string(),
+                ))
+                .await
+                .unwrap();
+                let mut frame = Vec::new();
+                for (id, ty, v) in [
+                    (-1i64, NT4_TYPE_INT, MpValue::from(5)),
+                    (7, NT4_TYPE_BOOLEAN, MpValue::from(false)),
+                    (8, NT4_TYPE_INT, MpValue::from(3)),
+                    (99, NT4_TYPE_BOOLEAN, MpValue::from(true)),
+                ] {
+                    let arr = MpValue::Array(vec![MpValue::from(id), MpValue::from(0), MpValue::from(ty), v]);
+                    rmpv::encode::write_value(&mut frame, &arr).unwrap();
+                }
+                ws.send(Message::Binary(frame)).await.unwrap();
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        });
+
+        let mut values = Vec::new();
+        watch_prefix_blocking(
+            &format!("127.0.0.1:{port}"),
+            "/PenguinQuality/Wiring/",
+            |event| {
+                if matches!(event, LiveEvent::Bool(..) | LiveEvent::Number(..)) {
+                    values.push(event);
+                }
+                values.len() < 2
+            },
+            || true,
+        );
+        server.join().unwrap();
+        assert_eq!(
+            values,
+            vec![
+                LiveEvent::Bool("/PenguinQuality/Wiring/rio/TalonFX-1/Connected".into(), false),
+                LiveEvent::Number("/PenguinQuality/Wiring/rio/Status/OffCount".into(), 3.0),
+            ]
         );
     }
 }

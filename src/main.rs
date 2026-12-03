@@ -8,6 +8,8 @@ mod settings;
 mod sync;
 mod timeline;
 mod ui;
+mod wiring;
+mod wiring_view;
 
 use report::Result;
 use std::env;

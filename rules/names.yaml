@@ -1,5 +1,46 @@
 # Maps wpilog fields and Phoenix CAN IDs to pit-crew names.
 # Hoot logs in the same match folder are on `bus` (canivore / rio).
+#
+# Wiring Map: `buses:` lists each CAN bus's devices in PHYSICAL wire order,
+# controller first, terminator last. A device's `type` (default talonfx) names
+# it in hoot logs; `pdh` (channel) and `group` (shared harness, breaker, or
+# pass-through) appear in power findings. See docs/wiring.md.
+
+# TODO: these chains are in subsystem order, not wire order yet. Walk the
+# robot and reorder them, then add pdh: channels. "Check this wire" is only
+# right once the order matches the robot.
+buses:
+  - name: canivore
+    kind: canivore
+    chain:
+      - FL drive
+      - FL steer
+      - FL encoder
+      - FR drive
+      - FR steer
+      - FR encoder
+      - BR drive
+      - BR steer
+      - BR encoder
+      - BL drive
+      - BL steer
+      - BL encoder
+      - Gyro
+      - Intake arm
+      - Intake encoder
+      - Hopper indexer
+      - Hopper top indexer
+      - Feeder
+      - Flywheel
+      - Flywheel 2
+      - LEDs 45
+      - LEDs 46
+  - name: rio
+    kind: rio
+    chain:
+      - Intake roller
+      - Intake roller follower
+
 
 devices:
   - name: FL drive
@@ -11,6 +52,7 @@ devices:
     bus: canivore
     fields: [/Drive/Module0/TurnConnected]
   - name: FL encoder
+    type: cancoder
     can: 13
     bus: canivore
     fields: [/Drive/Module0/TurnEncoderConnected]
@@ -24,6 +66,7 @@ devices:
     bus: canivore
     fields: [/Drive/Module1/TurnConnected]
   - name: FR encoder
+    type: cancoder
     can: 3
     bus: canivore
     fields: [/Drive/Module1/TurnEncoderConnected]
@@ -37,6 +80,7 @@ devices:
     bus: canivore
     fields: [/Drive/Module2/TurnConnected]
   - name: BL encoder
+    type: cancoder
     can: 23
     bus: canivore
     fields: [/Drive/Module2/TurnEncoderConnected]
@@ -50,11 +94,13 @@ devices:
     bus: canivore
     fields: [/Drive/Module3/TurnConnected]
   - name: BR encoder
+    type: cancoder
     can: 33
     bus: canivore
     fields: [/Drive/Module3/TurnEncoderConnected]
 
   - name: Gyro
+    type: pigeon2
     can: 0
     bus: canivore
     fields: [/Drive/Gyro/Connected]
@@ -71,18 +117,23 @@ devices:
   - name: Intake arm
     can: 54
     bus: canivore
+    group: intake-arm
     fields: [/IntakePivot/IntakeArmTalonConnected]
   - name: Intake roller
     can: 59
     bus: rio
+    group: intake-arm
     fields: [/IntakeRoller/IntakeTalonConnected]
   - name: Intake roller follower
     can: 55
     bus: rio
+    group: intake-arm
     fields: [/IntakeRoller/IntakeFollowerTalonConnected]
   - name: Intake encoder
     can: 56
     bus: canivore
+    type: cancoder
+    group: intake-arm
 
   - name: Feeder
     can: 40
@@ -95,6 +146,15 @@ devices:
   - name: Flywheel 2
     can: 48
     bus: canivore
+
+  - name: LEDs 45
+    can: 45
+    bus: canivore
+    type: candle
+  - name: LEDs 46
+    can: 46
+    bus: canivore
+    type: candle
 
   - name: Camera 0
     fields: [/Vision/Camera0/Connected]

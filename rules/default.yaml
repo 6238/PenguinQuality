@@ -75,6 +75,13 @@ rules:
       - /Shooter/FlywheelTalonConnected
     check: always_true
 
+  - id: wiring
+    title: CAN wiring
+    check: wiring
+    # min_dropout_ms: 1000   # a silence this long in a hoot log is a dropout
+    # startup_grace_ms: 5000 # silences this soon after a hoot log starts are boot
+    note: Open the Wiring tab to see every device on the map.
+
   - id: path_resistance
     title: Motor power path
     check: path_resistance

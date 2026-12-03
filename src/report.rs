@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use crate::timeline::{self, Timeline, TimelineReport};
+use crate::wiring::{self, Diagnosis};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -52,6 +53,8 @@ pub fn parse_ruleset(text: &str) -> Result<Ruleset> {
 pub struct Names {
     by_field: HashMap<String, String>,
     devices: Vec<Device>,
+    /// CAN layout from the Names File `buses:` section, for the Wiring Map.
+    pub wiring: Option<wiring::Layout>,
 }
 
 impl Names {
@@ -104,6 +107,8 @@ fn fallback_name(field: &str) -> String {
 struct NamesFile {
     #[serde(default)]
     devices: Vec<Device>,
+    #[serde(default)]
+    buses: Vec<wiring::BusSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +118,12 @@ struct Device {
     bus: Option<String>,
     #[serde(default)]
     fields: Vec<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<wiring::DeviceType>,
+    #[serde(default)]
+    pdh: Option<u32>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
@@ -133,6 +144,21 @@ pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
     let file: NamesFile =
         serde_yaml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
     let mut names = Names::default();
+    let specs: Vec<wiring::DeviceSpec<'_>> = file
+        .devices
+        .iter()
+        .map(|d| wiring::DeviceSpec {
+            name: &d.name,
+            can: d.can,
+            bus: d.bus.as_deref(),
+            kind: d.kind,
+            pdh: d.pdh,
+            group: d.group.as_deref(),
+            fields: &d.fields,
+        })
+        .collect();
+    names.wiring = wiring::Layout::build(&file.buses, &specs)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     for device in file.devices {
         for field in &device.fields {
             names.by_field.insert(field.clone(), device.name.clone());
@@ -498,6 +524,10 @@ pub struct Rule {
     min_drop_volts: Option<f64>,
     max_current_cv: Option<f64>,
     window_ms: Option<u64>,
+    /// `wiring`: a silence at least this long is a dropout.
+    min_dropout_ms: Option<u64>,
+    /// `wiring`: ignore silences this soon after a hoot log starts (boot).
+    startup_grace_ms: Option<u64>,
 }
 
 impl Rule {
@@ -591,6 +621,7 @@ enum CheckKind {
     PathResistance,
     Reboot,
     SourceGap,
+    Wiring,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1108,6 +1139,7 @@ struct EvalCache {
     path_res: HashMap<PathResKey, (Vec<PathResEntry>, Vec<String>)>,
     source_cov: HashMap<String, timeline::SourceCoverage>,
     reboot: Option<timeline::RebootStats>,
+    hoot_scans: Option<std::result::Result<Vec<wiring::HootScan>, String>>,
 }
 
 struct TimelineEvalCtx<'a> {
@@ -1126,6 +1158,8 @@ pub struct RuleResult {
     pub detail: String,
     pub note: Option<String>,
     pub measured: Vec<(String, f64)>,
+    /// Set by the `wiring` check.
+    pub wiring: Option<Box<Diagnosis>>,
 }
 
 #[derive(Debug)]
@@ -1163,6 +1197,9 @@ pub struct SavedReport {
     pub failures: Vec<SavedFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_ms: Option<u64>,
+    /// The Wiring Map, when a `wiring` Rule ran. Kept on Green too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiring: Option<Diagnosis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1170,6 +1207,9 @@ pub struct SavedFailure {
     pub title: String,
     pub detail: String,
     pub note: Option<String>,
+    /// This Failure came from the `wiring` Rule; its map is `SavedReport::wiring`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wiring: bool,
 }
 
 impl SavedReport {
@@ -1190,9 +1230,14 @@ impl SavedReport {
                     title: f.title.clone(),
                     detail: f.detail.clone(),
                     note: f.note.clone(),
+                    wiring: f.wiring.is_some(),
                 })
                 .collect(),
             eval_ms: None,
+            wiring: report
+                .results
+                .iter()
+                .find_map(|r| r.wiring.as_deref().cloned()),
         }
     }
 
@@ -1263,6 +1308,11 @@ fn evaluate_log_filtered(
         }
         for f in rule.field_names() {
             wanted.insert(f.to_string());
+        }
+        if rule.check == CheckKind::Wiring {
+            if let Some(layout) = &names.wiring {
+                wanted.extend(layout.log_fields());
+            }
         }
         if rule.check == CheckKind::PathResistance {
             wanted.insert("/PowerDistribution/Voltage".into());
@@ -2516,6 +2566,139 @@ fn eval_path_resistance(
     }
 }
 
+fn load_hoot_scans<'a>(
+    wpilog: &Path,
+    cache: &'a mut EvalCache,
+) -> std::result::Result<&'a [wiring::HootScan], String> {
+    if cache.hoot_scans.is_none() {
+        let loaded = (|| -> std::result::Result<Vec<wiring::HootScan>, String> {
+            let hoots = sibling_hoots(wpilog);
+            if hoots.is_empty() {
+                return Ok(Vec::new());
+            }
+            let owlet = find_owlet().ok_or_else(|| {
+                "owlet not found (PATH or %LOCALAPPDATA%\\PenguinQuality\\owlet.exe)".to_string()
+            })?;
+            let mut out = Vec::new();
+            for hoot in &hoots {
+                let converted = convert_hoot(&owlet, &hoot.path)
+                    .map_err(|err| format!("converting {}: {err}", hoot.file_name))?;
+                let bytes = fs::read(&converted)
+                    .map_err(|err| format!("reading converted {}: {err}", hoot.file_name))?;
+                out.push(wiring::scan_hoot(&bytes, &hoot.file_name, &hoot.bus)?);
+            }
+            Ok(out)
+        })();
+        cache.hoot_scans = Some(loaded);
+    }
+    match cache.hoot_scans.as_ref().unwrap() {
+        Ok(v) => Ok(v.as_slice()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn eval_wiring(
+    rule: &Rule,
+    names: &Names,
+    akit: &LogData,
+    enabled: &[(u64, u64)],
+    windows: &[(u64, u64)],
+    wpilog: &Path,
+    cache: &mut EvalCache,
+) -> RuleResult {
+    let Some(layout) = &names.wiring else {
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            "no buses: in the Names File, so there is no Wiring Map".into(),
+        );
+    };
+    let scans = match load_hoot_scans(wpilog, cache) {
+        Ok(s) => s,
+        Err(msg) => return finish_rule(rule, Verdict::Skip, msg),
+    };
+    let hoots: Vec<wiring::PlacedHoot<'_>> = scans
+        .iter()
+        .map(|scan| wiring::PlacedHoot {
+            scan,
+            offset_us: enable_offset(enabled, &scan.enabled),
+        })
+        .collect();
+    let windows_ms: Vec<(i64, i64)> = windows
+        .iter()
+        .map(|&(a, b)| (a as i64 / 1000, b as i64 / 1000))
+        .collect();
+    let booleans = |field: &str| -> Option<Vec<(i64, bool)>> {
+        let series = akit.series.get(field)?;
+        Some(
+            (0..series.len())
+                .filter_map(|i| series.bool_at(i).map(|b| ((series.ts_at(i) / 1000) as i64, b)))
+                .collect(),
+        )
+    };
+    let numeric_range = |field: &str| -> Option<(f64, f64)> {
+        let series = akit.series.get(field)?.as_numeric_cow();
+        let mut range: Option<(f64, f64)> = None;
+        for &(ts, v) in series.iter() {
+            if !windows.is_empty() && !windows.iter().any(|w| ts >= w.0 && ts <= w.1) {
+                continue;
+            }
+            range = Some(match range {
+                None => (v, v),
+                Some((lo, hi)) => (lo.min(v), hi.max(v)),
+            });
+        }
+        range
+    };
+    let defaults = wiring::LogOptions::default();
+    let source = wiring::LogEvidence {
+        hoots,
+        windows_ms,
+        booleans: &booleans,
+        numeric_range: &numeric_range,
+        options: wiring::LogOptions {
+            min_dropout_ms: rule
+                .min_dropout_ms
+                .map_or(defaults.min_dropout_ms, |v| v as i64),
+            startup_grace_ms: rule
+                .startup_grace_ms
+                .map_or(defaults.startup_grace_ms, |v| v as i64),
+        },
+    };
+    let diagnosis = wiring::diagnose(layout, &source);
+    let bad = diagnosis.bad_devices();
+    let ok = if rule.expr.is_some() {
+        match eval_cel_with(rule, |ctx, vars| {
+            if vars & VAR_VALUE != 0 {
+                ctx.add_variable_from_value("value", bad as i64);
+            }
+            if vars & VAR_OK != 0 {
+                ctx.add_variable_from_value("ok", diagnosis.is_clean());
+            }
+        }) {
+            Ok(b) => b,
+            Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+        }
+    } else {
+        diagnosis.is_clean()
+    };
+    let detail = if ok {
+        diagnosis.summary()
+    } else {
+        let mut lines = vec![diagnosis.summary()];
+        lines.extend(diagnosis.findings.iter().map(|f| f.text.clone()));
+        lines.join("\n")
+    };
+    let mut result = finish_rule_measured(
+        rule,
+        if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
+        vec![("bad devices".into(), bad as f64)],
+    );
+    result.wiring = Some(Box::new(diagnosis));
+    result
+}
+
 fn enable_offset(akit: &[(u64, u64)], hoot: &[(u64, u64)]) -> i64 {
     match (akit.first(), hoot.first()) {
         (Some((a, _)), Some((h, _))) => *a as i64 - *h as i64,
@@ -2913,6 +3096,9 @@ fn eval_rule(
     if rule.check == CheckKind::PathResistance {
         return eval_path_resistance(rule, names, log, &windows, wpilog, window_key, cache);
     }
+    if rule.check == CheckKind::Wiring {
+        return eval_wiring(rule, names, log, enabled, &windows, wpilog, cache);
+    }
     let fields = rule.field_names();
     if fields.is_empty() {
         return finish_rule(rule, Verdict::Skip, "rule has no field".into());
@@ -3062,6 +3248,7 @@ fn finish_rule_measured(
         detail,
         note: rule.note.clone(),
         measured,
+        wiring: None,
     }
 }
 
@@ -3362,7 +3549,7 @@ fn check_field_cached(
             };
             eval_numeric_stats(rule, field, stats, names)
         }
-        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap => {
+        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap | CheckKind::Wiring => {
             unreachable!("not a per-field check")
         }
     }
@@ -3503,7 +3690,7 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
                 .ok_or_else(|| format!("{field}: not numeric"))?;
             eval_numeric_stats(rule, field, stats, &names)
         }
-        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap => {
+        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap | CheckKind::Wiring => {
             unreachable!("not a per-field check")
         }
     }
@@ -3530,7 +3717,8 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::AlwaysTrue
         | CheckKind::PathResistance
         | CheckKind::Reboot
-        | CheckKind::SourceGap => "",
+        | CheckKind::SourceGap
+        | CheckKind::Wiring => "",
     }
 }
 
@@ -3736,7 +3924,7 @@ pub fn print_report(report: &Report) {
         };
         let line = format!("[{tag}] {} ({})", result.title, result.rule_id);
         println!("{}", color_line(tag, &line));
-        println!("      {}", result.detail);
+        println!("      {}", result.detail.replace('\n', "\n      "));
         if result.verdict == Verdict::Fail {
             if let Some(note) = &result.note {
                 println!("      {note}");
@@ -3885,6 +4073,8 @@ mod tests {
             min_drop_volts: None,
             max_current_cv: None,
             window_ms: None,
+            min_dropout_ms: None,
+            startup_grace_ms: None,
         };
         let out = eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
         assert!(out.ok);
@@ -3914,6 +4104,8 @@ mod tests {
             min_drop_volts: None,
             max_current_cv: None,
             window_ms: None,
+            min_dropout_ms: None,
+            startup_grace_ms: None,
         };
         let series = Series::Number(vec![(0, 11.0), (10, 8.0)]);
         let out = check_samples(&rule, "/SystemStats/BatteryVoltage", &series).unwrap();
@@ -4212,12 +4404,18 @@ rules:
             can: Some(10),
             bus: Some("canivore".into()),
             fields: vec![],
+            kind: None,
+            pdh: None,
+            group: None,
         });
         names.devices.push(Device {
             name: "Rio Motor".into(),
             can: Some(10),
             bus: Some("rio".into()),
             fields: vec![],
+            kind: None,
+            pdh: None,
+            group: None,
         });
         assert_eq!(names.can_device(10, "canivore").unwrap().name, "Canivore Motor");
         assert_eq!(names.can_device(10, "rio").unwrap().name, "Rio Motor");
@@ -4229,6 +4427,9 @@ rules:
             can: Some(39),
             bus: Some("can_s0".into()),
             fields: vec![],
+            kind: None,
+            pdh: None,
+            group: None,
         });
         assert_eq!(names.can_device(39, "All networks").unwrap().name, "Flywheel");
     }
