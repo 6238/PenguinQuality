@@ -1,6 +1,6 @@
 # Penguin Quality
 
-A Red/Green Prematch and Postmatch checker for FRC pit crews.
+Main goal: Penguin Quality is a tool to help pit crews diagnose and fix issues efficiently and give them confidence in their robot going into the next match.
 
 See [CONTEXT.md](CONTEXT.md) for the domain glossary and [docs/adr/](docs/adr/) for architecture decisions.
 
