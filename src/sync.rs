@@ -62,7 +62,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let rt = tokio::runtime::Runtime::new()?;
-    if cfg.once || cfg.cli_from || cfg.photon_from.is_some() {
+    if cfg.once || cfg.cli_from || cfg.cli_photon_from {
         rt.block_on(sync_once(&cfg, None))?;
     } else {
         rt.block_on(watch(&cfg, None))?;
@@ -155,6 +155,8 @@ struct SyncConfig {
     photons: Vec<PhotonTarget>,
     photon_logs: String,
     photon_from: Option<PathBuf>,
+    /// `--photon-from` on the command line (one pass). The env var keeps watching.
+    cli_photon_from: bool,
     no_photon: bool,
     cli_photons: Vec<String>,
     ds: PathBuf,
@@ -185,12 +187,15 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
         cli_from: false,
         photons: Vec::new(),
         photon_logs,
-        photon_from: None,
+        photon_from: std::env::var_os("PENGUIN_QUALITY_PHOTON_FROM")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        cli_photon_from: false,
         no_photon: false,
         cli_photons: Vec::new(),
         ds: default_ds_dir(),
         out: default_out_dir(),
-        cloud: Some(default_cloud_dir()),
+        cloud: cloud_enabled().then(default_cloud_dir),
         deploy: None,
         cli_deploy: None,
         dry_run: false,
@@ -240,6 +245,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
                 cfg.photon_from = Some(PathBuf::from(
                     args.get(i).ok_or("--photon-from needs a path")?,
                 ));
+                cfg.cli_photon_from = true;
             }
             "--deploy" => {
                 i += 1;
@@ -351,10 +357,14 @@ pub fn library_dir() -> PathBuf {
 }
 
 fn default_out_dir() -> PathBuf {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base).join("PenguinQuality").join("sessions");
-    }
-    std::env::temp_dir().join("PenguinQuality").join("sessions")
+    settings::app_data_dir().join("sessions")
+}
+
+/// `PENGUIN_QUALITY_CLOUD=off` (or `none`) turns the Cloud mirror off.
+fn cloud_enabled() -> bool {
+    !std::env::var("PENGUIN_QUALITY_CLOUD")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0"))
+        .unwrap_or(false)
 }
 
 pub fn default_cloud_dir() -> PathBuf {
@@ -2122,6 +2132,7 @@ rules:
             photons: vec![],
             photon_logs: PHOTON_LOGS.into(),
             photon_from: Some(photon),
+            cli_photon_from: true,
             no_photon: false,
             cli_photons: vec![],
             ds,

@@ -1195,6 +1195,9 @@ pub struct SavedReport {
     pub match_number: Option<String>,
     pub utility_mode: Option<String>,
     pub failures: Vec<SavedFailure>,
+    /// Failures a pit-crew Silence kept from turning this Verdict Red.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silenced: Vec<SilencedFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_ms: Option<u64>,
     /// The Wiring Map, when a `wiring` Rule ran. Kept on Green too.
@@ -1204,12 +1207,24 @@ pub struct SavedReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedFailure {
+    /// The Rule's `id`, so the pit crew can Silence it. Missing on older Reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     pub title: String,
     pub detail: String,
     pub note: Option<String>,
     /// This Failure came from the `wiring` Rule; its map is `SavedReport::wiring`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wiring: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SilencedFailure {
+    pub rule_id: String,
+    pub title: String,
+    pub detail: String,
+    /// Matches the Silence still covers after this Report.
+    pub matches_left: u32,
 }
 
 impl SavedReport {
@@ -1227,12 +1242,14 @@ impl SavedReport {
                 .failures()
                 .into_iter()
                 .map(|f| SavedFailure {
+                    rule_id: Some(f.rule_id.clone()),
                     title: f.title.clone(),
                     detail: f.detail.clone(),
                     note: f.note.clone(),
                     wiring: f.wiring.is_some(),
                 })
                 .collect(),
+            silenced: Vec::new(),
             eval_ms: None,
             wiring: report
                 .results
@@ -1650,6 +1667,50 @@ pub(crate) fn evaluate_match_pieces(
     Ok((report, unix_start, unix_end))
 }
 
+/// A Match or Prematch window found inside one wpilog, in log timestamps (microseconds).
+#[derive(Debug, Clone)]
+pub struct LogSpan {
+    pub event: Option<String>,
+    pub match_number: Option<String>,
+    pub utility_mode: Option<String>,
+    pub start_us: u64,
+    pub end_us: u64,
+}
+
+/// The Matches and Prematch Utility Modes in a wpilog, read the same way Sync finds them.
+pub fn log_spans(wpilog: &Path, ruleset: &Ruleset) -> Result<Vec<LogSpan>> {
+    let mut wanted = HashSet::new();
+    wanted.insert(ruleset.header.utility_mode_field().to_string());
+    wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
+    wanted.insert(FMS_ATTACHED_FIELD.into());
+    if let Some(f) = &ruleset.header.event {
+        wanted.insert(f.clone());
+    }
+    if let Some(f) = ruleset.header.match_field() {
+        wanted.insert(f.to_string());
+    }
+    let log = read_wpilog(wpilog, &wanted)?;
+    let mut out: Vec<LogSpan> = match_spans(&log, ruleset)
+        .into_iter()
+        .map(|m| LogSpan {
+            event: m.event,
+            match_number: Some(m.match_number),
+            utility_mode: None,
+            start_us: m.start_us,
+            end_us: m.end_us,
+        })
+        .collect();
+    out.extend(prematch_spans(&log, ruleset).into_iter().map(|p| LogSpan {
+        event: None,
+        match_number: None,
+        utility_mode: Some(p.mode),
+        start_us: p.start_us,
+        end_us: p.end_us,
+    }));
+    out.sort_by_key(|s| s.start_us);
+    Ok(out)
+}
+
 pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<SavedReport>> {
     let (ruleset, names) = load_deploy(deploy)?;
     let mut timeline = timeline::rebuild(day)?;
@@ -1712,6 +1773,13 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
         let (report, unix_start, unix_end) =
             evaluate_match_pieces(&found, &timeline, &ruleset, &names)?;
         let mut saved = SavedReport::from_eval(ReportKind::Postmatch, &report, None);
+        let day_name = day.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let match_key = format!(
+            "{day_name}|{}|{}",
+            found.event.as_deref().unwrap_or(""),
+            found.match_number
+        );
+        crate::silence::apply(&mut saved, Some(&match_key), unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
         if latest_written.as_ref().is_none_or(|(t, _)| unix_start >= *t) {
@@ -1765,6 +1833,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             tl_ctx.as_ref(),
         )?;
         let mut saved = SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
+        crate::silence::apply(&mut saved, None, unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
         if latest_written.as_ref().is_none_or(|(t, _)| unix_start >= *t) {

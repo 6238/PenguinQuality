@@ -1,17 +1,7 @@
 //! Penguin Quality — pit-crew UI. CLI `sync`, `rebuild`, `backtest`, `publish`, and `report` work directly.
 
-mod backtest;
-mod checklist;
-mod nt;
-mod report;
-mod settings;
-mod sync;
-mod timeline;
-mod ui;
-mod wiring;
-mod wiring_view;
-
-use report::Result;
+use penguin_quality::report::{self, Result};
+use penguin_quality::{backtest, nt, settings, shortcut, sync, timeline, ui};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,6 +25,13 @@ fn main() -> ExitCode {
             }
         },
         Some("publish") => match nt::run_cli(&args[1..]) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        Some("install") | Some("shortcut") => match shortcut::run_cli(&args[1..]) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -196,7 +193,8 @@ fn print_usage() {
          penguin-quality backtest [--rule-file FILE | --rule-yaml YAML] [--rule-id ID] [--deploy DIR] [--season DIR] [--day YYYY-MM-DD] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--event NAME] [--json]\n\
          penguin-quality publish [--robot HOST] [--verdict green|red] [--kind prematch|postmatch] [--label TEXT] [--summary TEXT]\n\
          penguin-quality rebuild\n\
+         penguin-quality install [--no-copy] [--sim]\n\
          penguin-quality [report] <wpilog-or-folder> [--deploy DIR] [--rules FILE]\n\n\
-         No args opens the app. sync pulls rio + DS + PhotonVision Log Files into Day folders. backtest evaluates candidate Rules read-only. report prints a Match or .wpilog."
+         No args opens the app. sync pulls rio + DS + PhotonVision Log Files into Day folders. backtest evaluates candidate Rules read-only. report prints a Match or .wpilog. install puts a Penguin Quality shortcut on the Desktop."
     );
 }

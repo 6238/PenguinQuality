@@ -461,6 +461,11 @@ pub fn map_range(path: &Path, file_start: i64, t0: u64, t1: u64) -> Option<(i64,
     ))
 }
 
+/// First and last record timestamps (microseconds) in a wpilog.
+pub fn wpilog_bounds(path: &Path) -> Option<(u64, u64)> {
+    wpilog_times(path).map(|t| (t.min_ts, t.max_ts))
+}
+
 pub fn end_from_timestamps(file_start: i64, min_ts: u64, max_ts: u64) -> i64 {
     const UNIX_MICROS: u64 = 1_000_000_000_000_000;
     if min_ts >= UNIX_MICROS {

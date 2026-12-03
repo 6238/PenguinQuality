@@ -5,6 +5,7 @@ use crate::checklist::{self, ChecklistConfig, MatchChecklist};
 use crate::nt;
 use crate::report::{self, SavedReport, SessionEntry};
 use crate::settings::{self, DeploySource, Settings};
+use crate::silence::{self, Silence};
 use crate::sync::{self, LiveStatus};
 use crate::timeline;
 use crate::wiring::Diagnosis;
@@ -40,11 +41,13 @@ enum View {
 }
 
 pub fn run() -> eframe::Result {
+    hide_own_console();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([800.0, 560.0])
-            .with_title("Penguin Quality"),
+            .with_title("Penguin Quality")
+            .with_icon(std::sync::Arc::new(crate::icon::egui_icon(crate::icon::Variant::App))),
         ..Default::default()
     };
     eframe::run_native(
@@ -71,7 +74,20 @@ struct App {
     sync_started: bool,
     themed: bool,
     wiring: WiringTab,
+    silences: Vec<Silence>,
 }
+
+/// What the pit crew asked for from a Report body.
+#[derive(Default)]
+struct BodyAction {
+    wiring: Option<(String, Diagnosis)>,
+    /// (rule id, title, Matches)
+    silence: Option<(String, String, u32)>,
+    unsilence: Option<String>,
+}
+
+/// Choices offered for "Silence for N Matches".
+const SILENCE_CHOICES: [u32; 5] = [1, 2, 3, 5, 10];
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -95,6 +111,7 @@ impl App {
             sync_started: false,
             themed: true,
             wiring: WiringTab::new(),
+            silences: Vec::new(),
         };
         app.refresh();
         app
@@ -278,6 +295,7 @@ impl App {
         }
 
         self.reload_checklist();
+        self.silences = silence::active();
         self.last_scan = Instant::now();
     }
 
@@ -315,6 +333,26 @@ impl App {
             self.postmatch_session = None;
             settings::save(&self.settings);
             self.refresh();
+        }
+    }
+
+    fn handle(&mut self, action: BodyAction) {
+        if let Some(pinned) = action.wiring {
+            self.wiring.pinned = Some(pinned);
+            self.wiring.source = wiring_view::Source::Report;
+            self.view = View::Wiring;
+        }
+        if let Some((rule_id, title, n)) = action.silence {
+            if let Err(err) = silence::add(&rule_id, &title, n) {
+                self.error_banner = Some(format!("silence: {err}"));
+            }
+            self.silences = silence::active();
+        }
+        if let Some(rule_id) = action.unsilence {
+            if let Err(err) = silence::remove(&rule_id) {
+                self.error_banner = Some(format!("silence: {err}"));
+            }
+            self.silences = silence::active();
         }
     }
 
@@ -503,14 +541,6 @@ fn footer(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn open_wiring(app: &mut App, opened: Option<(String, Diagnosis)>) {
-    if let Some(pinned) = opened {
-        app.wiring.pinned = Some(pinned);
-        app.wiring.source = wiring_view::Source::Report;
-        app.view = View::Wiring;
-    }
-}
-
 fn wiring_view(ui: &mut Ui, app: &mut App) {
     let deploy = app.deploy();
     let mut reports: Vec<(String, &SavedReport)> = Vec::new();
@@ -523,11 +553,13 @@ fn wiring_view(ui: &mut Ui, app: &mut App) {
 }
 
 fn postmatch_view(ui: &mut Ui, app: &mut App) {
-    let opened = postmatch_body(ui, app);
-    open_wiring(app, opened);
+    let mut action = postmatch_body(ui, app);
+    ui.add_space(18.0);
+    silences_card(ui, &app.silences, &mut action);
+    app.handle(action);
 }
 
-fn postmatch_body(ui: &mut Ui, app: &App) -> Option<(String, Diagnosis)> {
+fn postmatch_body(ui: &mut Ui, app: &App) -> BodyAction {
     if let Some(err) = &app.error_banner {
         ui.label(RichText::new(err).color(AMBER).size(13.0));
         ui.add_space(8.0);
@@ -539,13 +571,13 @@ fn postmatch_body(ui: &mut Ui, app: &App) -> Option<(String, Diagnosis)> {
             "Ready for Postmatch",
             "Nothing loaded. A Match auto-loads here when it ended less than 15 minutes ago — or click \"Open match folder\" to inspect an older Match, or switch to Prematch.",
         );
-        return None;
+        return BodyAction::default();
     };
 
     let report = session.latest_report();
     verdict_card(ui, session, report, app.deploy().is_some());
     ui.add_space(16.0);
-    verdict_body(ui, report)
+    verdict_body(ui, report, &app.silences)
 }
 
 fn prematch_view(ui: &mut Ui, app: &mut App) {
@@ -593,8 +625,8 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
         let report = session.prematch.as_ref().or_else(|| session.latest_report());
         verdict_card(ui, session, report, app.deploy().is_some());
         ui.add_space(12.0);
-        let opened = verdict_body(ui, report);
-        open_wiring(app, opened);
+        let action = verdict_body(ui, report, &app.silences);
+        app.handle(action);
     } else {
         Frame::NONE
             .fill(CARD)
@@ -617,6 +649,84 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
     // 2. Pit-crew Match Checklist (per-item checkboxes, fresh per Match, none on shop days)
     ui.add_space(18.0);
     checklist_card(ui, app);
+
+    // 3. Silenced Rules
+    ui.add_space(18.0);
+    let mut action = BodyAction::default();
+    silences_card(ui, &app.silences, &mut action);
+    app.handle(action);
+}
+
+/// Active Silences with a way to lift each one early. Hidden when there are none.
+fn silences_card(ui: &mut Ui, silences: &[Silence], action: &mut BodyAction) {
+    if silences.is_empty() {
+        return;
+    }
+    Frame::NONE
+        .fill(CARD)
+        .corner_radius(14)
+        .inner_margin(Margin::symmetric(20, 16))
+        .stroke(Stroke::new(1.0_f32, AMBER))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Silenced Rules").color(AMBER).size(16.0).strong());
+            ui.label(
+                RichText::new("These Rules can't turn a Verdict Red until their Matches run out. Each Postmatch uses one Match.")
+                    .color(MUTED)
+                    .size(12.0),
+            );
+            ui.add_space(8.0);
+            for s in silences {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&s.title).color(TEXT).size(14.0).strong());
+                    ui.label(RichText::new(&s.rule_id).color(MUTED).size(12.0));
+                    ui.label(
+                        RichText::new(matches_left_text(s.remaining()))
+                            .color(AMBER)
+                            .size(13.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("Unsilence").color(TEXT)).fill(PANEL))
+                            .clicked()
+                        {
+                            action.unsilence = Some(s.rule_id.clone());
+                        }
+                    });
+                });
+            }
+        });
+}
+
+fn matches_left_text(n: u32) -> String {
+    match n {
+        0 => "last Match".into(),
+        1 => "1 Match left".into(),
+        n => format!("{n} Matches left"),
+    }
+}
+
+/// Silenced Failures recorded on a Report (they did not count toward its Verdict).
+fn silenced_on_report(ui: &mut Ui, report: &SavedReport) {
+    if report.silenced.is_empty() {
+        return;
+    }
+    ui.add_space(10.0);
+    ui.label(RichText::new("Silenced on this Report (not counted)").color(MUTED).size(13.0));
+    for f in &report.silenced {
+        Frame::NONE
+            .fill(CARD)
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(14, 10))
+            .stroke(Stroke::new(1.0_f32, LINE))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&f.title).color(AMBER).size(14.0).strong());
+                    ui.label(RichText::new(matches_left_text(f.matches_left)).color(MUTED).size(12.0));
+                });
+                ui.label(RichText::new(&f.detail).color(MUTED).size(13.0));
+            });
+        ui.add_space(4.0);
+    }
 }
 
 fn checklist_card(ui: &mut Ui, app: &mut App) {
@@ -738,10 +848,14 @@ fn verdict_card(ui: &mut Ui, session: &SessionEntry, report: Option<&SavedReport
         });
 }
 
-/// Returns a Wiring Map to open in the Wiring tab when the user asks for it.
-fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>) -> Option<(String, Diagnosis)> {
+/// What the pit crew clicked in the Report body (Wiring map, Silence).
+fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>, silences: &[Silence]) -> BodyAction {
+    let mut action = BodyAction::default();
     match report {
-        Some(r) if r.is_red() => failures(ui, r),
+        Some(r) if r.is_red() => {
+            failures(ui, r, silences, &mut action);
+            silenced_on_report(ui, r);
+        }
         Some(r) => {
             ui.label(
                 RichText::new("No Failures. Pit does not need to act.")
@@ -750,19 +864,57 @@ fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>) -> Option<(String, Di
             );
             if let Some(d) = &r.wiring {
                 ui.add_space(6.0);
-                let mut open = None;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Wiring: {}", d.summary())).color(MUTED).size(13.0));
                     if ui.link("Open in Wiring tab →").clicked() {
-                        open = Some((report_title(r), d.clone()));
+                        action.wiring = Some((report_title(r), d.clone()));
                     }
                 });
-                return open;
             }
-            None
+            silenced_on_report(ui, r);
         }
-        None => None,
+        None => {}
     }
+    action
+}
+
+/// "Silence for [N] Matches" on a Failure card, or the Silence already on that Rule.
+fn silence_row(ui: &mut Ui, rule_id: &str, title: &str, silences: &[Silence], action: &mut BodyAction) {
+    if let Some(s) = silences.iter().find(|s| s.rule_id == rule_id) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Silenced · {}", matches_left_text(s.remaining())))
+                    .color(AMBER)
+                    .size(13.0),
+            );
+            if ui.link("Unsilence").clicked() {
+                action.unsilence = Some(rule_id.to_string());
+            }
+        });
+        return;
+    }
+    let id = egui::Id::new(("silence-n", rule_id));
+    let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(1);
+    ui.horizontal(|ui| {
+        if ui
+            .add(egui::Button::new(RichText::new("Silence").color(TEXT)).fill(PANEL))
+            .on_hover_text("This Rule won't turn the Verdict Red for the next N Matches. Use when the pit already knows and is choosing not to fix it yet.")
+            .clicked()
+        {
+            action.silence = Some((rule_id.to_string(), title.to_string(), n));
+        }
+        ui.label(RichText::new("for").color(MUTED).size(13.0));
+        egui::ComboBox::from_id_salt(("silence-combo", rule_id))
+            .width(56.0)
+            .selected_text(n.to_string())
+            .show_ui(ui, |ui| {
+                for choice in SILENCE_CHOICES {
+                    ui.selectable_value(&mut n, choice, choice.to_string());
+                }
+            });
+        ui.label(RichText::new(if n == 1 { "Match" } else { "Matches" }).color(MUTED).size(13.0));
+    });
+    ui.data_mut(|d| d.insert_temp(id, n));
 }
 
 fn report_title(report: &SavedReport) -> String {
@@ -782,8 +934,7 @@ fn report_title(report: &SavedReport) -> String {
     }
 }
 
-fn failures(ui: &mut Ui, report: &SavedReport) -> Option<(String, Diagnosis)> {
-    let mut open = None;
+fn failures(ui: &mut Ui, report: &SavedReport, silences: &[Silence], action: &mut BodyAction) {
     ui.label(RichText::new("Failures").color(MUTED).size(13.0));
     ui.add_space(8.0);
     for (i, fail) in report.failures.iter().enumerate() {
@@ -820,7 +971,7 @@ fn failures(ui: &mut Ui, report: &SavedReport) -> Option<(String, Diagnosis)> {
                             )
                             .clicked()
                         {
-                            open = Some((report_title(report), d.clone()));
+                            action.wiring = Some((report_title(report), d.clone()));
                         }
                     }
                     None => {
@@ -830,10 +981,13 @@ fn failures(ui: &mut Ui, report: &SavedReport) -> Option<(String, Diagnosis)> {
                 if let Some(note) = &fail.note {
                     ui.label(RichText::new(note).color(MUTED).size(13.0));
                 }
+                if let Some(rule_id) = &fail.rule_id {
+                    ui.add_space(4.0);
+                    silence_row(ui, rule_id, &fail.title, silences, action);
+                }
             });
         ui.add_space(8.0);
     }
-    open
 }
 
 fn empty_state(ui: &mut Ui, title: &str, body: &str) {
@@ -858,7 +1012,7 @@ fn chip(ui: &mut Ui, key: &str, value: &str, color: Color32) {
         });
 }
 
-fn apply_theme(ctx: &egui::Context) {
+pub(crate) fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
     visuals.panel_fill = PANEL;
@@ -888,3 +1042,30 @@ fn apply_theme(ctx: &egui::Context) {
     );
     ctx.set_style(style);
 }
+
+/// When the app was started by double-click (or the Desktop shortcut), Windows gives it a console
+/// window of its own. Drop it. Leave a console shared with a shell alone so CLI output still works.
+#[cfg(windows)]
+pub fn hide_own_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+        fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let mut pids = [0u32; 4];
+    // SAFETY: plain Win32 calls with a valid buffer and its length.
+    unsafe {
+        if GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 {
+            FreeConsole();
+            // No handle makes Rust's println! a quiet sink instead of writing to a dead console.
+            SetStdHandle(STD_OUTPUT_HANDLE, core::ptr::null_mut());
+            SetStdHandle(STD_ERROR_HANDLE, core::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hide_own_console() {}
