@@ -89,7 +89,17 @@ type Nt4Socket =
 
 async fn connect_nt4(host: &str, client_name: &str) -> Result<Nt4Socket> {
     let (host, port) = split_host_port(host);
-    connect_nt4_at(&host, port, client_name).await
+    connect_nt4_at(&host, port, &tagged_client_name(client_name)).await
+}
+
+/// NT4 client name. A sandboxed app (Match Simulator) says so, so the simulator can tell it
+/// apart from a normal Penguin Quality that happens to be pointed at the same host.
+pub fn tagged_client_name(base: &str) -> String {
+    if crate::settings::is_sandboxed() {
+        format!("{base}-Sandbox")
+    } else {
+        base.to_string()
+    }
 }
 
 /// `10.62.38.2`, `localhost`, or `localhost:5811`.

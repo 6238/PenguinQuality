@@ -541,6 +541,12 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
             }
             continue;
         }
+        // A corrupt record (seen on a log cut by a mid-Match reboot) can carry a timestamp
+        // centuries out. No robot log runs a day, so ignore jumps past that.
+        const MAX_SPAN_US: u64 = 24 * 3600 * 1_000_000;
+        if any && ts > min_ts.saturating_add(MAX_SPAN_US) {
+            continue;
+        }
         any = true;
         min_ts = min_ts.min(ts);
         max_ts = max_ts.max(ts);

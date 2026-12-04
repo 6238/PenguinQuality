@@ -19,8 +19,10 @@ use crate::timeline;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Files closer than this to a robot wpilog's span belong to the same replay.
-const COMPANION_SLACK_S: i64 = 120;
+/// Hoot/DS/PhotonVision files that start this long before a robot wpilog (or any time before
+/// it ends) belong to the same replay. A Day folder holds back-to-back Matches, so nothing that
+/// starts after the robot log ended counts.
+const COMPANION_LEAD_S: i64 = 60;
 const MAX_DEPTH: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +55,20 @@ pub struct Span {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
+    /// The first robot wpilog; identifies the entry.
     pub wpilog: PathBuf,
+    /// Every robot wpilog of this Match with its unix start (more than one when the robot
+    /// rebooted mid-Match).
+    pub robot_logs: Vec<(PathBuf, i64)>,
     pub companions: Vec<PathBuf>,
     pub folder: String,
     pub label: String,
     pub kind: EntryKind,
+    /// Matches and Utility Modes, in seconds from `start_unix`.
     pub spans: Vec<Span>,
-    /// Unix start of the wpilog (from its name, else its modified time minus its length).
+    /// Unix start of the first wpilog (from its name, else its modified time minus its length).
     pub start_unix: i64,
+    /// Seconds from `start_unix` to the end of the last wpilog.
     pub duration_s: i64,
 }
 
@@ -169,6 +177,8 @@ pub fn scan(
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
+        // Every robot wpilog with its start, length, and Matches (offsets from its own start).
+        let mut logs: Vec<(PathBuf, i64, i64, Vec<Span>)> = Vec::new();
         for (wpilog, r, start) in &files {
             if *r != FileRole::Robot {
                 continue;
@@ -181,51 +191,15 @@ pub fn scan(
             } else {
                 start - duration_s
             };
-            let end_unix = start_unix + duration_s;
-            let companions: Vec<PathBuf> = files
-                .iter()
-                .filter(|(p, role, s)| {
-                    p != wpilog
-                        && *role != FileRole::Robot
-                        && *s >= start_unix - COMPANION_SLACK_S
-                        && *s <= end_unix + COMPANION_SLACK_S
-                })
-                .map(|(p, _, _)| p.clone())
-                .collect();
             let spans = ruleset
                 .map(|rs| cached_spans(&mut cache, wpilog, rs))
                 .unwrap_or_default();
             progress.fetch_add(1, Ordering::Relaxed);
-            let kind = if spans.iter().any(|s| s.match_number.is_some()) {
-                EntryKind::Match
-            } else if spans.iter().any(|s| s.utility_mode.is_some()) {
-                EntryKind::Prematch
-            } else {
-                EntryKind::Log
-            };
-            let mut entry = Entry {
-                wpilog: wpilog.clone(),
-                companions,
-                folder: folder.clone(),
-                label: String::new(),
-                kind,
-                spans,
-                start_unix,
-                duration_s,
-            };
-            entry.label = match kind {
-                EntryKind::Match => entry.match_labels().join(", "),
-                EntryKind::Prematch => format!(
-                    "Prematch · {}",
-                    entry.utility_mode().unwrap_or("Utility Mode")
-                ),
-                EntryKind::Log => wpilog
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("log")
-                    .to_string(),
-            };
-            out.push(entry);
+            logs.push((wpilog.clone(), start_unix, duration_s, spans));
+        }
+        logs.sort_by_key(|l| l.1);
+        for group in group_logs(logs) {
+            out.push(build_entry(group, &files, &folder));
         }
     }
     if let Ok(text) = serde_json::to_string(&cache) {
@@ -233,6 +207,95 @@ pub fn scan(
     }
     out.sort_by_key(|e| (e.start_unix, e.wpilog.clone()));
     out
+}
+
+type RobotLog = (PathBuf, i64, i64, Vec<Span>);
+
+/// Put logs of the same Match together: a robot that reboots mid-Match writes a second wpilog
+/// that carries on the same event and match number shortly after the first ends.
+fn group_logs(logs: Vec<RobotLog>) -> Vec<Vec<RobotLog>> {
+    const SAME_MATCH_GAP_S: i64 = 10 * 60;
+    let keys = |spans: &[Span]| -> Vec<(Option<String>, String)> {
+        spans
+            .iter()
+            .filter_map(|s| Some((s.event.clone(), s.match_number.clone()?)))
+            .collect()
+    };
+    let mut groups: Vec<Vec<RobotLog>> = Vec::new();
+    for log in logs {
+        let joins = groups.last().is_some_and(|g| {
+            let end = g.iter().map(|l| l.1 + l.2).max().unwrap_or(0);
+            let prev: Vec<_> = g.iter().flat_map(|l| keys(&l.3)).collect();
+            log.1 <= end + SAME_MATCH_GAP_S && keys(&log.3).iter().any(|k| prev.contains(k))
+        });
+        if joins {
+            groups.last_mut().unwrap().push(log);
+        } else {
+            groups.push(vec![log]);
+        }
+    }
+    groups
+}
+
+fn build_entry(group: Vec<RobotLog>, files: &[(PathBuf, FileRole, i64)], folder: &str) -> Entry {
+    let start_unix = group.iter().map(|l| l.1).min().unwrap_or(0);
+    let end_unix = group.iter().map(|l| l.1 + l.2).max().unwrap_or(start_unix);
+    let mut spans: Vec<Span> = group
+        .iter()
+        .flat_map(|(_, start, _, spans)| {
+            let shift = start - start_unix;
+            spans.iter().map(move |s| Span {
+                start_s: s.start_s + shift,
+                end_s: s.end_s + shift,
+                ..s.clone()
+            })
+        })
+        .collect();
+    spans.sort_by_key(|s| s.start_s);
+    let companions: Vec<PathBuf> = files
+        .iter()
+        .filter(|(_, role, s)| {
+            *role != FileRole::Robot
+                && *s >= start_unix - COMPANION_LEAD_S
+                && *s <= end_unix
+        })
+        .map(|(p, _, _)| p.clone())
+        .collect();
+    let kind = if spans.iter().any(|s| s.match_number.is_some()) {
+        EntryKind::Match
+    } else if spans.iter().any(|s| s.utility_mode.is_some()) {
+        EntryKind::Prematch
+    } else {
+        EntryKind::Log
+    };
+    let first = group[0].0.clone();
+    let mut entry = Entry {
+        wpilog: first.clone(),
+        robot_logs: group.iter().map(|l| (l.0.clone(), l.1)).collect(),
+        companions,
+        folder: folder.to_string(),
+        label: String::new(),
+        kind,
+        spans,
+        start_unix,
+        duration_s: end_unix - start_unix,
+    };
+    entry.label = match kind {
+        EntryKind::Match => entry.match_labels().join(", "),
+        EntryKind::Prematch => format!(
+            "Prematch · {}",
+            entry.utility_mode().unwrap_or("Utility Mode")
+        ),
+        EntryKind::Log => first
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("log")
+            .to_string(),
+    };
+    if group.len() > 1 {
+        entry.label.push_str(&format!(" · {} robot logs (rebooted)", group.len()));
+    }
+    entry
 }
 
 fn collect_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -393,7 +456,7 @@ pub fn drop_entry(entry: &Entry, dirs: &DropDirs, anchor_unix: i64) -> Result<Ve
     let now = anchor_unix;
     let delta = anchor_unix - (entry.start_unix + entry.anchor_s());
     let mut written = Vec::new();
-    let mut all = vec![entry.wpilog.clone()];
+    let mut all: Vec<PathBuf> = entry.robot_logs.iter().map(|(p, _)| p.clone()).collect();
     all.extend(entry.companions.iter().cloned());
     for src in all {
         let name = src
@@ -402,11 +465,12 @@ pub fn drop_entry(entry: &Entry, dirs: &DropDirs, anchor_unix: i64) -> Result<Ve
             .ok_or("file has no name")?
             .to_string();
         let role = role(&name).ok_or("not a log file")?;
-        let orig_start = if src == entry.wpilog {
-            entry.start_unix
-        } else {
-            file_start(&src)
-        };
+        let orig_start = entry
+            .robot_logs
+            .iter()
+            .find(|(p, _)| *p == src)
+            .map(|(_, t)| *t)
+            .unwrap_or_else(|| file_start(&src));
         let new_start = orig_start + delta;
         let new_name = restamp(&name, new_start);
         let dir = match role {
@@ -462,6 +526,7 @@ mod tests {
     fn place_avoids_overlapping_the_previous_log() {
         let e = Entry {
             wpilog: PathBuf::from("a.wpilog"),
+            robot_logs: vec![(PathBuf::from("a.wpilog"), 0)],
             companions: Vec::new(),
             folder: String::new(),
             label: String::new(),
@@ -480,6 +545,33 @@ mod tests {
         assert_eq!(place(&e, 10_000, 0), (9_600, 10_000));
         // Previous log still "recording" until 9_800: start after it instead.
         assert_eq!(place(&e, 10_000, 9_800), (9_810, 10_210));
+    }
+
+    fn span(n: &str, a: i64, b: i64) -> Span {
+        Span {
+            event: Some("CANCMP".into()),
+            match_number: Some(n.into()),
+            utility_mode: None,
+            start_s: a,
+            end_s: b,
+        }
+    }
+
+    #[test]
+    fn reboot_logs_of_one_match_become_one_entry() {
+        let logs = vec![
+            (PathBuf::from("a.wpilog"), 1_000, 90, vec![span("17", 63, 88)]),
+            (PathBuf::from("b.wpilog"), 1_158, 300, vec![span("17", 0, 295)]),
+            (PathBuf::from("c.wpilog"), 3_000, 400, vec![span("23", 50, 380)]),
+        ];
+        let groups = group_logs(logs);
+        assert_eq!(groups.len(), 2);
+        let e = build_entry(groups[0].clone(), &[], "CANCMP_Q17");
+        assert_eq!(e.robot_logs.len(), 2);
+        assert_eq!(e.match_labels(), vec!["CANCMP 17"]);
+        assert_eq!(e.duration_s, 458);
+        // Anchor = end of the Match in the second log, measured from the first log's start.
+        assert_eq!(e.anchor_s(), 158 + 295);
     }
 
     #[test]

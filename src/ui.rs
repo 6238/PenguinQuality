@@ -46,7 +46,11 @@ pub fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([800.0, 560.0])
-            .with_title("Penguin Quality")
+            .with_title(if settings::is_sandboxed() {
+                "Penguin Quality — Match Simulator sandbox"
+            } else {
+                "Penguin Quality"
+            })
             .with_icon(std::sync::Arc::new(crate::icon::egui_icon(crate::icon::Variant::App))),
         ..Default::default()
     };
@@ -68,6 +72,8 @@ struct App {
     checklist_state: Option<(PathBuf, MatchChecklist)>,
     live: Arc<Mutex<LiveStatus>>,
     last_seen_utility: Option<String>,
+    /// The last Report Sync handed over, so a new Postmatch switches to the Postmatch tab once.
+    last_live_report_key: Option<String>,
     last_published_key: Option<String>,
     last_scan: Instant,
     error_banner: Option<String>,
@@ -105,6 +111,7 @@ impl App {
             checklist_state: None,
             live: Arc::new(Mutex::new(LiveStatus::default())),
             last_seen_utility: None,
+            last_live_report_key: None,
             last_published_key: None,
             last_scan: Instant::now() - Duration::from_secs(10),
             error_banner: None,
@@ -228,6 +235,17 @@ impl App {
             self.view = View::Prematch;
         }
         self.last_seen_utility = live_utility;
+
+        // A brand-new Postmatch from Sync: show it, whatever tab the pit crew was on.
+        if let Some((dir, rep)) = &live_report {
+            let key = format!("{}|{}|{:?}|{:?}", dir.display(), rep.kind, rep.event, rep.match_number);
+            if self.last_live_report_key.as_deref() != Some(key.as_str()) {
+                self.last_live_report_key = Some(key);
+                if rep.kind == "postmatch" && self.settings.opened_folder.is_none() {
+                    self.view = View::Postmatch;
+                }
+            }
+        }
 
         // Postmatch source: explicitly opened folder, OR a Match that ended < 15 min ago.
         if let Some(path) = self.settings.opened_folder.clone() {
@@ -423,6 +441,9 @@ fn header(ui: &mut Ui, app: &mut App) {
 
     ui.horizontal(|ui| {
         ui.label(RichText::new("Penguin Quality").color(ICE).size(20.0).strong());
+        if settings::is_sandboxed() {
+            chip(ui, "Mode", "SIMULATOR SANDBOX", AMBER);
+        }
         ui.add_space(12.0);
 
         // Postmatch | Prematch tab switcher

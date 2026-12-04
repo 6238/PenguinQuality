@@ -1643,7 +1643,13 @@ pub(crate) fn evaluate_match_pieces(
         timeline,
         start: unix_start,
         end,
-        match_pieces: found.pieces.len(),
+        // Robot logs, not FMS windows: FMS can drop and reattach inside one log without a reboot.
+        match_pieces: found
+            .pieces
+            .iter()
+            .map(|(p, _, _)| p)
+            .collect::<HashSet<_>>()
+            .len(),
     });
     let mut merged: Option<Report> = None;
     for (wpilog, start, end) in &found.pieces {

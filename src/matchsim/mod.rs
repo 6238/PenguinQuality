@@ -254,6 +254,8 @@ struct SimApp {
     pq: Option<PqChild>,
     utility_field: String,
     manual_mode: String,
+    /// A normal (not sandboxed) Penguin Quality is connected; warned about once.
+    warned_outside: bool,
 }
 
 impl SimApp {
@@ -298,6 +300,7 @@ impl SimApp {
             pq: None,
             utility_field: report::UTILITY_MODE_FIELD.to_string(),
             manual_mode: "PitCheck".into(),
+            warned_outside: false,
         };
         app.robot_clock_end = corpus::robot_logs_end(&app.sandbox.robot_logs());
         app.apply_deploy();
@@ -579,6 +582,11 @@ impl SimApp {
             }
             _ => {}
         }
+        let outside = self.outside_pq();
+        if outside && !self.warned_outside {
+            self.say("A normal Penguin Quality (Start menu / Desktop) is connected. It reads your real robot log folder, so simulated Matches won't show in it. Close it and use Launch Penguin Quality.");
+        }
+        self.warned_outside = outside;
         if let Some(child) = &mut self.pq {
             if let Ok(Some(status)) = child.0.try_wait() {
                 self.say(format!("Penguin Quality exited ({status})"));
@@ -588,6 +596,14 @@ impl SimApp {
     }
 
     // ---- sandboxed Penguin Quality -----------------------------------------------------
+
+    /// Some Penguin Quality not started by the simulator is talking to the fake robot.
+    fn outside_pq(&self) -> bool {
+        self.nt
+            .clients()
+            .iter()
+            .any(|c| c.starts_with("PenguinQuality") && !c.ends_with("-Sandbox"))
+    }
 
     fn pq_exe() -> Option<PathBuf> {
         let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
@@ -798,6 +814,19 @@ impl SimApp {
             let pq = if self.pq.is_some() { ("running", GREEN) } else { ("not running", MUTED) };
             chip(ui, "Penguin Quality", pq.0, pq.1);
         });
+        if self.outside_pq() {
+            Frame::NONE
+                .fill(Color32::from_rgb(60, 24, 28))
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("⚠ Your normal Penguin Quality is connected to this fake robot. It reads your real robot log folder, so simulated Matches won't appear in it. Close it and click Launch Penguin Quality below (its window says \"Match Simulator sandbox\").")
+                            .color(TEXT)
+                            .size(13.0),
+                    );
+                });
+        }
         if let Some(summary) = self
             .nt
             .client_value("/PenguinQuality/FailureSummary")
@@ -995,7 +1024,7 @@ impl SimApp {
                                     RichText::new(format!(
                                         "{} · {} file(s) · {}",
                                         e.folder,
-                                        1 + e.companions.len(),
+                                        e.robot_logs.len() + e.companions.len(),
                                         crate::timeline::stamp_label(e.start_unix)
                                     ))
                                     .color(MUTED)

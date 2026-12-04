@@ -57,6 +57,10 @@ cargo run --release -- backtest [--rule-file FILE | --rule-yaml YAML] [--rule-id
 # Desktop shortcut (copies into %LOCALAPPDATA%\PenguinQuality\bin)
 cargo run --release -- install [--sim] [--no-copy]
 
+# Convert an old event/match folder tree (or flat dump) into Day folders + timeline.json
+# (dry run unless --apply; copies unless --move; non-log files kept in _legacy/)
+cargo run --release -- migrate <OLD_FOLDER> <NEW_SEASON_FOLDER> [--apply] [--move] [--reports [--deploy DIR]]
+
 # Rebuild every Day timeline.json in the Library
 cargo run --release -- rebuild
 

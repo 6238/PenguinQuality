@@ -5,6 +5,7 @@ pub mod backtest;
 pub mod checklist;
 pub mod icon;
 pub mod matchsim;
+pub mod migrate;
 pub mod nt;
 pub mod report;
 pub mod settings;
