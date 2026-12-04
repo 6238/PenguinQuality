@@ -43,6 +43,10 @@ pub struct LiveStatus {
     pub last_report: Option<(PathBuf, SavedReport)>,
     /// Why the last Utility Mode produced no Prematch Report, if it didn't.
     pub prematch_note: Option<String>,
+    /// A Match is running or just ended and its Postmatch isn't written yet.
+    pub match_pending: bool,
+    /// Why the last Match produced no Postmatch Report, if it didn't.
+    pub postmatch_note: Option<String>,
 }
 
 impl Default for LiveStatus {
@@ -54,6 +58,8 @@ impl Default for LiveStatus {
             last_led: None,
             last_report: None,
             prematch_note: None,
+            match_pending: false,
+            postmatch_note: None,
         }
     }
 }
@@ -540,6 +546,8 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
                     update_status(status.as_ref(), |st| {
                         st.phase = "In Match (FMS)".into();
                         st.active_utility_mode = None;
+                        st.match_pending = true;
+                        st.postmatch_note = None;
                     });
                     tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
                     continue;
@@ -641,6 +649,28 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
                 println!("{n}");
             }
             update_status(status.as_ref(), |st| st.prematch_note = note);
+        }
+        // The first Sync after a Match settles it: a Postmatch, or a note saying why not.
+        if let Some(st) = status.as_ref().and_then(|s| s.lock().ok()).filter(|st| st.match_pending) {
+            drop(st);
+            let got_postmatch = report_key(status.as_ref()) != report_before
+                && status
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+                    .is_some_and(|(_, r)| r.kind == "postmatch");
+            if got_postmatch || result.is_ok() {
+                let note = (!got_postmatch).then(|| {
+                    if live_cfg.deploy.is_none() {
+                        "The Match ended, but there's no Deploy Directory yet, so no Rules to judge it with.".to_string()
+                    } else {
+                        "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
+                    }
+                });
+                update_status(status.as_ref(), |st| {
+                    st.match_pending = false;
+                    st.postmatch_note = note;
+                });
+            }
         }
         match result {
             Ok(copied) if copied > 0 => {
@@ -863,6 +893,10 @@ async fn sync_once(
         if let Some((day_dir, saved)) = newest_report {
             update_status(status, |st| {
                 st.last_report = Some((day_dir.clone(), saved.clone()));
+                if saved.kind == "postmatch" {
+                    st.match_pending = false;
+                    st.postmatch_note = None;
+                }
             });
             if rio_ok && nt4_reachable(&cfg.robot).await {
                 let payload = VerdictPayload::from_saved(&saved);
