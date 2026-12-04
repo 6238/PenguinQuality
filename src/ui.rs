@@ -674,16 +674,18 @@ fn header(ui: &mut Ui, app: &mut App) {
                 if v == View::Wiring && app.wiring.is_live() {
                     text.push_str(" · live");
                 }
-                let resp = ui.add(
-                    egui::Button::new(
-                        RichText::new(text)
-                            .size(15.0)
-                            .color(if active { TEXT } else { MUTED })
-                            .strong(),
+                let resp = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(text)
+                                .size(15.0)
+                                .color(if active { TEXT } else { MUTED })
+                                .strong(),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::new(0.0, 40.0)),
                     )
-                    .frame(false)
-                    .min_size(Vec2::new(0.0, 40.0)),
-                );
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if v == View::Wiring && wiring_bad {
                     ui.painter().circle_filled(
                         resp.rect.right_center() + Vec2::new(6.0, 0.0),
@@ -814,12 +816,14 @@ fn window_buttons(ui: &mut Ui) {
                 p.line_segment([c + Vec2::new(-5.5, 0.0), c + Vec2::new(5.5, 0.0)], s);
             }
         }
-        let resp = resp.on_hover_text(match which {
-            0 => "Close",
-            1 if maximized => "Restore",
-            1 => "Maximize",
-            _ => "Minimize",
-        });
+        let resp = resp
+            .on_hover_text(match which {
+                0 => "Close",
+                1 if maximized => "Restore",
+                1 => "Maximize",
+                _ => "Minimize",
+            })
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp.clicked() {
             let cmd = match which {
                 0 => egui::ViewportCommand::Close,
