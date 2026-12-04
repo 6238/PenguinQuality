@@ -1,7 +1,7 @@
-//! The Penguin Quality icon, drawn in code so there is no binary asset to keep in sync.
+//! The Penguin Quality logo, drawn in code so there is no binary asset to keep in sync.
 //! Used for the window icon and written as a `.ico` for the Desktop shortcut.
 
-/// Which app the icon is for. The Match Simulator gets an amber badge instead of green.
+/// Which app the icon is for. The Match Simulator gets an orange tile and a play mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
     App,
@@ -63,69 +63,61 @@ fn in_rounded_rect(u: f32, v: f32, r: f32) -> bool {
     dx * dx + dy * dy <= r * r
 }
 
-/// One point of the icon in unit coordinates (0..1, y down).
-fn sample(u: f32, v: f32, variant: Variant) -> [f32; 4] {
-    let bg = rgb(16, 21, 29);
-    let ice = rgb(120, 188, 224);
-    let body = rgb(10, 14, 20);
-    let belly = rgb(236, 242, 248);
-    let beak = rgb(240, 160, 56);
-    let badge = match variant {
-        Variant::App => rgb(46, 186, 118),
-        Variant::MatchSim => rgb(214, 164, 72),
-    };
+/// Team 6238 yellow.
+pub const YELLOW: [u8; 3] = [255, 239, 0];
 
-    if !in_rounded_rect(u, v, 0.2) {
+/// One point of the icon in unit coordinates (0..1, y down): a penguin on a yellow tile whose
+/// white belly carries a check mark (the app) or a play triangle (the Match Simulator).
+fn sample(u: f32, v: f32, variant: Variant) -> [f32; 4] {
+    let tile = match variant {
+        Variant::App => rgb(YELLOW[0], YELLOW[1], YELLOW[2]),
+        Variant::MatchSim => rgb(255, 159, 67),
+    };
+    let ink = rgb(17, 19, 23);
+    let white = rgb(255, 255, 255);
+
+    if !in_rounded_rect(u, v, 0.233) {
         return [0.0; 4];
     }
-
-    // Badge (bottom-right) with a check mark or a play triangle.
-    let (bx, by, br) = (0.76, 0.76, 0.19);
-    if in_ellipse(u, v, bx, by, br, br) {
-        let inner = in_ellipse(u, v, bx, by, br - 0.035, br - 0.035);
-        if !inner {
-            return bg;
-        }
+    // Feet.
+    if seg_dist(u, v, 0.367, 0.867, 0.467, 0.867) < 0.025
+        || seg_dist(u, v, 0.533, 0.867, 0.633, 0.867) < 0.025
+    {
+        return ink;
+    }
+    let body = in_ellipse(u, v, 0.5, 0.43, 0.225, 0.28)
+        || ((0.275..=0.725).contains(&u) && (0.43..=0.65).contains(&v))
+        || in_ellipse(u, v, 0.5, 0.65, 0.225, 0.217);
+    if !body {
+        return tile;
+    }
+    let belly = in_ellipse(u, v, 0.5, 0.52, 0.133, 0.17)
+        || ((0.367..=0.633).contains(&u) && (0.52..=0.67).contains(&v))
+        || in_ellipse(u, v, 0.5, 0.67, 0.133, 0.125);
+    if belly {
         let mark = match variant {
-            Variant::App => on_check(u - bx, v - by),
-            Variant::MatchSim => on_play(u - bx, v - by),
+            Variant::App => on_check(u - 0.5, v - 0.575),
+            Variant::MatchSim => on_play(u - 0.5, v - 0.6),
         };
-        return if mark { rgb(255, 255, 255) } else { badge };
+        return if mark { ink } else { white };
     }
-
-    // Penguin: outline ring, body, belly, eyes, beak.
-    let (pcx, pcy) = (0.45, 0.53);
-    if in_ellipse(u, v, pcx, pcy, 0.30, 0.38) {
-        if !in_ellipse(u, v, pcx, pcy, 0.27, 0.35) {
-            return ice;
+    for ex in [0.433, 0.567] {
+        if in_ellipse(u, v, ex, 0.267, 0.027, 0.027) {
+            return white;
         }
-        if in_ellipse(u, v, pcx, pcy + 0.08, 0.18, 0.25) {
-            return belly;
-        }
-        // eyes
-        for ex in [pcx - 0.08, pcx + 0.08] {
-            if in_ellipse(u, v, ex, pcy - 0.17, 0.045, 0.05) {
-                return if in_ellipse(u, v, ex + 0.01, pcy - 0.165, 0.02, 0.025) {
-                    body
-                } else {
-                    belly
-                };
-            }
-        }
-        // beak: downward triangle under the eyes
-        let ty = v - (pcy - 0.11);
-        if (0.0..=0.07).contains(&ty) && (u - pcx).abs() <= 0.06 * (1.0 - ty / 0.07) {
-            return beak;
-        }
-        return body;
     }
-    bg
+    // Beak: downward triangle under the eyes.
+    let ty = v - 0.308;
+    if (0.0..=0.06).contains(&ty) && (u - 0.5).abs() <= 0.042 * (1.0 - ty / 0.06) {
+        return tile;
+    }
+    ink
 }
 
 fn on_check(x: f32, y: f32) -> bool {
-    // two thick segments: (-0.08,0.0)->(-0.02,0.06) and (-0.02,0.06)->(0.09,-0.06)
-    seg_dist(x, y, -0.08, 0.0, -0.025, 0.055) < 0.025
-        || seg_dist(x, y, -0.025, 0.055, 0.085, -0.065) < 0.025
+    // (50,69) -> (57,77) -> (71,59) on the 120-unit drawing, relative to the belly center.
+    seg_dist(x, y, -0.083, 0.0, -0.025, 0.067) < 0.03
+        || seg_dist(x, y, -0.025, 0.067, 0.092, -0.083) < 0.03
 }
 
 fn on_play(x: f32, y: f32) -> bool {

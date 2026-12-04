@@ -1,9 +1,12 @@
-//! Pit-crew UI. Full-window scroll, Postmatch (<15 min auto-load) + Prematch (Utility Mode & Checklist),
-//! automatic NT4 Verdict publishing, zero manual LED buttons.
+//! Pit-crew UI. Postmatch (auto-loads a Match that just ended), Prematch (Utility Mode and the
+//! Match Checklist) and the Wiring Map. Verdicts publish to the robot LEDs on their own.
+//!
+//! Every screen says what is happening now: while a Match runs or its logs load, Postmatch shows
+//! that instead of the previous Match, and Prematch takes over when a Utility Mode starts.
 
 use crate::checklist::{self, ChecklistConfig, MatchChecklist};
 use crate::nt;
-use crate::report::{self, SavedReport, SessionEntry};
+use crate::report::{self, MatchClock, SavedFailure, SavedReport, SessionEntry};
 use crate::settings::{self, DeploySource, Settings};
 use crate::silence::{self, Silence};
 use crate::sync::{self, LiveStatus};
@@ -11,22 +14,36 @@ use crate::timeline;
 use crate::wiring::Diagnosis;
 use crate::wiring_view::{self, WiringTab};
 use eframe::egui::{
-    self, Color32, FontFamily, FontId, Frame, Margin, RichText, Stroke, TextStyle, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2,
+    Rect, Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(crate) const BG: Color32 = Color32::from_rgb(10, 14, 20);
-pub(crate) const PANEL: Color32 = Color32::from_rgb(16, 21, 29);
-pub(crate) const CARD: Color32 = Color32::from_rgb(24, 31, 42);
-pub(crate) const LINE: Color32 = Color32::from_rgb(42, 52, 66);
-pub(crate) const TEXT: Color32 = Color32::from_rgb(230, 236, 242);
-pub(crate) const MUTED: Color32 = Color32::from_rgb(132, 146, 160);
-pub(crate) const ICE: Color32 = Color32::from_rgb(120, 188, 224);
-pub(crate) const RED: Color32 = Color32::from_rgb(224, 62, 74);
-pub(crate) const GREEN: Color32 = Color32::from_rgb(46, 186, 118);
-pub(crate) const AMBER: Color32 = Color32::from_rgb(214, 164, 72);
+pub(crate) const BG: Color32 = Color32::from_rgb(11, 13, 16);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(16, 19, 23);
+pub(crate) const CARD: Color32 = Color32::from_rgb(20, 23, 28);
+pub(crate) const LINE: Color32 = Color32::from_rgb(37, 42, 50);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(236, 238, 241);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(163, 170, 181);
+pub(crate) const DIM: Color32 = Color32::from_rgb(126, 134, 146);
+/// The accent: team 6238 yellow. Primary buttons, the active tab, spinners.
+pub(crate) const ICE: Color32 = Color32::from_rgb(255, 239, 0);
+pub(crate) const RED: Color32 = Color32::from_rgb(255, 90, 95);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(61, 214, 140);
+/// Warnings and "can't reach" states. Orange, so it never reads as the yellow accent.
+pub(crate) const AMBER: Color32 = Color32::from_rgb(255, 159, 67);
+
+const EDGE: Color32 = Color32::from_rgb(46, 52, 62);
+const WELL: Color32 = Color32::from_rgb(15, 18, 22);
+const RED_BG: Color32 = Color32::from_rgb(34, 15, 17);
+const RED_EDGE: Color32 = Color32::from_rgb(92, 34, 38);
+const GREEN_BG: Color32 = Color32::from_rgb(14, 30, 22);
+const GREEN_EDGE: Color32 = Color32::from_rgb(31, 77, 53);
+const YELLOW_EDGE: Color32 = Color32::from_rgb(74, 68, 21);
+const ORANGE_BG: Color32 = Color32::from_rgb(30, 21, 11);
+const ORANGE_EDGE: Color32 = Color32::from_rgb(92, 63, 23);
 
 /// Direct3D 12 / Vulkan through wgpu, not OpenGL. On a laptop whose screens hang off two GPUs
 /// (AMD iGPU + NVIDIA), an OpenGL window stays bound to the GPU it opened on, and dragging it to
@@ -37,6 +54,10 @@ pub(crate) const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
 const RECENT_MATCH_WINDOW_SECS: i64 = 15 * 60;
 /// Auto-show a Prematch Report from the last 60 minutes.
 const RECENT_PREMATCH_WINDOW_SECS: i64 = 60 * 60;
+/// How many Matches the Recent Matches list shows.
+const RECENT_LIST_LEN: usize = 8;
+/// Width of the left column (verdict, Recent Matches).
+const SIDE_W: f32 = 340.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -49,8 +70,10 @@ pub fn run() -> eframe::Result {
     hide_own_console();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 760.0])
+            .with_inner_size([1180.0, 800.0])
             .with_min_inner_size([800.0, 560.0])
+            // No Windows title bar: the header is the title bar, with its own window buttons.
+            .with_decorations(false)
             .with_title(if settings::is_sandboxed() {
                 "Penguin Quality — Match Simulator sandbox"
             } else {
@@ -73,43 +96,58 @@ struct App {
     view: View,
     postmatch_session: Option<SessionEntry>,
     prematch_session: Option<SessionEntry>,
+    /// A Match picked from Recent Matches; shown instead of the auto-loaded one.
+    picked: Option<SessionEntry>,
+    recent_list: Vec<SessionEntry>,
     checklist_cfg: Option<ChecklistConfig>,
     checklist_match_input: String,
     checklist_state: Option<(PathBuf, MatchChecklist)>,
     live: Arc<Mutex<LiveStatus>>,
     last_seen_utility: Option<String>,
+    /// When the running Utility Mode was first seen, for its timer.
+    utility_started: Option<Instant>,
     /// The last Report Sync handed over, so a new Postmatch switches to the Postmatch tab once.
     last_live_report_key: Option<String>,
     last_published_key: Option<String>,
+    last_match_pending: bool,
     last_scan: Instant,
     error_banner: Option<String>,
     sync_started: bool,
-    themed: bool,
     wiring: WiringTab,
     silences: Vec<Silence>,
     recent: RecentScan,
+    logo: egui::TextureHandle,
 }
 
-/// Finding the recent Match / Prematch reads every Day in the Library (tens of ms). That runs
-/// on a background thread so the window never stalls (it made dragging between screens hitch).
+/// Finding recent Matches reads every Day in the Library (tens of ms). That runs on a
+/// background thread so the window never stalls (it made dragging between screens hitch).
 struct RecentScan {
     busy: Arc<std::sync::atomic::AtomicBool>,
-    /// (recent Postmatch, recent Prematch)
-    result: Arc<Mutex<(Option<SessionEntry>, Option<SessionEntry>)>>,
+    result: Arc<Mutex<Recent>>,
     started: Instant,
+}
+
+#[derive(Clone, Default)]
+struct Recent {
+    /// A Match that ended in the last 15 minutes.
+    postmatch: Option<SessionEntry>,
+    /// A Prematch from the last hour.
+    prematch: Option<SessionEntry>,
+    /// The newest Matches, newest first.
+    matches: Vec<SessionEntry>,
 }
 
 impl RecentScan {
     fn new() -> Self {
         Self {
             busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            result: Arc::new(Mutex::new((None, None))),
+            result: Arc::new(Mutex::new(Recent::default())),
             started: Instant::now() - Duration::from_secs(60),
         }
     }
 
     /// Start a scan at most every 2 s; return the latest finished result.
-    fn poll(&mut self, library: &Path) -> (Option<SessionEntry>, Option<SessionEntry>) {
+    fn poll(&mut self, library: &Path) -> Recent {
         use std::sync::atomic::Ordering;
         if self.started.elapsed() >= Duration::from_secs(2)
             && !self.busy.swap(true, Ordering::SeqCst)
@@ -118,27 +156,45 @@ impl RecentScan {
             let (busy, result, library) =
                 (Arc::clone(&self.busy), Arc::clone(&self.result), library.to_path_buf());
             std::thread::spawn(move || {
-                let found = (
-                    report::recent_match(&library, RECENT_MATCH_WINDOW_SECS),
-                    report::recent_prematch(&library, RECENT_PREMATCH_WINDOW_SECS),
-                );
+                let all = report::scan_library(&library);
+                let now = now_unix();
+                let within = |s: &SessionEntry, secs: i64| s.ended_unix.is_some_and(|t| t >= now - secs);
+                let found = Recent {
+                    postmatch: all
+                        .iter()
+                        .find(|s| s.postmatch.is_some() && within(s, RECENT_MATCH_WINDOW_SECS))
+                        .cloned(),
+                    prematch: all
+                        .iter()
+                        .find(|s| s.prematch.is_some() && within(s, RECENT_PREMATCH_WINDOW_SECS))
+                        .cloned(),
+                    matches: all
+                        .iter()
+                        .filter(|s| s.postmatch.is_some())
+                        .take(RECENT_LIST_LEN)
+                        .cloned()
+                        .collect(),
+                };
                 if let Ok(mut r) = result.lock() {
                     *r = found;
                 }
                 busy.store(false, Ordering::SeqCst);
             });
         }
-        self.result.lock().map(|r| r.clone()).unwrap_or((None, None))
+        self.result.lock().map(|r| r.clone()).unwrap_or_default()
     }
 }
 
-/// What the pit crew asked for from a Report body.
+/// What the pit crew asked for this frame.
 #[derive(Default)]
 struct BodyAction {
     wiring: Option<(String, Diagnosis)>,
     /// (rule id, title, Matches)
     silence: Option<(String, String, u32)>,
     unsilence: Option<String>,
+    open: Option<SessionEntry>,
+    pick_folder: bool,
+    close_folder: bool,
 }
 
 /// Choices offered for "Silence for N Matches".
@@ -147,6 +203,11 @@ const SILENCE_CHOICES: [u32; 5] = [1, 2, 3, 5, 10];
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_theme(&cc.egui_ctx);
+        let logo = {
+            let px = crate::icon::rgba(96, crate::icon::Variant::App);
+            let img = egui::ColorImage::from_rgba_unmultiplied([96, 96], &px);
+            cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+        };
         let settings = settings::load();
         let library = sync::library_dir();
         let mut app = Self {
@@ -155,23 +216,31 @@ impl App {
             view: View::Postmatch,
             postmatch_session: None,
             prematch_session: None,
+            picked: None,
+            recent_list: Vec::new(),
             checklist_cfg: None,
             checklist_match_input: String::new(),
             checklist_state: None,
             live: Arc::new(Mutex::new(LiveStatus::default())),
             last_seen_utility: None,
+            utility_started: None,
             last_live_report_key: None,
             last_published_key: None,
+            last_match_pending: false,
             last_scan: Instant::now() - Duration::from_secs(10),
             error_banner: None,
             sync_started: false,
-            themed: true,
             wiring: WiringTab::new(),
             silences: Vec::new(),
             recent: RecentScan::new(),
+            logo,
         };
         app.refresh();
         app
+    }
+
+    fn live(&self) -> LiveStatus {
+        self.live.lock().map(|st| st.clone()).unwrap_or_default()
     }
 
     fn start_sync(&mut self) {
@@ -213,11 +282,7 @@ impl App {
     }
 
     fn today_dir(&self) -> PathBuf {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        self.library.join(timeline::pacific_day(now))
+        self.library.join(timeline::pacific_day(now_unix()))
     }
 
     fn reload_checklist(&mut self) {
@@ -273,33 +338,42 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        // React immediately if Sync saw a Utility Mode start or just wrote a brand-new Report.
-        let (live_utility, live_report) = self
-            .live
-            .lock()
-            .map(|st| (st.active_utility_mode.clone(), st.last_report.clone()))
-            .unwrap_or((None, None));
+        let live = self.live();
 
-        if live_utility.is_some() && live_utility != self.last_seen_utility {
-            // Auto-switch to Prematch when Utility Mode starts running on the robot!
+        // A Utility Mode started on the robot: Prematch takes over, and its timer starts.
+        if live.active_utility_mode.is_some() && live.active_utility_mode != self.last_seen_utility {
             self.view = View::Prematch;
+            self.utility_started = Some(Instant::now());
         }
-        self.last_seen_utility = live_utility;
+        if live.active_utility_mode.is_none() {
+            self.utility_started = None;
+        }
+        self.last_seen_utility = live.active_utility_mode.clone();
+
+        // A Match started: Postmatch shows it running, then loading, never the previous Match.
+        if live.match_pending && !self.last_match_pending {
+            self.view = View::Postmatch;
+            self.picked = None;
+        }
+        self.last_match_pending = live.match_pending;
 
         // A brand-new Postmatch from Sync: show it, whatever tab the pit crew was on.
+        let live_report = live.last_report.clone();
         if let Some((dir, rep)) = &live_report {
             let key = format!("{}|{}|{:?}|{:?}", dir.display(), rep.kind, rep.event, rep.match_number);
             if self.last_live_report_key.as_deref() != Some(key.as_str()) {
                 self.last_live_report_key = Some(key);
                 if rep.kind == "postmatch" && self.settings.opened_folder.is_none() {
                     self.view = View::Postmatch;
+                    self.picked = None;
                 }
             }
         }
 
-        let (recent_match, recent_prematch) = self.recent.poll(&self.library);
+        let recent = self.recent.poll(&self.library);
+        self.recent_list = recent.matches;
 
-        // Postmatch source: explicitly opened folder, OR a Match that ended < 15 min ago.
+        // Postmatch source: an opened folder, a picked Match, or a Match that ended < 15 min ago.
         if let Some(path) = self.settings.opened_folder.clone() {
             let already_loaded = self
                 .postmatch_session
@@ -308,8 +382,10 @@ impl App {
             if !already_loaded {
                 self.postmatch_session = self.load_folder(&path);
             }
+        } else if let Some(p) = &self.picked {
+            self.postmatch_session = Some(p.clone());
         } else {
-            self.postmatch_session = recent_match;
+            self.postmatch_session = recent.postmatch;
         }
 
         // Prematch source: newest Prematch Report from Sync or recent Library Prematch.
@@ -325,10 +401,10 @@ impl App {
                     kind: "Prematch".into(),
                     prematch: Some(rep.clone()),
                     postmatch: None,
-                    ended_unix: None,
+                    ended_unix: Some(now_unix()),
                 });
                 self.auto_publish_if_new(&day_dir, &rep);
-            } else if self.settings.opened_folder.is_none() {
+            } else if self.settings.opened_folder.is_none() && self.picked.is_none() {
                 let label = match (&rep.event, &rep.match_number) {
                     (Some(e), Some(n)) => format!("{e} {n}"),
                     (None, Some(n)) => n.clone(),
@@ -340,15 +416,15 @@ impl App {
                     kind: "Match".into(),
                     prematch: None,
                     postmatch: Some(rep.clone()),
-                    ended_unix: None,
+                    ended_unix: Some(now_unix()),
                 });
                 self.auto_publish_if_new(&day_dir, &rep);
             }
         } else {
-            self.prematch_session = recent_prematch;
+            self.prematch_session = recent.prematch;
         }
 
-        // Auto-suggest next Match number for Prematch Checklist if a recent Match just ran.
+        // Suggest the next Match number for the Checklist once a Match has run.
         if self.checklist_match_input.trim().is_empty() {
             if let Some(num) = self
                 .postmatch_session
@@ -369,7 +445,7 @@ impl App {
 
     fn pick_deploy(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Override Deploy Directory (e.g. past ruleset)")
+            .set_title("Use Rules from another Deploy Directory (e.g. a past ruleset)")
             .pick_folder()
         {
             self.settings.deploy_directory = Some(path);
@@ -387,7 +463,7 @@ impl App {
     }
 
     fn pick_match_folder(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open match or Day folder");
+        let mut dialog = rfd::FileDialog::new().set_title("Open a Match or Day folder");
         if let Some(open) = &self.settings.opened_folder {
             dialog = dialog.set_directory(open);
         } else if let Some(season) = &self.settings.season_directory {
@@ -397,6 +473,7 @@ impl App {
         }
         if let Some(path) = dialog.pick_folder() {
             self.settings.opened_folder = Some(path);
+            self.picked = None;
             self.view = View::Postmatch;
             self.postmatch_session = None;
             settings::save(&self.settings);
@@ -422,6 +499,20 @@ impl App {
             }
             self.silences = silence::active();
         }
+        if let Some(entry) = action.open {
+            // A new Match ending (or starting) clears this and goes back to following live.
+            self.picked = Some(entry);
+            if self.settings.opened_folder.is_some() {
+                self.close_opened_folder();
+            }
+            self.refresh();
+        }
+        if action.pick_folder {
+            self.pick_match_folder();
+        }
+        if action.close_folder {
+            self.close_opened_folder();
+        }
     }
 
     fn close_opened_folder(&mut self) {
@@ -430,6 +521,17 @@ impl App {
         settings::save(&self.settings);
         self.refresh();
     }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn same_entry(a: &SessionEntry, b: &SessionEntry) -> bool {
+    a.path == b.path && a.label == b.label && a.kind == b.kind
 }
 
 fn next_match_label(current: &str) -> Option<String> {
@@ -445,10 +547,6 @@ fn next_match_label(current: &str) -> Option<String> {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.themed {
-            apply_theme(ctx);
-            self.themed = true;
-        }
         if !self.sync_started {
             self.start_sync();
         }
@@ -456,161 +554,445 @@ impl eframe::App for App {
             self.refresh();
         }
         ctx.request_repaint_after(Duration::from_millis(300));
+        resize_edges(ctx);
 
         egui::TopBottomPanel::top("top")
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 12)))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin { left: 24, right: 0, top: 0, bottom: 0 })
+                    .stroke(Stroke::new(1.0_f32, LINE)),
+            )
             .show(ctx, |ui| header(ui, self));
 
         egui::TopBottomPanel::bottom("bottom")
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 10)))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(24, 6))
+                    .stroke(Stroke::new(1.0_f32, LINE)),
+            )
             .show(ctx, |ui| footer(ui, self));
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG).inner_margin(Margin::same(24)))
             .show(ctx, |ui| {
-                // Full-window vertical scroll bar (not trapped inside a small failures box).
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match self.view {
-                            View::Postmatch => postmatch_view(ui, self),
-                            View::Prematch => prematch_view(ui, self),
-                            View::Wiring => wiring_view(ui, self),
-                        }
+                    .show(ui, |ui| match self.view {
+                        View::Postmatch => postmatch_view(ui, self),
+                        View::Prematch => prematch_view(ui, self),
+                        View::Wiring => wiring_view(ui, self),
                     });
             });
     }
 }
 
+// --- header and footer ------------------------------------------------------------------------
+
 fn header(ui: &mut Ui, app: &mut App) {
-    let live = app
-        .live
-        .lock()
-        .map(|st| st.clone())
-        .unwrap_or_default();
+    let live = app.live();
+    let wiring_bad = app
+        .postmatch_session
+        .as_ref()
+        .and_then(|s| s.latest_report())
+        .and_then(|r| r.wiring.as_ref())
+        .is_some_and(|d| !d.is_clean());
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Penguin Quality").color(ICE).size(20.0).strong());
-        if settings::is_sandboxed() {
-            chip(ui, "Mode", "SIMULATOR SANDBOX", AMBER);
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 60.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(60.0);
+            let row = ui.max_rect();
+            // Empty header space moves the window; double-click maximizes. Registered first so
+            // the tabs and buttons drawn on top of it still get their clicks.
+            let bar = ui.interact(row, ui.id().with("title-bar"), Sense::click_and_drag());
+            if bar.double_clicked() {
+                let max = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+            } else if bar.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
+                app.logo.id(),
+                Vec2::splat(28.0),
+            )));
+            ui.label(RichText::new("Penguin Quality").color(TEXT).size(17.0).strong());
+            if settings::is_sandboxed() {
+                badge(ui, "Simulator sandbox", ICE, Color32::from_rgb(42, 35, 0));
+            }
+            ui.add_space(18.0);
+
+            for (v, label) in [
+                (View::Postmatch, "Postmatch"),
+                (View::Prematch, "Prematch"),
+                (View::Wiring, "Wiring"),
+            ] {
+                let active = app.view == v;
+                let mut text = label.to_string();
+                if v == View::Wiring && app.wiring.is_live() {
+                    text.push_str(" · live");
+                }
+                let resp = ui.add(
+                    egui::Button::new(
+                        RichText::new(text)
+                            .size(15.0)
+                            .color(if active { TEXT } else { MUTED })
+                            .strong(),
+                    )
+                    .frame(false)
+                    .min_size(Vec2::new(0.0, 40.0)),
+                );
+                if v == View::Wiring && wiring_bad {
+                    ui.painter()
+                        .circle_filled(resp.rect.right_center() + Vec2::new(6.0, 0.0), 4.0, RED);
+                    ui.add_space(8.0);
+                }
+                if active {
+                    let bar = Rect::from_min_max(
+                        Pos2::new(resp.rect.left() - 6.0, row.bottom() - 3.0),
+                        Pos2::new(resp.rect.right() + 6.0, row.bottom()),
+                    );
+                    ui.painter().rect_filled(bar, 0.0, ICE);
+                }
+                if resp.clicked() {
+                    app.view = v;
+                }
+                ui.add_space(10.0);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.scope(window_buttons);
+                ui.add_space(16.0);
+                // Right to left: LEDs, logs, robot. Short on room: dots only, words on hover.
+                let needed: f32 = [
+                    "Robot not connected",
+                    "Logs up to date",
+                    "Robot LEDs: couldn't send",
+                ]
+                .iter()
+                .map(|t| {
+                    ui.fonts(|f| f.layout_no_wrap(t.to_string(), FontId::proportional(14.0), MUTED).size().x)
+                })
+                .sum::<f32>()
+                    + 110.0;
+                let compact = ui.available_width() < needed;
+                let status_item = |ui: &mut Ui, s: Status, t: &str| status_item(ui, s, t, compact);
+                let (led_text, led_color) = match live.last_led.as_deref() {
+                    Some("GREEN") => ("Robot LEDs: GREEN".to_string(), GREEN),
+                    Some("RED") => ("Robot LEDs: RED".to_string(), RED),
+                    Some("offline") => ("Robot LEDs: couldn't send".to_string(), AMBER),
+                    Some(other) => (format!("Robot LEDs: {other}"), MUTED),
+                    None => ("Robot LEDs: waiting".to_string(), DIM),
+                };
+                status_item(ui, Status::Square(led_color), &led_text);
+                ui.add_space(14.0);
+
+                let robot_up = live.phase != "Waiting for robot";
+                if let Some(mode) = &live.active_utility_mode {
+                    status_item(ui, Status::Pulse(ICE), &format!("Running {mode}"));
+                } else if let Some(mode) = &live.analyzing_utility_mode {
+                    status_item(ui, Status::Spin, &format!("Checking {mode}"));
+                } else if live.phase.starts_with("Syncing") || live.phase.starts_with("Analyzing") {
+                    status_item(ui, Status::Spin, "Syncing logs");
+                } else if robot_up && live.phase != "In Match (FMS)" {
+                    status_item(ui, Status::Dot(GREEN), "Logs up to date");
+                }
+                ui.add_space(14.0);
+
+                if live.phase == "In Match (FMS)" {
+                    status_item(ui, Status::Pulse(ICE), "In a Match (FMS)");
+                } else if robot_up {
+                    status_item(ui, Status::Dot(GREEN), "Robot connected");
+                } else {
+                    status_item(ui, Status::Dot(RED), "Robot not connected");
+                }
+            });
+        },
+    );
+}
+
+/// Minimize, maximize/restore and close, drawn like the Windows ones, right to left.
+fn window_buttons(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+    for which in 0..3 {
+        // 0 close, 1 maximize/restore, 2 minimize (right to left).
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(48.0, 60.0), Sense::click());
+        let p = ui.painter();
+        let hot = resp.hovered();
+        if hot {
+            p.rect_filled(rect, 0.0, if which == 0 { Color32::from_rgb(196, 43, 28) } else { Color32::from_rgb(36, 41, 50) });
         }
-        ui.add_space(12.0);
-
-        // Postmatch | Prematch tab switcher
-        let wiring_bad = app
-            .postmatch_session
-            .as_ref()
-            .and_then(|s| s.latest_report())
-            .and_then(|r| r.wiring.as_ref())
-            .is_some_and(|d| !d.is_clean());
-        let wiring_label = if app.wiring.is_live() {
-            "Wiring · live"
-        } else if wiring_bad {
-            "Wiring ●"
-        } else {
-            "Wiring"
-        };
-        for (v, label) in [
-            (View::Postmatch, "Postmatch"),
-            (View::Prematch, "Prematch"),
-            (View::Wiring, wiring_label),
-        ] {
-            let active = app.view == v;
-            let fill = if active { ICE } else { CARD };
-            let fg = if active {
-                BG
-            } else if v == View::Wiring && wiring_bad {
-                RED
-            } else {
-                TEXT
-            };
-            if ui
-                .add(egui::Button::new(RichText::new(label).color(fg).strong()).fill(fill))
-                .clicked()
-            {
-                app.view = v;
+        let c = rect.center();
+        let s = Stroke::new(1.2_f32, if hot { Color32::WHITE } else { MUTED });
+        match which {
+            0 => {
+                p.line_segment([c + Vec2::new(-5.5, -5.5), c + Vec2::new(5.5, 5.5)], s);
+                p.line_segment([c + Vec2::new(-5.5, 5.5), c + Vec2::new(5.5, -5.5)], s);
+            }
+            1 if maximized => {
+                let back = Rect::from_center_size(c + Vec2::new(2.0, -2.0), Vec2::splat(8.5));
+                let front = Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::splat(8.5));
+                p.rect_stroke(back, 1.0, s, StrokeKind::Inside);
+                p.rect_filled(front, 1.0, if hot { Color32::from_rgb(36, 41, 50) } else { PANEL });
+                p.rect_stroke(front, 1.0, s, StrokeKind::Inside);
+            }
+            1 => {
+                p.rect_stroke(Rect::from_center_size(c, Vec2::splat(10.0)), 1.0, s, StrokeKind::Inside);
+            }
+            _ => {
+                p.line_segment([c + Vec2::new(-5.5, 0.0), c + Vec2::new(5.5, 0.0)], s);
             }
         }
-
-        ui.add_space(12.0);
-        let sync_color = if live.active_utility_mode.is_some() || live.analyzing_utility_mode.is_some() {
-            AMBER
-        } else if live.phase == "Watching" || live.phase == "Connected" {
-            GREEN
-        } else {
-            ICE
-        };
-        chip(ui, "Sync", &live.phase, sync_color);
-
-        if let Some(led) = &live.last_led {
-            let led_color = match led.as_str() {
-                "GREEN" => GREEN,
-                "RED" => RED,
-                _ => MUTED,
-            };
-            chip(ui, "Robot LED", led, led_color);
-        }
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("Open match folder").color(BG).strong()).fill(ICE))
-                .clicked()
-            {
-                app.pick_match_folder();
-            }
-            if app.settings.opened_folder.is_some()
-                && ui
-                    .add(egui::Button::new(RichText::new("Close folder").color(TEXT)).fill(CARD))
-                    .clicked()
-            {
-                app.close_opened_folder();
-            }
+        let resp = resp.on_hover_text(match which {
+            0 => "Close",
+            1 if maximized => "Restore",
+            1 => "Maximize",
+            _ => "Minimize",
         });
+        if resp.clicked() {
+            let cmd = match which {
+                0 => egui::ViewportCommand::Close,
+                1 => egui::ViewportCommand::Maximized(!maximized),
+                _ => egui::ViewportCommand::Minimized(true),
+            };
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+    }
+}
+
+/// Without the Windows frame, resizing needs its own grab strip along each edge.
+fn resize_edges(ctx: &egui::Context) {
+    use egui::ResizeDirection as D;
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let r = ctx.screen_rect();
+    let m = 6.0;
+    let (l, rt, t, b) = (pos.x < r.left() + m, pos.x > r.right() - m, pos.y < r.top() + m, pos.y > r.bottom() - m);
+    let dir = match (l, rt, t, b) {
+        (true, _, true, _) => D::NorthWest,
+        (_, true, true, _) => D::NorthEast,
+        (true, _, _, true) => D::SouthWest,
+        (_, true, _, true) => D::SouthEast,
+        (true, ..) => D::West,
+        (_, true, ..) => D::East,
+        (_, _, true, _) => D::North,
+        (_, _, _, true) => D::South,
+        _ => return,
+    };
+    ctx.set_cursor_icon(match dir {
+        D::North | D::South => egui::CursorIcon::ResizeVertical,
+        D::East | D::West => egui::CursorIcon::ResizeHorizontal,
+        D::NorthWest | D::SouthEast => egui::CursorIcon::ResizeNwSe,
+        D::NorthEast | D::SouthWest => egui::CursorIcon::ResizeNeSw,
     });
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
+enum Status {
+    Dot(Color32),
+    Square(Color32),
+    Pulse(Color32),
+    Spin,
+}
+
+fn status_item(ui: &mut Ui, status: Status, text: &str, compact: bool) {
+    let color = match status {
+        Status::Dot(c) | Status::Square(c) if c == RED => Color32::from_rgb(255, 180, 182),
+        _ => MUTED,
+    };
+    if !compact {
+        ui.label(RichText::new(text).color(color).size(14.0));
+    }
+    let rect = match status {
+        Status::Spin => ui.add(egui::Spinner::new().size(14.0).color(ICE)).rect,
+        Status::Dot(c) => dot(ui, c, 4.0, false),
+        Status::Pulse(c) => dot(ui, c, 5.0, true),
+        Status::Square(c) => {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+            ui.painter().rect_filled(r, 3.0, c);
+            r
+        }
+    };
+    if compact {
+        ui.interact(rect.expand(4.0), ui.id().with(("status", text)), Sense::hover())
+            .on_hover_text(text);
+    }
+}
+
+fn dot(ui: &mut Ui, color: Color32, radius: f32, pulse: bool) -> Rect {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0 + 2.0), Sense::hover());
+    let color = if pulse {
+        let t = ui.input(|i| i.time);
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+        let a = 0.45 + 0.55 * (0.5 + 0.5 * (t * 4.0).sin());
+        color.gamma_multiply(a as f32)
+    } else {
+        color
+    };
+    ui.painter().circle_filled(r.center(), radius, color);
+    r
+}
+
+fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
+    Frame::NONE
+        .fill(bg)
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(fg).size(12.0).strong());
+        });
 }
 
 fn footer(ui: &mut Ui, app: &mut App) {
     let active = app.active_deploy();
     ui.horizontal(|ui| {
-        let (label, label_color, path_text, is_override) = match active {
-            Some((p, DeploySource::Override)) => (
-                "Deploy Directory (override)",
-                AMBER,
-                p.display().to_string(),
-                true,
-            ),
-            Some((p, DeploySource::RobotCache)) => (
-                "Deploy Directory (robot cache)",
-                GREEN,
-                p.display().to_string(),
-                false,
-            ),
-            None => (
-                "Deploy Directory",
-                MUTED,
-                "waiting for robot deploy (or pick an override)".into(),
-                false,
-            ),
+        let (text, path, is_override) = match &active {
+            Some((p, DeploySource::Override)) => ("Rules: from a folder you picked", Some(p), true),
+            Some((p, DeploySource::RobotCache)) => ("Rules: from the robot", Some(p), false),
+            None => ("Rules: waiting for the robot's deploy", None, false),
         };
-        ui.label(RichText::new(label).color(label_color).size(12.0));
-        ui.label(RichText::new(path_text).color(TEXT).size(12.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(egui::Button::new(RichText::new("Override…").color(BG).strong()).fill(ICE))
-                .clicked()
-            {
+        let color = if is_override { AMBER } else { DIM };
+        let resp = ui.label(RichText::new(text).color(color).size(13.0));
+        if let Some(p) = path {
+            resp.on_hover_text(p.display().to_string());
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.link(RichText::new("Change…").color(MUTED).size(13.0)).clicked() {
                 app.pick_deploy();
             }
-            if is_override
-                && ui
-                    .add(egui::Button::new(RichText::new("Use robot").color(TEXT)).fill(CARD))
-                    .clicked()
-            {
+            if is_override && ui.link(RichText::new("Use the robot's").color(MUTED).size(13.0)).clicked() {
                 app.use_robot_deploy();
             }
         });
     });
 }
+
+// --- shared pieces --------------------------------------------------------------------------
+
+fn card(fill: Color32, edge: Color32) -> Frame {
+    Frame::NONE
+        .fill(fill)
+        .corner_radius(16)
+        .inner_margin(Margin::symmetric(22, 18))
+        .stroke(Stroke::new(1.0_f32, edge))
+}
+
+fn secondary(ui: &mut Ui, text: &str) -> Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(TEXT).size(14.0))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, EDGE))
+            .corner_radius(8)
+            .min_size(Vec2::new(0.0, 36.0)),
+    )
+}
+
+/// One column on narrow windows; a fixed side column and a wide main column otherwise.
+/// `f(ui, 0)` draws the side column, `f(ui, 1)` the main one.
+fn two_columns(ui: &mut Ui, side_w: f32, side_first: bool, mut f: impl FnMut(&mut Ui, usize)) {
+    let w = ui.available_width();
+    if w < 860.0 {
+        f(ui, if side_first { 0 } else { 1 });
+        ui.add_space(18.0);
+        f(ui, if side_first { 1 } else { 0 });
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        let (first, first_w) = if side_first { (0, side_w) } else { (1, w - side_w - 24.0) };
+        ui.allocate_ui_with_layout(Vec2::new(first_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(first_w);
+            f(ui, first);
+        });
+        ui.add_space(24.0);
+        let rest = ui.available_width();
+        ui.allocate_ui_with_layout(Vec2::new(rest, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(rest);
+            f(ui, 1 - first);
+        });
+    });
+}
+
+fn mmss(s: f64) -> String {
+    let s = s.max(0.0).round() as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn ago(unix: i64) -> String {
+    let d = (now_unix() - unix).max(0);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        _ => format!("{} days ago", d / 86_400),
+    }
+}
+
+/// "CANCMP · Q17", "Q17", or the Utility Mode for a Prematch.
+fn match_name(r: &SavedReport) -> String {
+    let number = r.match_number.as_deref().map(|n| {
+        if n.chars().all(|c| c.is_ascii_digit()) {
+            format!("Q{n}")
+        } else {
+            n.to_string()
+        }
+    });
+    match (&r.event, number) {
+        (Some(e), Some(n)) => format!("{n} · {e}"),
+        (None, Some(n)) => n,
+        (Some(e), None) => e.clone(),
+        (None, None) => r.utility_mode.clone().unwrap_or_else(|| "Prematch".into()),
+    }
+}
+
+fn report_title(report: &SavedReport) -> String {
+    let kind = if report.kind == "prematch" {
+        "Prematch"
+    } else {
+        "Postmatch"
+    };
+    format!("{kind} · {}", match_name(report))
+}
+
+fn problems_text(n: usize) -> String {
+    match n {
+        0 => "No problems".into(),
+        1 => "1 problem found".into(),
+        n => format!("{n} problems found"),
+    }
+}
+
+/// A Rule's detail without the formula in parentheses.
+fn plain_detail(detail: &str) -> String {
+    let mut out = String::new();
+    for line in detail.lines() {
+        let mut l = line.to_string();
+        for marker in [" (expr: ", " (need "] {
+            while let Some(i) = l.find(marker) {
+                let rest = &l[i..];
+                let end = rest.find(')').map(|j| i + j + 1).unwrap_or(l.len());
+                l.replace_range(i..end, "");
+            }
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(l.trim());
+    }
+    out
+}
+
+// --- Postmatch ------------------------------------------------------------------------------
 
 fn wiring_view(ui: &mut Ui, app: &mut App) {
     let deploy = app.deploy();
@@ -624,343 +1006,571 @@ fn wiring_view(ui: &mut Ui, app: &mut App) {
 }
 
 fn postmatch_view(ui: &mut Ui, app: &mut App) {
-    let mut action = postmatch_body(ui, app);
-    ui.add_space(18.0);
-    silences_card(ui, &app.silences, &mut action);
-    app.handle(action);
-}
-
-fn postmatch_body(ui: &mut Ui, app: &App) -> BodyAction {
     if let Some(err) = &app.error_banner {
         ui.label(RichText::new(err).color(AMBER).size(13.0));
         ui.add_space(8.0);
     }
-
-    let Some(session) = &app.postmatch_session else {
-        empty_state(
-            ui,
-            "Ready for Postmatch",
-            "Nothing loaded. A Match auto-loads here when it ended less than 15 minutes ago — or click \"Open match folder\" to inspect an older Match, or switch to Prematch.",
-        );
-        return BodyAction::default();
-    };
-
-    let report = session.latest_report();
-    verdict_card(ui, session, report, app.deploy().is_some());
-    ui.add_space(16.0);
-    verdict_body(ui, report, &app.silences)
-}
-
-fn prematch_view(ui: &mut Ui, app: &mut App) {
-    let live = app
-        .live
-        .lock()
-        .map(|st| st.clone())
-        .unwrap_or_default();
-
-    // 1. Live Utility Mode / Prematch Verdict card
-    if let Some(mode) = &live.active_utility_mode {
-        Frame::NONE
-            .fill(CARD)
-            .corner_radius(16)
-            .inner_margin(Margin::same(24))
-            .stroke(Stroke::new(1.5_f32, AMBER))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Prematch · Utility Mode Running").color(AMBER).size(14.0).strong());
-                ui.add_space(6.0);
-                ui.label(RichText::new(mode).color(TEXT).size(42.0).strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Penguin Quality detected this Utility Mode over NetworkTables. When it finishes, Sync + analysis + LED Verdict publish run automatically.")
-                        .color(MUTED)
-                        .size(14.0),
-                );
-            });
-    } else if let Some(mode) = &live.analyzing_utility_mode {
-        Frame::NONE
-            .fill(CARD)
-            .corner_radius(16)
-            .inner_margin(Margin::same(24))
-            .stroke(Stroke::new(1.5_f32, ICE))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Prematch · Analyzing").color(ICE).size(14.0).strong());
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("Syncing {mode}…")).color(TEXT).size(36.0).strong());
-                ui.label(
-                    RichText::new("Pulling Log Files, evaluating Rules, and publishing Verdict to robot LEDs.")
-                        .color(MUTED)
-                        .size(14.0),
-                );
-            });
-    } else if let Some(session) = &app.prematch_session {
-        let report = session.prematch.as_ref().or_else(|| session.latest_report());
-        verdict_card(ui, session, report, app.deploy().is_some());
-        ui.add_space(12.0);
-        let action = verdict_body(ui, report, &app.silences);
-        app.handle(action);
-    } else {
-        Frame::NONE
-            .fill(CARD)
-            .corner_radius(16)
-            .inner_margin(Margin::same(24))
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .show(ui, |ui| {
-                ui.label(RichText::new("Prematch").color(MUTED).size(14.0));
-                ui.add_space(6.0);
-                if let Some(note) = &live.prematch_note {
-                    ui.label(RichText::new("No Prematch Report").color(AMBER).size(15.0).strong());
-                    ui.label(RichText::new(note).color(TEXT).size(14.0));
-                    ui.add_space(10.0);
-                }
-                ui.label(RichText::new("WAITING FOR UTILITY MODE").color(ICE).size(32.0).strong());
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Select and run a Utility Mode on the Driver Station. Penguin Quality automatically detects it, syncs when it ends, evaluates Rules, and publishes Green/Red back to the robot LEDs.")
-                        .color(MUTED)
-                        .size(14.0),
-                );
-            });
-    }
-
-    // 2. Pit-crew Match Checklist (per-item checkboxes, fresh per Match, none on shop days)
-    ui.add_space(18.0);
-    checklist_card(ui, app);
-
-    // 3. Silenced Rules
-    ui.add_space(18.0);
+    let live = app.live();
+    let pending = live.match_pending && app.picked.is_none() && app.settings.opened_folder.is_none();
     let mut action = BodyAction::default();
-    silences_card(ui, &app.silences, &mut action);
+    two_columns(ui, SIDE_W, true, |ui, col| {
+        if col == 0 {
+            if !pending {
+                if let Some(session) = &app.postmatch_session {
+                    verdict_card(ui, session, session.latest_report(), app.deploy().is_some());
+                    ui.add_space(16.0);
+                }
+            }
+            recent_matches(ui, app, &mut action);
+        } else if pending {
+            match_pending_card(ui, &live);
+        } else if let Some(session) = &app.postmatch_session {
+            match session.latest_report() {
+                Some(r) => report_body(ui, r, &app.silences, "post", &mut action),
+                None => {}
+            }
+        } else {
+            nothing_loaded(ui, &live);
+        }
+    });
+    if app.postmatch_session.is_none() || pending {
+        ui.add_space(18.0);
+        silences_card(ui, &app.silences, &[], &mut action);
+    }
     app.handle(action);
 }
 
-/// Active Silences with a way to lift each one early. Hidden when there are none.
-fn silences_card(ui: &mut Ui, silences: &[Silence], action: &mut BodyAction) {
-    if silences.is_empty() {
-        return;
-    }
-    Frame::NONE
-        .fill(CARD)
-        .corner_radius(14)
-        .inner_margin(Margin::symmetric(20, 16))
-        .stroke(Stroke::new(1.0_f32, AMBER))
-        .show(ui, |ui| {
-            ui.label(RichText::new("Silenced Rules").color(AMBER).size(16.0).strong());
-            ui.label(
-                RichText::new("These Rules can't turn a Verdict Red until their Matches run out. Each Postmatch uses one Match.")
-                    .color(MUTED)
-                    .size(12.0),
-            );
-            ui.add_space(8.0);
-            for s in silences {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&s.title).color(TEXT).size(14.0).strong());
-                    ui.label(RichText::new(&s.rule_id).color(MUTED).size(12.0));
-                    ui.label(
-                        RichText::new(matches_left_text(s.remaining()))
-                            .color(AMBER)
-                            .size(13.0),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("Unsilence").color(TEXT)).fill(PANEL))
-                            .clicked()
-                        {
-                            action.unsilence = Some(s.rule_id.clone());
-                        }
-                    });
-                });
-            }
-        });
-}
-
-fn matches_left_text(n: u32) -> String {
-    match n {
-        0 => "last Match".into(),
-        1 => "1 Match left".into(),
-        n => format!("{n} Matches left"),
-    }
-}
-
-/// Silenced Failures recorded on a Report (they did not count toward its Verdict).
-fn silenced_on_report(ui: &mut Ui, report: &SavedReport) {
-    if report.silenced.is_empty() {
-        return;
-    }
-    ui.add_space(10.0);
-    ui.label(RichText::new("Silenced on this Report (not counted)").color(MUTED).size(13.0));
-    for f in &report.silenced {
-        Frame::NONE
-            .fill(CARD)
-            .corner_radius(10)
-            .inner_margin(Margin::symmetric(14, 10))
-            .stroke(Stroke::new(1.0_f32, LINE))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&f.title).color(AMBER).size(14.0).strong());
-                    ui.label(RichText::new(matches_left_text(f.matches_left)).color(MUTED).size(12.0));
-                });
-                ui.label(RichText::new(&f.detail).color(MUTED).size(13.0));
-            });
-        ui.add_space(4.0);
-    }
-}
-
-fn checklist_card(ui: &mut Ui, app: &mut App) {
-    Frame::NONE
-        .fill(CARD)
-        .corner_radius(14)
-        .inner_margin(Margin::symmetric(20, 16))
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .show(ui, |ui| {
+fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
+    if live.phase == "In Match (FMS)" {
+        card(CARD, YELLOW_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Match Checklist").color(ICE).size(16.0).strong());
-                ui.add_space(8.0);
-                ui.label(RichText::new("Upcoming Match:").color(MUTED).size(13.0));
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut app.checklist_match_input)
-                        .hint_text("e.g. Q12 (blank = shop day)")
-                        .desired_width(160.0),
-                );
-                if resp.changed() {
-                    app.reload_checklist();
-                }
-                if !app.checklist_match_input.trim().is_empty()
-                    && ui
-                        .add(egui::Button::new(RichText::new("Shop day (clear)").color(TEXT)).fill(PANEL))
-                        .clicked()
-                {
-                    app.checklist_match_input.clear();
-                    app.reload_checklist();
-                }
+                dot(ui, ICE, 6.0, true);
+                ui.label(RichText::new("Match in progress").color(Color32::from_rgb(255, 246, 184)).size(14.0).strong());
             });
-            ui.label(
-                RichText::new("Human checkoffs from deploy/checklist.yaml · fresh each Match · never makes Prematch Red")
-                    .color(MUTED)
-                    .size(12.0),
-            );
-            ui.add_space(10.0);
-
-            let Some(cfg) = &app.checklist_cfg else {
-                ui.label(
-                    RichText::new("No checklist.yaml found in the Deploy Directory.")
-                        .color(MUTED)
-                        .size(13.0),
-                );
-                return;
-            };
-
-            let Some((folder, state)) = &mut app.checklist_state else {
-                ui.label(
-                    RichText::new("Shop day — enter an upcoming Match number above to start a fresh Match Checklist.")
-                        .color(MUTED)
-                        .size(14.0),
-                );
-                return;
-            };
-
-            let done = state.checked_count(&cfg.items);
-            let total = cfg.items.len();
-            let count_color = if done == total { GREEN } else { TEXT };
-            ui.label(
-                RichText::new(format!("{} — {done}/{total} checked", state.match_number))
-                    .color(count_color)
-                    .size(14.0)
-                    .strong(),
-            );
             ui.add_space(6.0);
-
-            let mut changed = false;
-            for item in &cfg.items {
-                let mut checked = state.is_checked(&item.id);
-                if ui.checkbox(&mut checked, &item.label).changed() {
-                    state.set_checked(&item.id, checked);
-                    changed = true;
-                }
-            }
-            if changed {
-                let _ = std::fs::create_dir_all(folder.as_path());
-                if let Err(err) = checklist::save_match_state(folder.as_path(), state) {
-                    app.error_banner = Some(format!("checklist: {err}"));
-                }
-            }
+            ui.label(RichText::new("In a Match").color(TEXT).size(36.0).strong());
+            ui.label(
+                RichText::new("Postmatch loads on its own when the Match ends and the robot's logs are copied.")
+                    .color(MUTED)
+                    .size(15.0),
+            );
         });
+    } else if live.phase == "Waiting for robot" {
+        card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Can't reach the robot").color(AMBER).size(14.0).strong());
+            ui.add_space(6.0);
+            ui.label(RichText::new("No logs from that Match yet").color(TEXT).size(32.0).strong());
+            ui.label(
+                RichText::new("Plug in the tether or turn on the radio. Penguin Quality copies the logs as soon as it can reach the robot.")
+                    .color(Color32::from_rgb(232, 211, 184))
+                    .size(15.0),
+            );
+        });
+    } else {
+        card(CARD, YELLOW_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(40.0).color(ICE));
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("The Match ended").color(Color32::from_rgb(207, 198, 128)).size(14.0).strong());
+                    ui.label(RichText::new("Loading the Match…").color(TEXT).size(32.0).strong());
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Copying the robot's logs and checking Rules. The last Match stays hidden so nobody acts on an old result.")
+                    .color(MUTED)
+                    .size(15.0),
+            );
+        });
+    }
+}
+
+fn nothing_loaded(ui: &mut Ui, live: &LiveStatus) {
+    if let Some(note) = &live.postmatch_note {
+        card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("No Postmatch for the last Match").color(AMBER).size(14.0).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new(note).color(TEXT).size(15.0));
+        });
+        ui.add_space(14.0);
+    }
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("No Match in the last 15 minutes").color(TEXT).size(24.0).strong());
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("A Match shows up here on its own when it ends. To look at an older one, pick it from Recent Matches.")
+                .color(MUTED)
+                .size(15.0),
+        );
+    });
 }
 
 fn verdict_card(ui: &mut Ui, session: &SessionEntry, report: Option<&SavedReport>, has_deploy: bool) {
-    let (color, word) = match report {
-        Some(r) if r.is_red() => (RED, "RED"),
-        Some(_) => (GREEN, "GREEN"),
-        None => (AMBER, "NO REPORT"),
+    let (fill, edge, color, word, sub_color) = match report {
+        Some(r) if r.is_red() => (RED_BG, RED_EDGE, RED, "RED", Color32::from_rgb(233, 164, 167)),
+        Some(_) => (GREEN_BG, GREEN_EDGE, GREEN, "GREEN", Color32::from_rgb(143, 211, 174)),
+        None => (ORANGE_BG, ORANGE_EDGE, AMBER, "NO REPORT", Color32::from_rgb(232, 211, 184)),
     };
-    let title = report
-        .map(report_title)
-        .unwrap_or_else(|| session.kind.clone());
-
-    Frame::NONE
-        .fill(CARD)
-        .corner_radius(16)
-        .inner_margin(Margin::same(24))
-        .stroke(Stroke::new(1.0_f32, LINE))
-        .show(ui, |ui| {
-            ui.label(RichText::new(title).color(MUTED).size(14.0));
-            ui.add_space(6.0);
-            ui.label(RichText::new(word).color(color).size(72.0).strong());
-            ui.label(RichText::new(&session.label).color(TEXT).size(16.0));
-            ui.label(RichText::new(session.path.display().to_string()).color(MUTED).size(13.0));
-            if report.is_none() {
-                ui.add_space(8.0);
-                if !has_deploy {
-                    ui.label(
-                        RichText::new("Set the Deploy Directory to write the first Report.")
-                            .color(AMBER),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("No Prematch Utility Mode and no FMS Match in this folder.")
-                            .color(MUTED),
-                    );
+    let title = report.map(match_name).unwrap_or_else(|| session.label.clone());
+    card(fill, edge).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).color(sub_color).size(14.0).strong());
+        ui.add_space(4.0);
+        let size = if word.len() > 5 { 44.0 } else { 88.0 };
+        ui.label(RichText::new(word).color(color).size(size).strong());
+        match report {
+            Some(r) => {
+                ui.label(RichText::new(problems_text(r.failures.len())).color(TEXT).size(19.0).strong());
+                if let Some(t) = session.ended_unix {
+                    let what = if r.kind == "prematch" { "Ran" } else { "Match ended" };
+                    ui.label(RichText::new(format!("{what} {}", ago(t))).color(sub_color).size(14.0));
                 }
             }
-        });
+            None => {
+                let why = if !has_deploy {
+                    "Penguin Quality needs the robot's Rules (Deploy Directory) to write the first Report."
+                } else {
+                    "No Prematch Utility Mode and no FMS Match in this folder."
+                };
+                ui.label(RichText::new(why).color(TEXT).size(14.0));
+            }
+        }
+    });
 }
 
-/// What the pit crew clicked in the Report body (Wiring map, Silence).
-fn verdict_body(ui: &mut Ui, report: Option<&SavedReport>, silences: &[Silence]) -> BodyAction {
-    let mut action = BodyAction::default();
-    match report {
-        Some(r) if r.is_red() => {
-            failures(ui, r, silences, &mut action);
-            silenced_on_report(ui, r);
+fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
+    card(CARD, LINE).inner_margin(Margin::symmetric(10, 14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Recent Matches").color(TEXT).size(15.0).strong());
+        });
+        ui.add_space(6.0);
+        if app.recent_list.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new("No Matches in the Library yet.").color(DIM).size(14.0));
+            });
         }
-        Some(r) => {
-            ui.label(
-                RichText::new("No Failures. Pit does not need to act.")
-                    .color(GREEN)
-                    .size(16.0),
-            );
+        let current = app.postmatch_session.as_ref();
+        for entry in &app.recent_list {
+            let selected = current.is_some_and(|c| same_entry(c, entry));
+            if recent_row(ui, entry, selected).clicked() {
+                action.open = Some(entry.clone());
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            if secondary(ui, "Open another Match folder…").clicked() {
+                action.pick_folder = true;
+            }
+            if app.settings.opened_folder.is_some() && secondary(ui, "Close folder").clicked() {
+                action.close_folder = true;
+            }
+        });
+    });
+}
+
+fn recent_row(ui: &mut Ui, entry: &SessionEntry, selected: bool) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 9.0, Color32::from_rgb(35, 40, 49));
+    } else if resp.hovered() {
+        p.rect_filled(rect, 9.0, Color32::from_rgb(27, 31, 38));
+    }
+    let report = entry.postmatch.as_ref();
+    let red = report.is_some_and(|r| r.is_red());
+    let (chip_bg, chip_fg, word) = if red {
+        (Color32::from_rgb(58, 21, 23), Color32::from_rgb(255, 138, 141), "RED")
+    } else {
+        (Color32::from_rgb(16, 41, 29), Color32::from_rgb(91, 227, 160), "GREEN")
+    };
+    let chip = Rect::from_min_size(rect.left_center() + Vec2::new(10.0, -12.0), Vec2::new(58.0, 24.0));
+    p.rect_filled(chip, 6.0, chip_bg);
+    p.text(chip.center(), Align2::CENTER_CENTER, word, FontId::proportional(12.0), chip_fg);
+    let name = report.map(match_name).unwrap_or_else(|| entry.label.clone());
+    p.text(
+        chip.right_center() + Vec2::new(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(15.0),
+        if selected { Color32::WHITE } else { TEXT },
+    );
+    let meta = match report {
+        Some(r) if r.is_red() => {
+            let n = r.failures.len();
+            if n == 1 { "1 problem".to_string() } else { format!("{n} problems") }
+        }
+        _ => entry.ended_unix.map(ago).unwrap_or_default(),
+    };
+    p.text(
+        rect.right_center() - Vec2::new(12.0, 0.0),
+        Align2::RIGHT_CENTER,
+        meta,
+        FontId::proportional(13.0),
+        DIM,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Problems (or the all-clear) and the Silenced list for one Report.
+fn report_body(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str, action: &mut BodyAction) {
+    if r.is_red() {
+        problems_table(ui, r, silences, salt, action);
+    } else {
+        card(GREEN_BG, GREEN_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("No problems. Nothing to fix before the next Match.").color(GREEN).size(17.0).strong());
             if let Some(d) = &r.wiring {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Wiring: {}", d.summary())).color(MUTED).size(13.0));
-                    if ui.link("Open in Wiring tab →").clicked() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("Wiring: {}", d.summary())).color(MUTED).size(14.0));
+                    if ui.link(RichText::new("Open wiring map →").color(ICE)).clicked() {
                         action.wiring = Some((report_title(r), d.clone()));
                     }
                 });
             }
-            silenced_on_report(ui, r);
-        }
-        None => {}
+        });
     }
-    action
+    ui.add_space(18.0);
+    silences_card(ui, silences, &r.silenced, action);
 }
 
-/// "Silence for [N] Matches" on a Failure card, or the Silence already on that Rule.
+const NAME_W: f32 = 220.0;
+const COUNT_W: f32 = 44.0;
+
+fn strip_rect(row: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(row.left() + 20.0 + NAME_W + 16.0, row.top()),
+        Pos2::new(row.right() - 20.0 - COUNT_W - 16.0, row.bottom()),
+    )
+}
+
+fn x_at(strip: Rect, clock: &MatchClock, t: f64) -> f32 {
+    strip.left() + strip.width() * (t / clock.length_s).clamp(0.0, 1.0) as f32
+}
+
+fn overlaps(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    a.iter()
+        .any(|x| b.iter().any(|y| x[0] <= y[1] + 0.5 && y[0] <= x[1] + 0.5))
+}
+
+fn phase(clock: &MatchClock, t: f64) -> &'static str {
+    match clock.auto_s {
+        Some(a) if t < a => "Auto",
+        Some(_) => "Teleop",
+        None => "",
+    }
+}
+
+/// "Teleop 0:45, 1:10" or "Auto 0:04, Teleop 1:52".
+fn when_text(clock: &MatchClock, spans: &[[f64; 2]]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut last_phase = "";
+    let shown: Vec<&[f64; 2]> = if spans.len() > 6 {
+        vec![&spans[0], &spans[spans.len() - 1]]
+    } else {
+        spans.iter().collect()
+    };
+    for s in &shown {
+        let ph = phase(clock, s[0]);
+        let mut t = mmss(s[0]);
+        if s[1] - s[0] >= 1.5 {
+            t.push_str(&format!(" for {:.0} s", s[1] - s[0]));
+        }
+        if ph != last_phase && !ph.is_empty() {
+            parts.push(format!("{ph} {t}"));
+        } else {
+            parts.push(t);
+        }
+        last_phase = ph;
+    }
+    let mut out = parts.join(", ");
+    if spans.len() > 6 {
+        out = format!("{} times, first {} and last {}", spans.len(), parts[0], parts[1]);
+    }
+    out
+}
+
+fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str, action: &mut BodyAction) {
+    let clock = r.clock;
+    let timed = clock.is_some() && r.failures.iter().any(|f| !f.when.is_empty());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Problems").color(TEXT).size(20.0).strong());
+        if timed {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("Hover a row to see what else happened at the same time").color(DIM).size(13.0));
+            });
+        }
+    });
+    ui.add_space(8.0);
+
+    let hover_id = egui::Id::new(("problem-hover", salt));
+    let hovered: Option<usize> = ui.data(|d| d.get_temp(hover_id)).flatten();
+    let mut hovered_now: Option<usize> = None;
+    let guides: Vec<[f64; 2]> = hovered
+        .and_then(|i| r.failures.get(i))
+        .map(|f| f.when.clone())
+        .unwrap_or_default();
+
+    card(CARD, LINE).inner_margin(Margin::ZERO).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        // Column heads.
+        let w = ui.available_width();
+        let (head, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::hover());
+        let p = ui.painter();
+        let font = FontId::proportional(12.0);
+        p.text(head.left_center() + Vec2::new(20.0, 0.0), Align2::LEFT_CENTER, "PROBLEM", font.clone(), MUTED);
+        p.text(head.right_center() - Vec2::new(20.0, 0.0), Align2::RIGHT_CENTER, "TIMES", font.clone(), MUTED);
+        if let Some(c) = &clock {
+            let s = strip_rect(head);
+            match c.auto_s {
+                Some(a) => {
+                    let xa = x_at(s, c, a);
+                    p.text(Pos2::new((s.left() + xa) / 2.0, s.center().y), Align2::CENTER_CENTER, "AUTO", font.clone(), MUTED);
+                    p.text(Pos2::new((xa + s.right()) / 2.0, s.center().y), Align2::CENTER_CENTER, "TELEOP", font.clone(), MUTED);
+                }
+                None => {
+                    p.text(s.center(), Align2::CENTER_CENTER, "MATCH TIME", font.clone(), MUTED);
+                }
+            }
+        }
+        p.hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, LINE));
+
+        for (i, f) in r.failures.iter().enumerate() {
+            let open_id = egui::Id::new(("problem-open", salt, i));
+            let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(i == 0);
+            let dimmed = hovered.is_some_and(|h| h != i && !overlaps(&f.when, &guides));
+            let row_resp = problem_row(ui, f, clock.as_ref(), open, hovered == Some(i), dimmed, &guides);
+            if row_resp.hovered() {
+                hovered_now = Some(i);
+            }
+            if row_resp.clicked() {
+                ui.data_mut(|d| d.insert_temp(open_id, !open));
+            }
+            if open {
+                let inner = Frame::NONE
+                    .inner_margin(Margin { left: 46, right: 20, top: 2, bottom: 16 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        problem_details(ui, r, f, clock.as_ref(), silences, salt, i, action);
+                    });
+                if inner.response.hovered() {
+                    hovered_now = Some(i);
+                }
+            }
+            let y = ui.cursor().top();
+            ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, Color32::from_rgb(29, 33, 40)));
+        }
+
+        // Time axis.
+        if let (Some(c), true) = (&clock, timed) {
+            let (axis, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+            let s = strip_rect(axis);
+            let p = ui.painter();
+            let mut ticks = vec![0.0];
+            if let Some(a) = c.auto_s {
+                ticks.push(a);
+            }
+            let mut t = 30.0;
+            while t < c.length_s - 8.0 {
+                if ticks.iter().all(|x| (x - t).abs() > 10.0) {
+                    ticks.push(t);
+                }
+                t += 30.0;
+            }
+            ticks.push(c.length_s);
+            ticks.sort_by(f64::total_cmp);
+            let mut last_x = f32::NEG_INFINITY;
+            for t in ticks {
+                let x = x_at(s, c, t);
+                // Keep labels apart; the Match end always shows, so drop the one before it.
+                if x - last_x < 44.0 && t < c.length_s {
+                    continue;
+                }
+                last_x = x;
+                p.text(
+                    Pos2::new(x_at(s, c, t), axis.center().y),
+                    Align2::CENTER_CENTER,
+                    mmss(t),
+                    FontId::proportional(12.0),
+                    DIM,
+                );
+            }
+        }
+
+        // What overlapped the hovered row, in words.
+        if let Some(h) = hovered.filter(|_| timed) {
+            if let Some(f) = r.failures.get(h) {
+                let others: Vec<&str> = r
+                    .failures
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, g)| *j != h && overlaps(&g.when, &f.when))
+                    .map(|(_, g)| g.title.as_str())
+                    .collect();
+                let text = if f.when.is_empty() {
+                    format!("{} has no time recorded.", f.title)
+                } else if others.is_empty() {
+                    format!("{} did not overlap any other problem.", f.title)
+                } else {
+                    format!("At the same time as {}: {}.", f.title, others.join(", "))
+                };
+                Frame::NONE.inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
+                    ui.label(RichText::new(text).color(Color32::from_rgb(255, 246, 184)).size(14.0));
+                });
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(hover_id, hovered_now));
+}
+
+fn problem_row(
+    ui: &mut Ui,
+    f: &SavedFailure,
+    clock: Option<&MatchClock>,
+    open: bool,
+    hovered: bool,
+    dimmed: bool,
+    guides: &[[f64; 2]],
+) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::click());
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, 0.0, Color32::from_rgb(27, 32, 40));
+    } else if open {
+        p.rect_filled(rect, 0.0, Color32::from_rgb(23, 27, 33));
+    }
+    let fade = |c: Color32| if dimmed { c.gamma_multiply(0.35) } else { c };
+    chevron(p, rect.left_center() + Vec2::new(25.0, 0.0), open, fade(MUTED));
+    let name = ellipsize(&f.title, 26);
+    p.text(
+        rect.left_center() + Vec2::new(38.0, 0.0),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(15.5),
+        fade(TEXT),
+    );
+
+    let strip = strip_rect(rect).shrink2(Vec2::new(0.0, 12.0));
+    match clock {
+        Some(c) if !f.when.is_empty() => {
+            p.rect_filled(strip, 6.0, WELL);
+            if let Some(a) = c.auto_s {
+                let x = x_at(strip, c, a);
+                p.vline(x, strip.y_range(), Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 55)));
+            }
+            for g in guides {
+                let (a, b) = (x_at(strip, c, g[0]), x_at(strip, c, g[1]));
+                let band = Rect::from_min_max(Pos2::new(a, strip.top()), Pos2::new(b.max(a + 2.0), strip.bottom()));
+                p.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(255, 239, 0, 30));
+                p.vline(a, strip.y_range(), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 239, 0, 170)));
+            }
+            for s in &f.when {
+                let (a, b) = (x_at(strip, c, s[0]), x_at(strip, c, s[1]));
+                let mark = Rect::from_min_max(
+                    Pos2::new(a, strip.top() + 6.0),
+                    Pos2::new(b.max(a + 4.0), strip.bottom() - 6.0),
+                );
+                p.rect_filled(mark, 3.0, fade(RED));
+            }
+            if hovered {
+                p.rect_stroke(strip, 6.0, Stroke::new(2.0_f32, ICE), StrokeKind::Outside);
+            }
+            p.text(
+                rect.right_center() - Vec2::new(20.0, 0.0),
+                Align2::RIGHT_CENTER,
+                format!("{}×", f.when.len()),
+                FontId::proportional(15.0),
+                fade(TEXT),
+            );
+        }
+        _ => {
+            p.text(
+                strip.left_center(),
+                Align2::LEFT_CENTER,
+                ellipsize(&plain_detail(f.detail.lines().next().unwrap_or("")), 70),
+                FontId::proportional(13.0),
+                fade(DIM),
+            );
+        }
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    match clock {
+        Some(c) if !f.when.is_empty() => resp.on_hover_text(when_text(c, &f.when)),
+        _ => resp,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn problem_details(
+    ui: &mut Ui,
+    r: &SavedReport,
+    f: &SavedFailure,
+    clock: Option<&MatchClock>,
+    silences: &[Silence],
+    salt: &str,
+    i: usize,
+    action: &mut BodyAction,
+) {
+    if let (Some(c), false) = (clock, f.when.is_empty()) {
+        ui.label(RichText::new(when_text(c, &f.when)).color(MUTED).size(14.0));
+    }
+    match r.wiring.as_ref().filter(|_| f.wiring) {
+        Some(d) => {
+            ui.label(RichText::new(d.summary()).color(TEXT).size(16.0));
+            wiring_view::findings(ui, d);
+            for bus in &d.buses {
+                if !bus.status.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&bus.name).color(DIM).size(12.0));
+                        wiring_view::status_chips(ui, bus);
+                    });
+                }
+            }
+            egui::CollapsingHeader::new(RichText::new("Wiring map").color(MUTED).size(14.0))
+                .id_salt(("failure-wiring", salt, i))
+                .default_open(false)
+                .show(ui, |ui| wiring_view::report_maps(ui, d, &format!("{salt}-failure-{i}")));
+            if ui.link(RichText::new("Open wiring map →").color(ICE).size(15.0).strong()).clicked() {
+                action.wiring = Some((report_title(r), d.clone()));
+            }
+        }
+        None => {
+            if let Some(note) = &f.note {
+                ui.label(RichText::new(note).color(TEXT).size(16.0));
+            }
+            let detail = plain_detail(&f.detail);
+            if !detail.is_empty() {
+                ui.label(RichText::new(detail).color(if f.note.is_some() { DIM } else { TEXT }).size(14.0));
+            }
+        }
+    }
+    if let Some(rule_id) = &f.rule_id {
+        ui.add_space(4.0);
+        silence_row(ui, rule_id, &f.title, silences, action);
+    }
+}
+
+/// "Silence for [N] Matches", or the Silence already on that Rule.
 fn silence_row(ui: &mut Ui, rule_id: &str, title: &str, silences: &[Silence], action: &mut BodyAction) {
     if let Some(s) = silences.iter().find(|s| s.rule_id == rule_id) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("Silenced · {}", matches_left_text(s.remaining())))
-                    .color(AMBER)
+                    .color(MUTED)
                     .size(13.0),
             );
             if ui.link("Unsilence").clicked() {
@@ -972,135 +1582,360 @@ fn silence_row(ui: &mut Ui, rule_id: &str, title: &str, silences: &[Silence], ac
     let id = egui::Id::new(("silence-n", rule_id));
     let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(1);
     ui.horizontal(|ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("Silence").color(TEXT)).fill(PANEL))
-            .on_hover_text("This Rule won't turn the Verdict Red for the next N Matches. Use when the pit already knows and is choosing not to fix it yet.")
+        if secondary(ui, "Silence")
+            .on_hover_text("This problem won't turn the Verdict RED for the next N Matches. Use it when the pit already knows and is choosing not to fix it yet.")
             .clicked()
         {
             action.silence = Some((rule_id.to_string(), title.to_string(), n));
         }
-        ui.label(RichText::new("for").color(MUTED).size(13.0));
+        ui.label(RichText::new("for").color(MUTED).size(14.0));
         egui::ComboBox::from_id_salt(("silence-combo", rule_id))
-            .width(56.0)
+            .width(52.0)
             .selected_text(n.to_string())
             .show_ui(ui, |ui| {
                 for choice in SILENCE_CHOICES {
                     ui.selectable_value(&mut n, choice, choice.to_string());
                 }
             });
-        ui.label(RichText::new(if n == 1 { "Match" } else { "Matches" }).color(MUTED).size(13.0));
+        ui.label(RichText::new(if n == 1 { "Match" } else { "Matches" }).color(MUTED).size(14.0));
     });
     ui.data_mut(|d| d.insert_temp(id, n));
 }
 
-fn report_title(report: &SavedReport) -> String {
-    let kind = if report.kind == "prematch" {
-        "Prematch"
-    } else {
-        "Postmatch"
-    };
-    match (&report.event, &report.match_number) {
-        (Some(e), Some(n)) => format!("{kind} · {e} Q{n}"),
-        (Some(e), None) => format!("{kind} · {e}"),
-        (None, Some(n)) => format!("{kind} · match {n}"),
-        (None, None) => match &report.utility_mode {
-            Some(mode) => format!("{kind} · {mode}"),
-            None => kind.into(),
-        },
+fn matches_left_text(n: u32) -> String {
+    match n {
+        0 => "last Match".into(),
+        1 => "1 Match left".into(),
+        n => format!("{n} Matches left"),
     }
 }
 
-fn failures(ui: &mut Ui, report: &SavedReport, silences: &[Silence], action: &mut BodyAction) {
-    ui.label(RichText::new("Failures").color(MUTED).size(13.0));
-    ui.add_space(8.0);
-    for (i, fail) in report.failures.iter().enumerate() {
-        Frame::NONE
-            .fill(CARD)
-            .corner_radius(12)
-            .inner_margin(Margin::symmetric(16, 14))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(80, 28, 34)))
-            .show(ui, |ui| {
-                ui.label(RichText::new(&fail.title).color(RED).size(18.0).strong());
-                match report.wiring.as_ref().filter(|_| fail.wiring) {
-                    Some(d) => {
-                        ui.label(RichText::new(d.summary()).color(TEXT).size(14.0));
-                        wiring_view::findings(ui, d);
-                        for bus in &d.buses {
-                            if !bus.status.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&bus.name).color(MUTED).size(12.0));
-                                    wiring_view::status_chips(ui, bus);
-                                });
+/// Silenced Rules: what each would have done on this Report, plus Silences made since.
+/// Expand a row to see the detail. Hidden when there are none.
+fn silences_card(
+    ui: &mut Ui,
+    silences: &[Silence],
+    on_report: &[report::SilencedFailure],
+    action: &mut BodyAction,
+) {
+    let later: Vec<&Silence> = silences
+        .iter()
+        .filter(|s| !on_report.iter().any(|f| f.rule_id == s.rule_id))
+        .collect();
+    if on_report.is_empty() && later.is_empty() {
+        return;
+    }
+    ui.label(RichText::new("Silenced · not counted").color(MUTED).size(16.0).strong());
+    ui.add_space(6.0);
+    card(BG, LINE).inner_margin(Margin::ZERO).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut rows: Vec<(String, String, Option<bool>, String, String)> = Vec::new();
+        for f in on_report {
+            let still = silences.iter().find(|s| s.rule_id == f.rule_id);
+            let left = still.map(|s| s.remaining()).unwrap_or(f.matches_left);
+            let detail = if f.failed {
+                plain_detail(&f.detail)
+            } else {
+                "Passed this Match. Safe to unsilence.".to_string()
+            };
+            rows.push((f.rule_id.clone(), f.title.clone(), Some(f.failed), matches_left_text(left), detail));
+        }
+        for s in later {
+            rows.push((
+                s.rule_id.clone(),
+                s.title.clone(),
+                None,
+                matches_left_text(s.remaining()),
+                "Silenced after this Match, so it starts counting from the next one.".to_string(),
+            ));
+        }
+        for (i, (rule_id, title, failed, left, detail)) in rows.iter().enumerate() {
+            let open_id = egui::Id::new(("silenced-open", rule_id));
+            let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(i == 0);
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(rect, 0.0, Color32::from_rgb(22, 26, 32));
+            }
+            chevron(p, rect.left_center() + Vec2::new(23.0, 0.0), open, MUTED);
+            p.text(rect.left_center() + Vec2::new(38.0, 0.0), Align2::LEFT_CENTER, title, FontId::proportional(15.0), TEXT);
+            let right = p.text(rect.right_center() - Vec2::new(18.0, 0.0), Align2::RIGHT_CENTER, left, FontId::proportional(13.0), DIM);
+            let (text, fg, bg) = match failed {
+                Some(true) => ("Would have failed", Color32::from_rgb(255, 180, 182), Color32::from_rgb(42, 20, 22)),
+                Some(false) => ("Would have passed", Color32::from_rgb(159, 232, 196), Color32::from_rgb(15, 34, 25)),
+                None => ("Not checked yet", MUTED, Color32::from_rgb(30, 34, 41)),
+            };
+            let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(13.0), fg);
+            let pill = Rect::from_min_size(
+                Pos2::new(right.left() - 14.0 - galley.size().x - 20.0, rect.center().y - 12.0),
+                Vec2::new(galley.size().x + 20.0, 24.0),
+            );
+            p.rect_filled(pill, 12.0, bg);
+            p.galley(pill.center() - galley.size() / 2.0, galley, fg);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                ui.data_mut(|d| d.insert_temp(open_id, !open));
+            }
+            if open {
+                Frame::NONE
+                    .inner_margin(Margin { left: 38, right: 18, top: 0, bottom: 14 })
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(detail).color(Color32::from_rgb(201, 206, 214)).size(14.0));
+                        });
+                        if silences.iter().any(|s| &s.rule_id == rule_id) {
+                            ui.add_space(6.0);
+                            if secondary(ui, "Unsilence").clicked() {
+                                action.unsilence = Some(rule_id.clone());
                             }
                         }
-                        ui.add_space(4.0);
-                        egui::CollapsingHeader::new(
-                            RichText::new("Wiring map").color(ICE).size(14.0),
-                        )
-                        .id_salt(("failure-wiring", i))
-                        .default_open(false)
-                        .show(ui, |ui| wiring_view::report_maps(ui, d, &format!("failure-{i}")));
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("Open in Wiring tab →").color(BG).strong())
-                                    .fill(ICE),
-                            )
-                            .clicked()
-                        {
-                            action.wiring = Some((report_title(report), d.clone()));
-                        }
-                    }
-                    None => {
-                        ui.label(RichText::new(&fail.detail).color(TEXT).size(14.0));
-                    }
-                }
-                if let Some(note) = &fail.note {
-                    ui.label(RichText::new(note).color(MUTED).size(13.0));
-                }
-                if let Some(rule_id) = &fail.rule_id {
-                    ui.add_space(4.0);
-                    silence_row(ui, rule_id, &fail.title, silences, action);
-                }
-            });
-        ui.add_space(8.0);
-    }
-}
-
-fn empty_state(ui: &mut Ui, title: &str, body: &str) {
-    ui.add_space(48.0);
-    ui.vertical_centered(|ui| {
-        ui.label(RichText::new(title).color(TEXT).size(24.0).strong());
-        ui.add_space(8.0);
-        ui.label(RichText::new(body).color(MUTED).size(15.0));
+                    });
+            }
+            if i + 1 < rows.len() {
+                let y = ui.cursor().top();
+                ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0_f32, LINE));
+            }
+        }
     });
 }
 
-fn chip(ui: &mut Ui, key: &str, value: &str, color: Color32) {
-    Frame::NONE
-        .fill(CARD)
-        .corner_radius(8)
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(key).color(MUTED).size(12.0));
-                ui.label(RichText::new(value).color(color).size(12.0).strong());
+// --- Prematch -------------------------------------------------------------------------------
+
+fn prematch_view(ui: &mut Ui, app: &mut App) {
+    let live = app.live();
+    let mut action = BodyAction::default();
+    let side_w = 420.0;
+    let utility_elapsed = app.utility_started.map(|t| t.elapsed());
+    two_columns(ui, side_w, false, |ui, col| {
+        if col == 0 {
+            checklist_card(ui, app);
+            return;
+        }
+        if let Some(mode) = &live.active_utility_mode {
+            card(CARD, YELLOW_EDGE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    dot(ui, ICE, 6.0, true);
+                    ui.label(
+                        RichText::new(format!("Robot is running {mode}"))
+                            .color(Color32::from_rgb(255, 246, 184))
+                            .size(15.0)
+                            .strong(),
+                    );
+                });
+                ui.add_space(4.0);
+                let secs = utility_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                ui.label(RichText::new(mmss(secs)).color(TEXT).size(64.0).strong());
+                ui.label(
+                    RichText::new("Keep hands clear. The check starts as soon as it finishes.")
+                        .color(MUTED)
+                        .size(15.0),
+                );
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if let Some(mode) = &live.analyzing_utility_mode {
+            card(CARD, YELLOW_EDGE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(44.0).color(ICE));
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("{mode} finished · checking the robot"))
+                                .color(Color32::from_rgb(207, 198, 128))
+                                .size(14.0)
+                                .strong(),
+                        );
+                        ui.label(RichText::new("Checking…").color(TEXT).size(36.0).strong());
+                    });
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Copying logs from the robot and checking Rules. GREEN or RED goes to the robot LEDs when it's done. The last result stays hidden until then.")
+                        .color(MUTED)
+                        .size(15.0),
+                );
+            });
+        } else if let Some(note) = &live.prematch_note {
+            card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("No result for that Utility Mode").color(AMBER).size(14.0).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new(note).color(TEXT).size(15.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Run it again once that's fixed. This screen takes over on its own.").color(MUTED).size(14.0));
+            });
+        } else if let Some(session) = &app.prematch_session {
+            let report = session.prematch.as_ref().or_else(|| session.latest_report());
+            verdict_card(ui, session, report, app.deploy().is_some());
+            ui.add_space(18.0);
+            if let Some(r) = report {
+                report_body(ui, r, &app.silences, "pre", &mut action);
+            }
+        } else {
+            card(CARD, LINE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Run a Utility Mode").color(TEXT).size(30.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Pick it in Utility Mode on the Driver Station and enable. This screen takes over on its own, and GREEN or RED goes to the robot LEDs.")
+                        .color(MUTED)
+                        .size(15.0),
+                );
+            });
+            ui.add_space(18.0);
+            silences_card(ui, &app.silences, &[], &mut action);
+        }
+    });
+    app.handle(action);
+}
+
+fn checklist_card(ui: &mut Ui, app: &mut App) {
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Match Checklist").color(TEXT).size(19.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.checklist_match_input)
+                        .hint_text("Q12")
+                        .font(FontId::proportional(16.0))
+                        .desired_width(70.0),
+                );
+                if resp.changed() {
+                    app.reload_checklist();
+                }
+                ui.label(RichText::new("Next Match").color(MUTED).size(14.0));
             });
         });
+        ui.add_space(10.0);
+
+        let Some(cfg) = &app.checklist_cfg else {
+            ui.label(RichText::new("No checklist.yaml in the Deploy Directory.").color(DIM).size(14.0));
+            return;
+        };
+        let Some((folder, state)) = &mut app.checklist_state else {
+            ui.label(
+                RichText::new("Shop day: no Match coming up. Type the next Match above to start its checklist.")
+                    .color(MUTED)
+                    .size(14.0),
+            );
+            return;
+        };
+
+        let done = state.checked_count(&cfg.items);
+        let total = cfg.items.len().max(1);
+        ui.horizontal(|ui| {
+            let w = ui.available_width() - 60.0;
+            let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
+            ui.painter().rect_filled(bar, 4.0, LINE);
+            let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * done as f32 / total as f32, 8.0));
+            ui.painter().rect_filled(fill, 4.0, GREEN);
+            ui.label(RichText::new(format!("{done} of {}", cfg.items.len())).color(MUTED).size(14.0).strong());
+        });
+        ui.add_space(10.0);
+
+        let mut changed = false;
+        for item in &cfg.items {
+            let checked = state.is_checked(&item.id);
+            if checklist_row(ui, &item.label, checked).clicked() {
+                state.set_checked(&item.id, !checked);
+                changed = true;
+            }
+            ui.add_space(6.0);
+        }
+        if changed {
+            let _ = std::fs::create_dir_all(folder.as_path());
+            if let Err(err) = checklist::save_match_state(folder.as_path(), state) {
+                app.error_banner = Some(format!("checklist: {err}"));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Human checks only. They never turn Prematch RED.").color(DIM).size(13.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.link(RichText::new("Shop day").color(MUTED).size(13.0)).clicked() {
+                    app.checklist_match_input.clear();
+                    app.reload_checklist();
+                }
+            });
+        });
+    });
+}
+
+/// A tall, easy-to-hit checklist row.
+fn checklist_row(ui: &mut Ui, label: &str, checked: bool) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), Sense::click());
+    let p = ui.painter();
+    let (bg, edge, fg) = if checked {
+        (GREEN_BG, GREEN_EDGE, Color32::from_rgb(183, 235, 208))
+    } else if resp.hovered() {
+        (Color32::from_rgb(22, 26, 32), EDGE, TEXT)
+    } else {
+        (WELL, EDGE, TEXT)
+    };
+    p.rect(rect, 10.0, bg, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    let bx = Rect::from_center_size(rect.left_center() + Vec2::new(26.0, 0.0), Vec2::splat(22.0));
+    if checked {
+        p.rect_filled(bx, CornerRadius::same(5), GREEN);
+        let s = Stroke::new(2.6_f32, BG);
+        let c = bx.center();
+        p.line_segment([c + Vec2::new(-5.5, 0.5), c + Vec2::new(-1.5, 4.5)], s);
+        p.line_segment([c + Vec2::new(-1.5, 4.5), c + Vec2::new(6.0, -4.5)], s);
+    } else {
+        p.rect_stroke(bx, CornerRadius::same(5), Stroke::new(1.5_f32, MUTED), StrokeKind::Inside);
+    }
+    p.text(
+        rect.left_center() + Vec2::new(50.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(16.0),
+        fg,
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small filled triangle: pointing right when closed, down when open.
+fn chevron(p: &egui::Painter, c: Pos2, open: bool, color: Color32) {
+    let pts = if open {
+        vec![c + Vec2::new(-5.0, -3.0), c + Vec2::new(5.0, -3.0), c + Vec2::new(0.0, 3.5)]
+    } else {
+        vec![c + Vec2::new(-3.0, -5.0), c + Vec2::new(3.5, 0.0), c + Vec2::new(-3.0, 5.0)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max - 1).collect();
+        out.push('…');
+        out
+    }
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
     visuals.panel_fill = PANEL;
-    visuals.window_fill = BG;
+    visuals.window_fill = CARD;
     visuals.faint_bg_color = CARD;
-    visuals.extreme_bg_color = BG;
+    visuals.extreme_bg_color = WELL;
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = Color32::from_rgb(32, 64, 88);
+    visuals.hyperlink_color = ICE;
+    visuals.selection.bg_fill = Color32::from_rgb(70, 64, 10);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ICE);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
     visuals.widgets.inactive.bg_fill = CARD;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 48, 64);
-    visuals.widgets.active.bg_fill = ICE;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.0_f32, LINE);
+    visuals.widgets.inactive.weak_bg_fill = CARD;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, EDGE);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 41, 50);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(36, 41, 50);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(46, 52, 62);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(46, 52, 62);
     visuals.window_corner_radius = 12.into();
     visuals.menu_corner_radius = 10.into();
     ctx.set_visuals(visuals);
@@ -1108,14 +1943,10 @@ pub(crate) fn apply_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(14.0, 8.0);
-    style.text_styles.insert(
-        TextStyle::Heading,
-        FontId::new(22.0, FontFamily::Proportional),
-    );
-    style.text_styles.insert(
-        TextStyle::Body,
-        FontId::new(15.0, FontFamily::Proportional),
-    );
+    style.spacing.interact_size.y = 32.0;
+    style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional));
+    style.text_styles.insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
+    style.text_styles.insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
     ctx.set_style(style);
 }
 
@@ -1145,3 +1976,24 @@ pub fn hide_own_console() {
 
 #[cfg(not(windows))]
 pub fn hide_own_console() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_detail_drops_formulas() {
+        assert_eq!(
+            plain_detail("1 reboot(s) (2 sessions) (expr: reboots == 0 && max_gap_s <= 5.0)"),
+            "1 reboot(s) (2 sessions)"
+        );
+        assert_eq!(plain_detail("Comms disables last=1 (need == 0)"), "Comms disables last=1");
+    }
+
+    #[test]
+    fn when_text_names_the_phase_once() {
+        let clock = MatchClock { length_s: 160.0, auto_s: Some(20.0) };
+        assert_eq!(when_text(&clock, &[[4.0, 4.5], [45.0, 46.0], [70.0, 71.0]]), "Auto 0:04, Teleop 0:45, 1:10");
+        assert_eq!(when_text(&clock, &[[133.5, 141.5]]), "Teleop 2:14 for 8 s");
+    }
+}

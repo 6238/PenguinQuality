@@ -18,7 +18,7 @@ use crate::wiring::{
     self, BusKind, BusView, DeviceState, DeviceView, Diagnosis, Layout, LiveWiring, LIVE_PREFIX,
 };
 
-const PURPLE: Color32 = Color32::from_rgb(168, 120, 232);
+const PURPLE: Color32 = Color32::from_rgb(180, 140, 255);
 const GREY: Color32 = Color32::from_rgb(78, 88, 102);
 
 const NODE_W: f32 = 112.0;
@@ -311,24 +311,35 @@ fn summary_line(ui: &mut Ui, d: &Diagnosis) {
     ui.label(RichText::new(d.summary()).color(color).size(15.0).strong());
 }
 
-/// "Check first" lines, worst first as the diagnosis ordered them.
+/// What the logs show, worst first as the diagnosis ordered them. Facts only, no guessed cause.
 pub fn findings(ui: &mut Ui, d: &Diagnosis) {
-    for f in &d.findings {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("▶").color(RED).size(12.0));
-            ui.label(RichText::new(&f.text).color(TEXT).size(14.0));
-        });
+    if d.findings.is_empty() {
+        return;
     }
+    Frame::NONE
+        .fill(Color32::from_rgb(34, 15, 17))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(14, 10))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(92, 34, 38)))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for f in &d.findings {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("•").color(RED).size(14.0));
+                    ui.label(RichText::new(&f.text).color(TEXT).size(14.0));
+                });
+            }
+        });
 }
 
 pub fn legend(ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
         for (color, label) in [
-            (GREEN, "connected"),
-            (RED, "dropped / missing"),
-            (AMBER, "flaky"),
-            (PURPLE, "rebooted (power)"),
-            (GREY, "not monitored"),
+            (GREEN, "Connected"),
+            (RED, "Dropped"),
+            (AMBER, "Flickering"),
+            (PURPLE, "Rebooted"),
+            (GREY, "Not watched"),
         ] {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().rect_filled(rect, 2.0, color);
@@ -524,7 +535,7 @@ pub fn bus_map(ui: &mut Ui, bus: &BusView, context: &str) {
             painter.text(
                 mid + Vec2::new(0.0, -12.0),
                 Align2::CENTER_BOTTOM,
-                "check this wire",
+                "dropped from here on",
                 FontId::proportional(11.0),
                 RED,
             );
@@ -573,7 +584,7 @@ pub fn bus_map(ui: &mut Ui, bus: &BusView, context: &str) {
     );
     ui.interact(hub, ui.id().with(("hub", context, &bus.name)), Sense::hover())
         .on_hover_text(if bus.hub_down {
-            "Every device on this bus dropped at once: check the controller link, its power, and the terminator."
+            "Every device on this bus dropped at the same moment."
         } else {
             "Bus controller. The chain starts here."
         });
