@@ -162,9 +162,11 @@ impl WiringSim {
             }
         });
         ui.label(
-            RichText::new("In Penguin Quality open the Wiring tab, pick Live, and click Connect. Click a device to unplug it. Right-click for a loose connector (flicker), a cut wire, or a reboot.")
-                .color(MUTED)
-                .size(12.0),
+            RichText::new(
+                "Click a device to unplug it. Right-click for flicker, cut wire, or reboot.",
+            )
+            .color(MUTED)
+            .size(12.0),
         );
         ui.add_space(6.0);
         let Some(layout) = self.layout.clone() else {

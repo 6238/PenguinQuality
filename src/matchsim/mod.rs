@@ -1273,11 +1273,6 @@ impl SimApp {
                     .size(16.0)
                     .strong(),
             );
-            ui.label(
-                RichText::new("Runs with its own Library, settings, and Silences, pointed at this simulator. Your real Library and Google Drive are never touched.")
-                    .color(MUTED)
-                    .size(12.0),
-            );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if self.pq.is_none() {

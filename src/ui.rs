@@ -1150,24 +1150,34 @@ fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 dot(ui, ICE, 6.0, true);
-                ui.label(RichText::new("Match in progress").color(Color32::from_rgb(255, 246, 184)).size(14.0).strong());
+                ui.label(
+                    RichText::new("Match in progress")
+                        .color(Color32::from_rgb(255, 246, 184))
+                        .size(14.0)
+                        .strong(),
+                );
             });
             ui.add_space(6.0);
             ui.label(RichText::new("In a Match").color(TEXT).size(36.0).strong());
-            ui.label(
-                RichText::new("Postmatch loads on its own when the Match ends and the robot's logs are copied.")
-                    .color(MUTED)
-                    .size(15.0),
-            );
         });
     } else if live.phase == "Waiting for robot" {
         card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Can't reach the robot").color(AMBER).size(14.0).strong());
-            ui.add_space(6.0);
-            ui.label(RichText::new("No logs from that Match yet").color(TEXT).size(32.0).strong());
             ui.label(
-                RichText::new("Plug in the tether or turn on the radio. Penguin Quality copies the logs as soon as it can reach the robot.")
+                RichText::new("Can't reach the robot")
+                    .color(AMBER)
+                    .size(14.0)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No logs from that Match yet")
+                    .color(TEXT)
+                    .size(32.0)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new("Plug in the tether or turn on the radio.")
                     .color(Color32::from_rgb(232, 211, 184))
                     .size(15.0),
             );
@@ -1179,16 +1189,20 @@ fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
                 ui.add(egui::Spinner::new().size(40.0).color(ICE));
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("The Match ended").color(Color32::from_rgb(207, 198, 128)).size(14.0).strong());
-                    ui.label(RichText::new("Loading the Match…").color(TEXT).size(32.0).strong());
+                    ui.label(
+                        RichText::new("The Match ended")
+                            .color(Color32::from_rgb(207, 198, 128))
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Loading the Match…")
+                            .color(TEXT)
+                            .size(32.0)
+                            .strong(),
+                    );
                 });
             });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Copying the robot's logs and checking Rules. The last Match stays hidden so nobody acts on an old result.")
-                    .color(MUTED)
-                    .size(15.0),
-            );
         });
     }
 }
@@ -1210,12 +1224,11 @@ fn nothing_loaded(ui: &mut Ui, live: &LiveStatus) {
     }
     card(CARD, LINE).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("No Match in the last 15 minutes").color(TEXT).size(24.0).strong());
-        ui.add_space(4.0);
         ui.label(
-            RichText::new("A Match shows up here on its own when it ends. To look at an older one, pick it from Recent Matches.")
-                .color(MUTED)
-                .size(15.0),
+            RichText::new("No Match in the last 15 minutes")
+                .color(TEXT)
+                .size(24.0)
+                .strong(),
         );
     });
 }
@@ -1266,15 +1279,28 @@ fn verdict_card(
         );
         match report {
             Some(r) => {
-                ui.label(RichText::new(problems_text(r.failures.len())).color(TEXT).size(19.0).strong());
+                ui.label(
+                    RichText::new(problems_text(r.failures.len()))
+                        .color(TEXT)
+                        .size(19.0)
+                        .strong(),
+                );
                 if let Some(t) = session.ended_unix {
-                    let what = if r.kind == "prematch" { "Ran" } else { "Match ended" };
-                    ui.label(RichText::new(format!("{what} {}", ago(t))).color(sub_color).size(14.0));
+                    let what = if r.kind == "prematch" {
+                        "Ran"
+                    } else {
+                        "Match ended"
+                    };
+                    ui.label(
+                        RichText::new(format!("{what} {}", ago(t)))
+                            .color(sub_color)
+                            .size(14.0),
+                    );
                 }
             }
             None => {
                 let why = if !has_deploy {
-                    "Penguin Quality needs the robot's Rules (Deploy Directory) to write the first Report."
+                    "No Rules yet (Deploy Directory)."
                 } else {
                     "No Prematch Utility Mode and no FMS Match in this folder."
                 };
@@ -1410,7 +1436,7 @@ fn report_body(
         card(GREEN_BG, GREEN_EDGE).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
-                RichText::new("No problems. Nothing to fix before the next Match.")
+                RichText::new("No problems.")
                     .color(GREEN)
                     .size(17.0)
                     .strong(),
@@ -1995,7 +2021,7 @@ fn silence_row(
     let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(1);
     ui.horizontal(|ui| {
         if secondary(ui, "Silence")
-            .on_hover_text("This problem won't make the Verdict FAIL for the next N Matches. Use it when the pit already knows and is choosing not to fix it yet.")
+            .on_hover_text("Don't count this problem for the next N Matches.")
             .clicked()
         {
             action.silence = Some((rule_id.to_string(), title.to_string(), n));
@@ -2009,7 +2035,11 @@ fn silence_row(
                     ui.selectable_value(&mut n, choice, choice.to_string());
                 }
             });
-        ui.label(RichText::new(if n == 1 { "Match" } else { "Matches" }).color(MUTED).size(14.0));
+        ui.label(
+            RichText::new(if n == 1 { "Match" } else { "Matches" })
+                .color(MUTED)
+                .size(14.0),
+        );
     });
     ui.data_mut(|d| d.insert_temp(id, n));
 }
@@ -2070,7 +2100,7 @@ fn silences_card(
                 s.title.clone(),
                 None,
                 matches_left_text(s.remaining()),
-                "Silenced after this Match, so it starts counting from the next one.".to_string(),
+                "Starts counting next Match.".to_string(),
             ));
         }
         for (i, (rule_id, title, failed, left, detail)) in rows.iter().enumerate() {
@@ -2186,11 +2216,7 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 ui.add_space(4.0);
                 let secs = utility_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
                 ui.label(RichText::new(mmss(secs)).color(TEXT).size(64.0).strong());
-                ui.label(
-                    RichText::new("Keep hands clear. The check starts as soon as it finishes.")
-                        .color(MUTED)
-                        .size(15.0),
-                );
+                ui.label(RichText::new("Keep hands clear.").color(MUTED).size(15.0));
             });
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         } else if let Some(mode) = &live.analyzing_utility_mode {
@@ -2209,12 +2235,6 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                         ui.label(RichText::new("Checking…").color(TEXT).size(36.0).strong());
                     });
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("Copying logs from the robot and checking Rules. PASS or FAIL goes to the robot LEDs when it's done. The last result stays hidden until then.")
-                        .color(MUTED)
-                        .size(15.0),
-                );
             });
         } else if let Some(note) = &live.prematch_note {
             card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
@@ -2227,14 +2247,6 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 );
                 ui.add_space(4.0);
                 ui.label(RichText::new(note).color(TEXT).size(15.0));
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Run it again once that's fixed. This screen takes over on its own.",
-                    )
-                    .color(MUTED)
-                    .size(14.0),
-                );
             });
         } else if let Some(session) = &app.prematch_session {
             let report = session
@@ -2249,10 +2261,15 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
         } else {
             card(CARD, LINE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Run a Utility Mode").color(TEXT).size(30.0).strong());
+                ui.label(
+                    RichText::new("Run a Utility Mode")
+                        .color(TEXT)
+                        .size(30.0)
+                        .strong(),
+                );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Pick it in Utility Mode on the Driver Station and enable. This screen takes over on its own, and PASS or FAIL goes to the robot LEDs.")
+                    RichText::new("Pick it in Utility Mode on the Driver Station and enable.")
                         .color(MUTED)
                         .size(15.0),
                 );
@@ -2268,7 +2285,12 @@ fn checklist_card(ui: &mut Ui, app: &mut App) {
     card(CARD, LINE).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Match Checklist").color(TEXT).size(19.0).strong());
+            ui.label(
+                RichText::new("Match Checklist")
+                    .color(TEXT)
+                    .size(19.0)
+                    .strong(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut app.checklist_match_input)
@@ -2285,12 +2307,16 @@ fn checklist_card(ui: &mut Ui, app: &mut App) {
         ui.add_space(10.0);
 
         let Some(cfg) = &app.checklist_cfg else {
-            ui.label(RichText::new("No checklist.yaml in the Deploy Directory.").color(DIM).size(14.0));
+            ui.label(
+                RichText::new("No checklist.yaml in the Deploy Directory.")
+                    .color(DIM)
+                    .size(14.0),
+            );
             return;
         };
         let Some((folder, state)) = &mut app.checklist_state else {
             ui.label(
-                RichText::new("Shop day: no Match coming up. Type the next Match above to start its checklist.")
+                RichText::new("Shop day. Type the next Match above to start its checklist.")
                     .color(MUTED)
                     .size(14.0),
             );
@@ -2303,9 +2329,17 @@ fn checklist_card(ui: &mut Ui, app: &mut App) {
             let w = ui.available_width() - 60.0;
             let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
             ui.painter().rect_filled(bar, 4.0, LINE);
-            let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * done as f32 / total as f32, 8.0));
+            let fill = Rect::from_min_size(
+                bar.min,
+                Vec2::new(bar.width() * done as f32 / total as f32, 8.0),
+            );
             ui.painter().rect_filled(fill, 4.0, GREEN);
-            ui.label(RichText::new(format!("{done} of {}", cfg.items.len())).color(MUTED).size(14.0).strong());
+            ui.label(
+                RichText::new(format!("{done} of {}", cfg.items.len()))
+                    .color(MUTED)
+                    .size(14.0)
+                    .strong(),
+            );
         });
         ui.add_space(10.0);
 
@@ -2327,7 +2361,10 @@ fn checklist_card(ui: &mut Ui, app: &mut App) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.link(RichText::new("Shop day").color(MUTED).size(13.0)).clicked() {
+                if ui
+                    .link(RichText::new("Shop day").color(MUTED).size(13.0))
+                    .clicked()
+                {
                     app.checklist_match_input.clear();
                     app.reload_checklist();
                 }

@@ -204,7 +204,7 @@ pub fn tab(
                     let msg = if st.connected {
                         format!("Connected, but nothing under {LIVE_PREFIX} yet. The robot needs the publisher in docs/wiring.md.")
                     } else {
-                        "Connect to the robot to watch devices live. Dropout counts start when you connect.".to_string()
+                        "Connect to the robot to watch devices live.".to_string()
                     };
                     drop(st);
                     note(ui, &msg);
@@ -244,7 +244,7 @@ pub fn tab(
                 None => {
                     note(
                         ui,
-                        "No Report with a Wiring Map loaded. Showing the layout from the Names File. Add a check: wiring Rule to the Rules File to map each Match.",
+                        "Layout from the Names File. Add a check: wiring Rule to map each Match.",
                     );
                     (wiring::diagnose(&layout, &wiring::NoSource), "layout")
                 }
