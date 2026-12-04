@@ -118,6 +118,9 @@ struct App {
     wiring: WiringTab,
     silences: Vec<Silence>,
     recent: RecentScan,
+    /// The live status `refresh` built the sessions from. Screens draw from this, never from a
+    /// fresher read, so "done loading" and the new result always appear in the same frame.
+    shown: LiveStatus,
     logo: egui::TextureHandle,
 }
 
@@ -240,6 +243,7 @@ impl App {
             wiring: WiringTab::new(),
             silences: Vec::new(),
             recent: RecentScan::new(),
+            shown: LiveStatus::default(),
             logo,
         };
         app.refresh();
@@ -248,6 +252,21 @@ impl App {
 
     fn live(&self) -> LiveStatus {
         self.live.lock().map(|st| st.clone()).unwrap_or_default()
+    }
+
+    /// Did Sync move on since the last `refresh` (new Report, Match or Utility Mode state)?
+    fn live_moved(&self) -> bool {
+        let Ok(st) = self.live.lock() else {
+            return false;
+        };
+        let a = &self.shown;
+        st.report_seq != a.report_seq
+            || st.match_pending != a.match_pending
+            || st.active_utility_mode != a.active_utility_mode
+            || st.analyzing_utility_mode != a.analyzing_utility_mode
+            || st.phase != a.phase
+            || st.prematch_note != a.prematch_note
+            || st.postmatch_note != a.postmatch_note
     }
 
     fn start_sync(&mut self) {
@@ -346,6 +365,7 @@ impl App {
 
     fn refresh(&mut self) {
         let live = self.live();
+        self.shown = live.clone();
 
         // A Utility Mode started on the robot: Prematch takes over, and its timer starts.
         if live.active_utility_mode.is_some() && live.active_utility_mode != self.last_seen_utility
@@ -558,7 +578,7 @@ impl eframe::App for App {
         if !self.sync_started {
             self.start_sync();
         }
-        if self.last_scan.elapsed() > Duration::from_millis(600) {
+        if self.last_scan.elapsed() > Duration::from_millis(600) || self.live_moved() {
             self.refresh();
         }
         ctx.request_repaint_after(Duration::from_millis(300));
@@ -604,7 +624,7 @@ impl eframe::App for App {
 // --- header and footer ------------------------------------------------------------------------
 
 fn header(ui: &mut Ui, app: &mut App) {
-    let live = app.live();
+    let live = app.shown.clone();
     let wiring_bad = app
         .postmatch_session
         .as_ref()
@@ -1089,7 +1109,7 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
         ui.label(RichText::new(err).color(AMBER).size(13.0));
         ui.add_space(8.0);
     }
-    let live = app.live();
+    let live = app.shown.clone();
     let pending =
         live.match_pending && app.picked.is_none() && app.settings.opened_folder.is_none();
     let mut action = BodyAction::default();
@@ -2132,7 +2152,7 @@ fn silences_card(
 // --- Prematch -------------------------------------------------------------------------------
 
 fn prematch_view(ui: &mut Ui, app: &mut App) {
-    let live = app.live();
+    let live = app.shown.clone();
     let mut action = BodyAction::default();
     let side_w = 420.0;
     let utility_elapsed = app.utility_started.map(|t| t.elapsed());
