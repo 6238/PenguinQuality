@@ -29,7 +29,6 @@ rules:
     title: Missing Log Sources
     sources:
       - rio
-      - ds
     check: source_gap
     expr: "!missing"
     when: postmatch
