@@ -843,14 +843,13 @@ fn dot(ui: &mut Ui, color: Color32, radius: f32, pulse: bool) -> Rect {
     r
 }
 
+/// A small pill sized to its text. Painted, not a Frame, so the 60 pt header row can't stretch it.
 fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::NONE
-        .fill(bg)
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(9, 3))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(fg).size(12.0).strong());
-        });
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.0), fg);
+    let size = galley.size() + Vec2::new(18.0, 8.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, size.y / 2.0, bg);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, fg);
 }
 
 fn footer(ui: &mut Ui, app: &mut App) {
