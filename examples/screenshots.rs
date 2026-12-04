@@ -1,5 +1,19 @@
-//! Temporary screenshot driver: walks Penguin Quality (and the Match Simulator) through every
-//! view against a fake robot on port 5811, capturing each window. Not committed.
+//! Screenshot driver for design work: walks Penguin Quality (and the Match Simulator) through
+//! every view against a fake robot on NT4 port 5811, capturing each window with
+//! `tools/screenshots/pq-ui.ps1` (UI Automation clicks + PrintWindow). Windows only.
+//!
+//! ```powershell
+//! cargo build --release; cargo build --release --example screenshots
+//! .\target\release\examples\screenshots.exe <OUT_DIR> <DEPLOY_DIR> <SEASON> <SCRATCH_SANDBOX> [sim]
+//! ```
+//! - `OUT_DIR` gets `out\NN-view.png` (`out-sim\` with `sim`, which only captures the simulator).
+//! - `DEPLOY_DIR` holds rules.yaml / names.yaml / checklist.yaml: a Names File with `buses:` for
+//!   the Wiring Map, and a `wiring` Rule with `when: postmatch` for wiring Failures.
+//! - `SEASON` is a Day-layout season folder (uses its 2026-04-10 and 2026-04-11 Days).
+//! - `SCRATCH_SANDBOX` is wiped; keep it short, since its path shows in the screenshots.
+//!
+//! It drives the mouse and keyboard; don't touch them while it runs (~10 min).
+//! `tools/screenshots/sheet.ps1 -Dir out -Out sheet.png -From 1 -To 9` makes a contact sheet.
 use penguin_quality::matchsim::corpus::{self, DropDirs, Entry, EntryKind};
 use penguin_quality::matchsim::nt_server::{NtServer, Val};
 use penguin_quality::matchsim::synth;
@@ -191,7 +205,7 @@ fn main() {
     if a.get(5).map(String::as_str) == Some("sim") {
         let base = PathBuf::from(&a[4]);
         let _ = std::fs::remove_dir_all(base.join("SimHome"));
-        let mut ctx = Ctx { ps1: root.join("pq-ui.ps1"), out: root.join("out-sim"), n: 39 };
+        let mut ctx = Ctx { ps1: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/screenshots/pq-ui.ps1"), out: root.join("out-sim"), n: 39 };
         let _ = std::fs::remove_dir_all(&ctx.out);
         std::fs::create_dir_all(&ctx.out).unwrap();
         sim_shots(&mut ctx, &base, &season, &design_deploy);
@@ -234,7 +248,7 @@ fn main() {
     }
     let find = |s: &str| entries.iter().find(|e| e.label.starts_with(s)).cloned().unwrap();
 
-    let mut ctx = Ctx { ps1: root.join("pq-ui.ps1"), out: out.clone(), n: 0 };
+    let mut ctx = Ctx { ps1: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/screenshots/pq-ui.ps1"), out: out.clone(), n: 0 };
     let nt = NtServer::start(PORT);
     nt.set_online(false);
     fms(&nt, false, false);
