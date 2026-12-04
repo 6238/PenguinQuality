@@ -20,7 +20,7 @@ section that lists each bus's devices **in the order the wire runs**:
 ```yaml
 buses:
   - name: canivore          # any name; live topics use it
-    kind: canivore          # canivore | rio
+    kind: canivore          # systemcore | canivore | rio
     # hoot: 84833E27        # optional: part of this bus's hoot file name (CANivore serial)
     # status: /CANivore     # optional: logged CANBus.getStatus() prefix for bus counters
     # terminated: true      # default true
@@ -48,6 +48,11 @@ devices:
 | `pdh`   | PDH channel. Shown on the map and in power findings. |
 | `group` | What this device shares with others: a harness through a pivot, a breaker, a pass-through. Named when devices in it fail together. |
 | `fields`| Existing field. The first one is used as a "connected" signal when a bus has no hoot log or the device isn't a Phoenix device. |
+
+With no `buses:` section, the map draws one bus per `bus:` value, with the
+devices that have `can:` in the order `devices:` lists them. That order isn't
+a checked wire order, so the map doesn't name a wire for a dropout there. Add
+`buses:` when you know the real order.
 
 **Chain order matters.** "Check this wire" is only right if the chain is in
 the order the wires actually run.
@@ -89,7 +94,7 @@ The same devices failing the same way again is one finding, with a count.
   # expr: "value <= 1"    # optional CEL: value = devices with problems, ok = no findings
 ```
 
-Skips when the Names File has no `buses:`, or when owlet can't convert the
+Skips when no device in the Names File has `can:` and `bus:`, or when owlet can't convert the
 hoot logs. A bus with no data (no hoot, no `fields`) is a Failure: the Rule
 needed that signal.
 

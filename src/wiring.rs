@@ -46,6 +46,9 @@ pub struct Bus {
     /// Signal prefix for bus counters (OffCount, TxFullCount, ...).
     pub status: Option<String>,
     pub terminated: bool,
+    /// False when the chain came from the `devices:` list rather than a `buses:` chain:
+    /// the drawn order is the file's, not a checked wire order.
+    pub ordered: bool,
     /// Devices in physical wire order, from the controller to the terminator.
     pub chain: Vec<Device>,
 }
@@ -55,6 +58,31 @@ pub struct Bus {
 pub enum BusKind {
     Rio,
     Canivore,
+    /// A SystemCore CAN port (`can_s0`, `can_s1`, ...).
+    Systemcore,
+}
+
+impl BusKind {
+    /// What the pit crew calls the bus controller.
+    pub fn label(self) -> &'static str {
+        match self {
+            BusKind::Canivore => "CANivore",
+            BusKind::Rio => "roboRIO",
+            BusKind::Systemcore => "SystemCore",
+        }
+    }
+
+    /// A sensible kind for a bus named only in `devices:`.
+    pub fn guess(bus_name: &str) -> Self {
+        let n = bus_name.to_ascii_lowercase();
+        if n.starts_with("can_s") || n.contains("systemcore") {
+            BusKind::Systemcore
+        } else if n == "rio" || n.contains("roborio") {
+            BusKind::Rio
+        } else {
+            BusKind::Canivore
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +187,7 @@ pub struct DeviceSpec<'a> {
 impl Layout {
     pub fn build(buses: &[BusSpec], devices: &[DeviceSpec<'_>]) -> Result<Option<Layout>, String> {
         if buses.is_empty() {
-            return Ok(None);
+            return Ok(Self::from_devices(devices));
         }
         let mut names = BTreeSet::new();
         let mut out = Vec::new();
@@ -216,10 +244,49 @@ impl Layout {
                 hoot: spec.hoot.clone(),
                 status: spec.status.clone(),
                 terminated: spec.terminated,
+                ordered: true,
                 chain,
             });
         }
         Ok(Some(Layout { buses: out }))
+    }
+
+    /// No `buses:` section: one bus per `bus:` value, devices in the order `devices:` lists them.
+    /// That order isn't known to be the wire order, so the buses are marked unordered.
+    fn from_devices(devices: &[DeviceSpec<'_>]) -> Option<Layout> {
+        let mut out: Vec<Bus> = Vec::new();
+        let mut keys = BTreeSet::new();
+        for d in devices {
+            let (Some(id), Some(bus)) = (d.can, d.bus) else { continue };
+            let device = Device {
+                id,
+                kind: d.kind.unwrap_or_default(),
+                name: d.name.to_string(),
+                pdh: d.pdh,
+                group: d.group.map(str::to_string),
+                signal: d.fields.first().cloned(),
+            };
+            if !keys.insert((bus.to_ascii_lowercase(), device.key())) {
+                continue;
+            }
+            let i = match out.iter().position(|b| b.name.eq_ignore_ascii_case(bus)) {
+                Some(i) => i,
+                None => {
+                    out.push(Bus {
+                        name: bus.to_string(),
+                        kind: BusKind::guess(bus),
+                        hoot: None,
+                        status: None,
+                        terminated: true,
+                        ordered: false,
+                        chain: Vec::new(),
+                    });
+                    out.len() - 1
+                }
+            };
+            out[i].chain.push(device);
+        }
+        (!out.is_empty()).then_some(Layout { buses: out })
     }
 
     /// AdvantageKit signals the wiring check reads: device `fields` and bus counters.
@@ -241,7 +308,7 @@ fn status_prefix(bus: &Bus) -> Option<String> {
     match (&bus.status, bus.kind) {
         (Some(p), _) => Some(p.trim_end_matches('/').to_string()),
         (None, BusKind::Rio) => Some(RIO_STATUS_PREFIX.to_string()),
-        (None, BusKind::Canivore) => None,
+        (None, BusKind::Canivore | BusKind::Systemcore) => None,
     }
 }
 
@@ -426,6 +493,9 @@ pub struct BusView {
     pub name: String,
     pub kind: BusKind,
     pub terminated: bool,
+    /// Order drawn is from the Names File's `devices:` list, not a checked wire order.
+    #[serde(default = "yes")]
+    pub ordered: bool,
     pub devices: Vec<DeviceView>,
     /// Every monitored device dropped at once: the bus link itself is suspect.
     #[serde(default)]
@@ -557,6 +627,7 @@ pub fn diagnose(layout: &Layout, source: &dyn WiringSource) -> Diagnosis {
             name: bus.name.clone(),
             kind: bus.kind,
             terminated: bus.terminated,
+            ordered: bus.ordered,
             devices: views,
             hub_down: false,
             marked_wire: None,
@@ -777,6 +848,7 @@ fn controller(kind: BusKind) -> &'static str {
     match kind {
         BusKind::Canivore => "the CANivore",
         BusKind::Rio => "the roboRIO",
+        BusKind::Systemcore => "the SystemCore",
     }
 }
 
@@ -811,7 +883,13 @@ fn classify(
     let contiguous = positions.windows(2).all(|w| w[1] == w[0] + 1);
     let went = when
         .as_ref()
-        .map(|w| format!("dropped together at {w}"))
+        .map(|w| {
+            if hit.len() == 1 {
+                format!("dropped at {w}")
+            } else {
+                format!("dropped together at {w}")
+            }
+        })
         .unwrap_or_else(|| "never showed up in the log".to_string());
 
     if monitored.len() >= 2 && hit.len() == monitored.len() {
@@ -826,7 +904,7 @@ fn classify(
         };
     }
 
-    if hit.len() == 1 {
+    if hit.len() == 1 && bus.ordered {
         let device = &bus.chain[hit[0]];
         return Finding {
             kind: FindingKind::Device {
@@ -847,7 +925,7 @@ fn classify(
     }
 
     let reaches_end = positions.last() == Some(&(monitored.len() - 1));
-    if contiguous && reaches_end {
+    if bus.ordered && contiguous && reaches_end {
         let first = hit[0];
         buses[b].marked_wire = Some(first);
         let from = if first == 0 {
@@ -1249,6 +1327,11 @@ fn hoot_matches(bus: &Bus, hoot: &HootScan) -> bool {
     match bus.kind {
         BusKind::Rio => is_rio,
         BusKind::Canivore => !is_rio,
+        // SystemCore names each port in the hoot (`can_s0`); its combined hoot matched above.
+        BusKind::Systemcore => {
+            let name = bus.name.to_ascii_lowercase();
+            hoot.file.to_ascii_lowercase().contains(&name) || hoot.bus.to_ascii_lowercase().contains(&name)
+        }
     }
 }
 
@@ -1435,6 +1518,7 @@ impl WiringSource for LogEvidence<'_> {
             (Some(p), _) => format!("no hoot log matching '{p}'"),
             (None, BusKind::Rio) => "no rio hoot log".to_string(),
             (None, BusKind::Canivore) => "no CANivore hoot log".to_string(),
+            (None, BusKind::Systemcore) => format!("no SystemCore hoot log for {}", bus.name),
         };
         format!(
             "No data for bus {}: {hint} next to this Match. Check that Sync copied it, or set `hoot:` on the bus in the Names File.",
@@ -1693,6 +1777,47 @@ mod tests {
             FindingKind::WireBreak { bus: 0, wire: 3 }
         );
         assert!(d.findings[0].text.contains("D (4) through the end of canivore"));
+    }
+
+    #[test]
+    fn no_buses_section_draws_buses_from_devices_in_file_order() {
+        let none: &[String] = &[];
+        let d = |name: &'static str, can: Option<u32>, bus: Option<&'static str>| DeviceSpec {
+            name,
+            can,
+            bus,
+            kind: None,
+            pdh: None,
+            group: None,
+            fields: none,
+        };
+        let devices = [
+            d("Front", Some(10), Some("can_s0")),
+            d("Roller", Some(59), Some("can_s1")),
+            d("Camera", None, None),
+            d("Back", Some(11), Some("can_s0")),
+            d("Shooter", Some(12), Some("can_s0")),
+        ];
+        let layout = Layout::build(&[], &devices).unwrap().unwrap();
+        assert_eq!(layout.buses.len(), 2);
+        let s0 = &layout.buses[0];
+        assert_eq!(s0.name, "can_s0");
+        assert_eq!(s0.kind, BusKind::Systemcore);
+        assert!(!s0.ordered);
+        let names: Vec<&str> = s0.chain.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Front", "Back", "Shooter"]);
+
+        // The tail dropping says nothing about a wire when the order isn't checked.
+        let src = Fake::default()
+            .with("can_s0", "TalonFX-11", drop_at(50_000, None))
+            .with("can_s0", "TalonFX-12", drop_at(50_100, None));
+        let diag = diagnose(&layout, &src);
+        assert_eq!(diag.buses[0].marked_wire, None);
+        assert!(!diag.buses[0].ordered);
+        assert_eq!(diag.findings[0].kind, FindingKind::Section { bus: 0 });
+        assert!(!diag.findings[0].text.contains("through the end"));
+
+        assert!(Layout::build(&[], &[d("Camera", None, None)]).unwrap().is_none());
     }
 
     #[test]

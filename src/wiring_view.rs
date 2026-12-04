@@ -13,7 +13,7 @@ use eframe::egui::{
 
 use crate::nt::{self, LiveEvent};
 use crate::report::{self, SavedReport};
-use crate::ui::{AMBER, BG, CARD, GREEN, ICE, LINE, MUTED, PANEL, RED, TEXT};
+use crate::ui::{AMBER, BG, CARD, DIM, GREEN, ICE, LINE, MUTED, PANEL, RED, TEXT};
 use crate::wiring::{
     self, BusKind, BusView, DeviceState, DeviceView, Diagnosis, Layout, LiveWiring, LIVE_PREFIX,
 };
@@ -184,7 +184,7 @@ pub fn tab(
         Ok(None) => {
             note(
                 ui,
-                "No Wiring Map yet. Add a buses: section to the Names File in the Deploy Directory, listing each bus's devices in wire order. See docs/wiring.md.",
+                "No Wiring Map yet. No device in the Names File in the Deploy Directory has both can: and bus:. See docs/wiring.md.",
             );
             return;
         }
@@ -253,7 +253,10 @@ pub fn tab(
     };
 
     ui.add_space(6.0);
-    summary_line(ui, &diagnosis);
+    // With nothing watched there's nothing to sum up ("0 of 0 connected" would read as good news).
+    if diagnosis.monitored_devices() > 0 {
+        summary_line(ui, &diagnosis);
+    }
     legend(ui);
     ui.add_space(8.0);
     findings(ui, &diagnosis);
@@ -384,10 +387,7 @@ pub fn status_chips(ui: &mut Ui, bus: &BusView) {
 }
 
 fn controller_label(kind: BusKind) -> &'static str {
-    match kind {
-        BusKind::Canivore => "CANivore",
-        BusKind::Rio => "roboRIO",
-    }
+    kind.label()
 }
 
 fn bus_section(
@@ -422,6 +422,13 @@ fn bus_section(
         .default_open(default_open)
         .show(ui, |ui| {
             status_chips(ui, bus);
+            if !bus.ordered {
+                ui.label(
+                    RichText::new("Order is the devices: list in the Names File, not a checked wire order.")
+                        .color(DIM)
+                        .size(12.0),
+                );
+            }
             let key = format!("{context}/{}", bus.name);
             if bus.hub_down && !expanded.contains(&key) {
                 compact_bus(ui, bus, &key, expanded);
@@ -523,8 +530,10 @@ pub fn bus_map(ui: &mut Ui, bus: &BusView, context: &str) {
             (a.center_bottom(), b.center_top())
         };
         let to_device = bus.devices.get(k);
+        // Without a checked wire order, "everything past here dropped" says nothing about this wire.
         let dead = bus.hub_down
-            || to_device.is_some_and(|d| d.state.is_bad())
+            || bus.ordered
+                && to_device.is_some_and(|d| d.state.is_bad())
                 && bus.devices[k..]
                     .iter()
                     .all(|d| d.state.is_bad() || d.state == DeviceState::NotMonitored);
