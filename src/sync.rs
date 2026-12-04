@@ -41,6 +41,9 @@ pub struct LiveStatus {
     pub analyzing_utility_mode: Option<String>,
     pub last_led: Option<String>,
     pub last_report: Option<(PathBuf, SavedReport)>,
+    /// Bumped every time a Report is written, so two Reports for the same Day, Utility Mode, or
+    /// Match still count as new.
+    pub report_seq: u64,
     /// Why the last Utility Mode produced no Prematch Report, if it didn't.
     pub prematch_note: Option<String>,
     /// A Match is running or just ended and its Postmatch isn't written yet.
@@ -57,6 +60,7 @@ impl Default for LiveStatus {
             analyzing_utility_mode: None,
             last_led: None,
             last_report: None,
+            report_seq: 0,
             prematch_note: None,
             match_pending: false,
             postmatch_note: None,
@@ -694,17 +698,10 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
     }
 }
 
-fn report_key(status: Option<&Arc<Mutex<LiveStatus>>>) -> Option<String> {
+fn report_key(status: Option<&Arc<Mutex<LiveStatus>>>) -> Option<u64> {
     let st = status?.lock().ok()?;
-    let (dir, r) = st.last_report.as_ref()?;
-    Some(format!(
-        "{}|{}|{:?}|{:?}|{:?}",
-        dir.display(),
-        r.kind,
-        r.utility_mode,
-        r.event,
-        r.match_number
-    ))
+    st.last_report.as_ref()?;
+    Some(st.report_seq)
 }
 
 async fn host_reachable(host: &str) -> bool {
@@ -919,6 +916,7 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         if let Some((day_dir, saved)) = newest_report {
             update_status(status, |st| {
                 st.last_report = Some((day_dir.clone(), saved.clone()));
+                st.report_seq += 1;
                 if saved.kind == "postmatch" {
                     st.match_pending = false;
                     st.postmatch_note = None;

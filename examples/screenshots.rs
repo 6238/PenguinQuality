@@ -329,18 +329,11 @@ fn main() {
     ctx.ps(pid, "keys", &["-Text", "Q18"]);
     sleep(1.2);
     ctx.shot(pid, "prematch-checklist-fresh");
-    for label in [
-        "Fresh charged battery installed & strapped",
-        "Bumpers bolted & correct alliance color",
-    ] {
+    for label in ["Correct Bumpers attached", "Fresh Battery Installed"] {
         ctx.click(pid, label);
     }
     ctx.shot(pid, "prematch-checklist-partial");
-    for label in [
-        "Swerve module & wheel fasteners checked",
-        "Camera lenses clean & mounts tight",
-        "Intake, hopper & shooter fasteners checked",
-    ] {
+    for label in ["Intake Bolts tightened", "Check Intake Roller"] {
         ctx.click(pid, label);
     }
     ctx.shot(pid, "prematch-checklist-complete");

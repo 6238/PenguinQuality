@@ -368,13 +368,7 @@ impl App {
         // A brand-new Postmatch from Sync: show it, whatever tab the pit crew was on.
         let live_report = live.last_report.clone();
         if let Some((dir, rep)) = &live_report {
-            let key = format!(
-                "{}|{}|{:?}|{:?}",
-                dir.display(),
-                rep.kind,
-                rep.event,
-                rep.match_number
-            );
+            let key = format!("{}|{}|{}", live.report_seq, dir.display(), rep.kind);
             if self.last_live_report_key.as_deref() != Some(key.as_str()) {
                 self.last_live_report_key = Some(key);
                 if rep.kind == "postmatch" && self.settings.opened_folder.is_none() {
@@ -1722,22 +1716,17 @@ fn merge_spans(spans: &[[f64; 2]]) -> Vec<[f64; 2]> {
     out
 }
 
-/// Thin yellow lines where each guide stretch starts and ends, joined by an underline, so long
-/// stretches don't wash a row out and the row's own marks stay readable.
+/// A faint yellow wash behind the row's own marks wherever the hovered row was happening, so
+/// the row's marks stay readable and short stretches don't sprout stray lines.
 fn draw_guides(p: &egui::Painter, strip: Rect, c: &MatchClock, guides: &[[f64; 2]]) {
-    let edge = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 239, 0, 150));
-    let under = Color32::from_rgba_unmultiplied(255, 239, 0, 200);
+    let wash = Color32::from_rgba_unmultiplied(255, 239, 0, 34);
     for g in guides {
         let (a, b) = (x_at(strip, c, g[0]), x_at(strip, c, g[1]));
-        p.vline(a, strip.y_range(), edge);
-        if b - a >= 3.0 {
-            p.vline(b, strip.y_range(), edge);
-        }
-        let bar = Rect::from_min_max(
-            Pos2::new(a, strip.bottom() - 2.0),
-            Pos2::new(b.max(a + 1.0), strip.bottom()),
+        let band = Rect::from_min_max(
+            Pos2::new(a.max(strip.left()), strip.top()),
+            Pos2::new(b.max(a + 2.0).min(strip.right()), strip.bottom()),
         );
-        p.rect_filled(bar, 0.0, under);
+        p.rect_filled(band, 3.0, wash);
     }
 }
 
