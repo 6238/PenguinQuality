@@ -40,7 +40,7 @@ Copies both apps into `%LOCALAPPDATA%\PenguinQuality\bin` and puts **Penguin Qua
 cargo run --release --bin pq-matchsim
 ```
 
-Pick a folder of past Matches (defaults to the season folder) and a Deploy Directory, click **Launch Penguin Quality**, then **Play next**. Stop the WPILib simulator first; both want port 5810. The sandbox lives in `%LOCALAPPDATA%\PenguinQuality\matchsim` and is cleared each time the simulator starts (**Reset sandbox** clears it mid-run). Back-to-back replays are spaced so logs never overlap; the simulated robot clock can run ahead of the wall clock to do that.
+Pick a folder of past Matches (defaults to the season folder) and a Deploy Directory, click **Launch Penguin Quality**, then **Play next**. Stop the WPILib simulator first; both want port 5810. The sandbox lives in `%LOCALAPPDATA%\PenguinQuality\matchsim` and is cleared each time the simulator starts (**Reset sandbox** clears it mid-run). Back-to-back replays are spaced so logs never overlap; the simulated robot clock can run ahead of the wall clock to do that. The **Wiring** card publishes live CAN status for every device in the Names File, for the Wiring tab's live view: click a device to unplug it, or right-click for a loose connector (flicker), a cut wire, or a reboot; each bus also has a bus-errors switch.
 
 ### CLI
 

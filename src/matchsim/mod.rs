@@ -12,6 +12,7 @@
 pub mod corpus;
 pub mod nt_server;
 pub mod synth;
+pub mod wiring_sim;
 
 use std::collections::HashMap;
 use std::fs;
@@ -295,6 +296,7 @@ struct SimApp {
     /// Last time a normal Penguin Quality was connected. It polls with short connections, so
     /// the warning holds for a while instead of flickering.
     outside_seen: Option<Instant>,
+    wiring: wiring_sim::WiringSim,
 }
 
 impl SimApp {
@@ -343,6 +345,7 @@ impl SimApp {
             prematch_healthy: true,
             warned_outside: false,
             outside_seen: None,
+            wiring: wiring_sim::WiringSim::new(),
         };
         app.robot_clock_end = corpus::robot_logs_end(&app.sandbox.robot_logs());
         app.apply_deploy();
@@ -386,6 +389,7 @@ impl SimApp {
         if let Some(rs) = self.ruleset() {
             self.utility_field = report::ruleset_utility_mode_field(&rs).to_string();
         }
+        self.wiring.load(&self.sandbox.robot_deploy());
     }
 
     fn rescan(&mut self) {
@@ -664,6 +668,7 @@ impl SimApp {
     }
 
     fn tick(&mut self) {
+        self.wiring.publish(&self.nt);
         if let Some(found) = self.scan.result.lock().unwrap().take() {
             self.entries = found;
             self.cursor = 0;
@@ -883,6 +888,8 @@ impl eframe::App for SimApp {
                         self.matches_card(ui);
                         ui.add_space(14.0);
                         self.pq_card(ui);
+                        ui.add_space(14.0);
+                        card(ui, LINE, |ui| self.wiring.ui(ui));
                         ui.add_space(14.0);
                         self.log_card(ui);
                     });
