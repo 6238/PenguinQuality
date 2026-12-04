@@ -28,6 +28,11 @@ pub(crate) const RED: Color32 = Color32::from_rgb(224, 62, 74);
 pub(crate) const GREEN: Color32 = Color32::from_rgb(46, 186, 118);
 pub(crate) const AMBER: Color32 = Color32::from_rgb(214, 164, 72);
 
+/// Direct3D 12 / Vulkan through wgpu, not OpenGL. On a laptop whose screens hang off two GPUs
+/// (AMD iGPU + NVIDIA), an OpenGL window stays bound to the GPU it opened on, and dragging it to
+/// the other GPU's monitor makes every frame a slow cross-adapter copy.
+pub(crate) const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
+
 /// Auto-load a Match on Postmatch only if it ended less than 15 minutes ago.
 const RECENT_MATCH_WINDOW_SECS: i64 = 15 * 60;
 /// Auto-show a Prematch Report from the last 60 minutes.
@@ -52,6 +57,7 @@ pub fn run() -> eframe::Result {
                 "Penguin Quality"
             })
             .with_icon(std::sync::Arc::new(crate::icon::egui_icon(crate::icon::Variant::App))),
+        renderer: crate::ui::RENDERER,
         ..Default::default()
     };
     eframe::run_native(
@@ -81,6 +87,49 @@ struct App {
     themed: bool,
     wiring: WiringTab,
     silences: Vec<Silence>,
+    recent: RecentScan,
+}
+
+/// Finding the recent Match / Prematch reads every Day in the Library (tens of ms). That runs
+/// on a background thread so the window never stalls (it made dragging between screens hitch).
+struct RecentScan {
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    /// (recent Postmatch, recent Prematch)
+    result: Arc<Mutex<(Option<SessionEntry>, Option<SessionEntry>)>>,
+    started: Instant,
+}
+
+impl RecentScan {
+    fn new() -> Self {
+        Self {
+            busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            result: Arc::new(Mutex::new((None, None))),
+            started: Instant::now() - Duration::from_secs(60),
+        }
+    }
+
+    /// Start a scan at most every 2 s; return the latest finished result.
+    fn poll(&mut self, library: &Path) -> (Option<SessionEntry>, Option<SessionEntry>) {
+        use std::sync::atomic::Ordering;
+        if self.started.elapsed() >= Duration::from_secs(2)
+            && !self.busy.swap(true, Ordering::SeqCst)
+        {
+            self.started = Instant::now();
+            let (busy, result, library) =
+                (Arc::clone(&self.busy), Arc::clone(&self.result), library.to_path_buf());
+            std::thread::spawn(move || {
+                let found = (
+                    report::recent_match(&library, RECENT_MATCH_WINDOW_SECS),
+                    report::recent_prematch(&library, RECENT_PREMATCH_WINDOW_SECS),
+                );
+                if let Ok(mut r) = result.lock() {
+                    *r = found;
+                }
+                busy.store(false, Ordering::SeqCst);
+            });
+        }
+        self.result.lock().map(|r| r.clone()).unwrap_or((None, None))
+    }
 }
 
 /// What the pit crew asked for from a Report body.
@@ -119,6 +168,7 @@ impl App {
             themed: true,
             wiring: WiringTab::new(),
             silences: Vec::new(),
+            recent: RecentScan::new(),
         };
         app.refresh();
         app
@@ -247,6 +297,8 @@ impl App {
             }
         }
 
+        let (recent_match, recent_prematch) = self.recent.poll(&self.library);
+
         // Postmatch source: explicitly opened folder, OR a Match that ended < 15 min ago.
         if let Some(path) = self.settings.opened_folder.clone() {
             let already_loaded = self
@@ -257,8 +309,7 @@ impl App {
                 self.postmatch_session = self.load_folder(&path);
             }
         } else {
-            self.postmatch_session =
-                report::recent_match(&self.library, RECENT_MATCH_WINDOW_SECS);
+            self.postmatch_session = recent_match;
         }
 
         // Prematch source: newest Prematch Report from Sync or recent Library Prematch.
@@ -294,8 +345,7 @@ impl App {
                 self.auto_publish_if_new(&day_dir, &rep);
             }
         } else {
-            self.prematch_session =
-                report::recent_prematch(&self.library, RECENT_PREMATCH_WINDOW_SECS);
+            self.prematch_session = recent_prematch;
         }
 
         // Auto-suggest next Match number for Prematch Checklist if a recent Match just ran.

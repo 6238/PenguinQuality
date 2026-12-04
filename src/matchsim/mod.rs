@@ -45,6 +45,7 @@ pub fn run() -> eframe::Result {
             .with_min_inner_size([760.0, 560.0])
             .with_title("PQ Match Simulator")
             .with_icon(Arc::new(crate::icon::egui_icon(crate::icon::Variant::MatchSim))),
+        renderer: crate::ui::RENDERER,
         ..Default::default()
     };
     eframe::run_native(

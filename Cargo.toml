@@ -8,7 +8,7 @@ description = "Pit-crew Prematch and Postmatch checker"
 cel = "0.16"
 chrono = "0.4"
 chrono-tz = "0.10"
-eframe = "0.31"
+eframe = { version = "0.31", features = ["wgpu"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rfd = "0.15"
 rmpv = "1"
