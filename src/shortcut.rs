@@ -59,15 +59,15 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
     };
     let app_ico = bin.join("penguin-quality.ico");
     fs::write(&app_ico, icon::ico_bytes(Variant::App))?;
-    let mut made = vec![(
-        "Penguin Quality".to_string(),
-        create_shortcut(
-            "Penguin Quality",
-            &app_target,
-            &app_ico,
-            "Red/Green Prematch and Postmatch checker",
-        )?,
-    )];
+    let mut made: Vec<(String, PathBuf)> = create_shortcut(
+        "Penguin Quality",
+        &app_target,
+        &app_ico,
+        "Red/Green Prematch and Postmatch checker",
+    )?
+    .into_iter()
+    .map(|lnk| ("Penguin Quality".to_string(), lnk))
+    .collect();
 
     if sim {
         let sim_src = src_dir.join(SIM_EXE);
@@ -82,15 +82,16 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
         let sim_target = if copy { copy_exe(&sim_src, &bin)? } else { sim_src };
         let sim_ico = bin.join("pq-matchsim.ico");
         fs::write(&sim_ico, icon::ico_bytes(Variant::MatchSim))?;
-        made.push((
-            "PQ Match Simulator".to_string(),
+        made.extend(
             create_shortcut(
                 "PQ Match Simulator",
                 &sim_target,
                 &sim_ico,
                 "Fake SystemCore that plays past Matches into Penguin Quality",
-            )?,
-        ));
+            )?
+            .into_iter()
+            .map(|lnk| ("PQ Match Simulator".to_string(), lnk)),
+        );
     }
     Ok(made)
 }
@@ -118,20 +119,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Write `<Desktop>\<name>.lnk` with WScript.Shell. Returns the .lnk path.
-fn create_shortcut(name: &str, target: &Path, icon: &Path, description: &str) -> Result<PathBuf> {
+/// Write `<name>.lnk` on the Desktop and in the Start Menu (so Start search finds it) with
+/// WScript.Shell. Returns the .lnk paths.
+fn create_shortcut(name: &str, target: &Path, icon: &Path, description: &str) -> Result<Vec<PathBuf>> {
     let workdir = target.parent().unwrap_or(Path::new("."));
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
-         $desktop = [Environment]::GetFolderPath('Desktop')\n\
-         $lnk = Join-Path $desktop {name}\n\
-         $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)\n\
-         $s.TargetPath = {target}\n\
-         $s.WorkingDirectory = {workdir}\n\
-         $s.IconLocation = {icon}\n\
-         $s.Description = {desc}\n\
-         $s.Save()\n\
-         Write-Output $lnk\n",
+         $shell = New-Object -ComObject WScript.Shell\n\
+         foreach ($dir in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {{\n\
+           $lnk = Join-Path $dir {name}\n\
+           $s = $shell.CreateShortcut($lnk)\n\
+           $s.TargetPath = {target}\n\
+           $s.WorkingDirectory = {workdir}\n\
+           $s.IconLocation = {icon}\n\
+           $s.Description = {desc}\n\
+           $s.Save()\n\
+           Write-Output $lnk\n\
+         }}\n",
         name = ps_quote(&format!("{name}.lnk")),
         target = ps_quote(&target.display().to_string()),
         workdir = ps_quote(&workdir.display().to_string()),
@@ -149,8 +153,12 @@ fn create_shortcut(name: &str, target: &Path, icon: &Path, description: &str) ->
         )
         .into());
     }
-    let lnk = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok(PathBuf::from(lnk))
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 /// Single-quoted PowerShell literal.

@@ -32,7 +32,7 @@ cargo build --release
 .\target\release\penguin-quality.exe install --sim
 ```
 
-Copies both apps into `%LOCALAPPDATA%\PenguinQuality\bin` and puts **Penguin Quality** and **PQ Match Simulator** shortcuts on the Desktop. Re-run after rebuilding to update the installed copy (close the app first). `--no-copy` points the shortcut at the build instead.
+Copies both apps into `%LOCALAPPDATA%\PenguinQuality\bin` and puts **Penguin Quality** and **PQ Match Simulator** shortcuts on the Desktop and in the Start Menu (so Start search finds them). Re-run after rebuilding to update the installed copy (close the app first). `--no-copy` points the shortcut at the build instead.
 
 ### Match Simulator
 
