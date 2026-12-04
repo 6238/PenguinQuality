@@ -1939,10 +1939,12 @@ pub(crate) fn discover_dir_matches(
                     event: span.event,
                     match_number: span.match_number,
                     pieces: vec![(wpilog.clone(), span.start_us, span.end_us)],
+                    play: 1,
                 });
             }
         }
     }
+    let matches = split_plays(matches, &timeline);
     Ok((timeline, matches))
 }
 
@@ -2174,6 +2176,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
                     event: span.event,
                     match_number: span.match_number,
                     pieces: vec![(wpilog.clone(), span.start_us, span.end_us)],
+                    play: 1,
                 });
             }
         }
@@ -2189,13 +2192,13 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
 
     let mut latest_written: Option<(i64, SavedReport)> = None;
 
-    for found in matches {
+    for found in split_plays(matches, &timeline) {
         let file = report_file_name(
             ReportKind::Postmatch,
             found.event.as_deref(),
             Some(&found.match_number),
             None,
-            None,
+            (found.play > 1).then_some(found.play),
         );
         let dest = day.join(&file);
         if dest.exists() {
@@ -2206,11 +2209,14 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             evaluate_match_pieces(&found, &timeline, &ruleset, &names)?;
         let mut saved = SavedReport::from_eval(ReportKind::Postmatch, &report, None);
         let day_name = day.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let match_key = format!(
+        let mut match_key = format!(
             "{day_name}|{}|{}",
             found.event.as_deref().unwrap_or(""),
             found.match_number
         );
+        if found.play > 1 {
+            match_key.push_str(&format!("#{}", found.play));
+        }
         crate::silence::apply(&mut saved, Some(&match_key), unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
@@ -2317,6 +2323,48 @@ pub(crate) struct FoundMatch {
     pub event: Option<String>,
     pub match_number: String,
     pub pieces: Vec<(PathBuf, u64, u64)>,
+    /// 1 for the first time this Match was played today, 2 for a replay, and so on.
+    pub play: usize,
+}
+
+/// A gap this long between pieces of the same event and Match number means the Match was played
+/// again (a replay, or the simulator), not that the robot rebooted mid-Match.
+const REPLAY_GAP_S: i64 = 120;
+
+/// Split each Match into separate plays by wall-clock time, oldest first, numbering them.
+fn split_plays(matches: Vec<FoundMatch>, timeline: &Timeline) -> Vec<FoundMatch> {
+    let mut out = Vec::new();
+    for found in matches {
+        let mut pieces: Vec<((i64, i64), (PathBuf, u64, u64))> = found
+            .pieces
+            .into_iter()
+            .map(|p| {
+                let (a, b) = report_unix_range(timeline, std::slice::from_ref(&p));
+                ((a, b.unwrap_or(a)), p)
+            })
+            .collect();
+        pieces.sort_by_key(|((a, _), _)| *a);
+        let mut plays: Vec<(i64, Vec<(PathBuf, u64, u64)>)> = Vec::new();
+        for ((a, b), p) in pieces {
+            match plays.last_mut() {
+                // Unknown wall-clock times (0) stay with the play they came with.
+                Some((end, list)) if a == 0 || a - *end <= REPLAY_GAP_S => {
+                    *end = (*end).max(b);
+                    list.push(p);
+                }
+                _ => plays.push((b, vec![p])),
+            }
+        }
+        for (i, (_, pieces)) in plays.into_iter().enumerate() {
+            out.push(FoundMatch {
+                event: found.event.clone(),
+                match_number: found.match_number.clone(),
+                pieces,
+                play: i + 1,
+            });
+        }
+    }
+    out
 }
 
 struct FoundPrematch {

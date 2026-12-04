@@ -301,7 +301,8 @@ impl SimApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::ui::apply_theme(&cc.egui_ctx);
         let sandbox = Sandbox::new();
-        sandbox.ensure();
+        // Every simulator run starts clean: no recent Matches, Reports, or Silences from last time.
+        let fresh = sandbox.reset();
         let mut cfg: SimSettings = fs::read_to_string(sandbox.settings_file())
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
@@ -347,7 +348,10 @@ impl SimApp {
         app.apply_deploy();
         app.publish();
         app.rescan();
-        app.say("Simulator ready. Launch Penguin Quality, then play a Match.");
+        if let Err(e) = fresh {
+            app.say(format!("Could not clear the last run's sandbox: {e}"));
+        }
+        app.say("Simulator ready (sandbox cleared). Launch Penguin Quality, then play a Match.");
         app
     }
 

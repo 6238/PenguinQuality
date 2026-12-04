@@ -40,7 +40,7 @@ Copies both apps into `%LOCALAPPDATA%\PenguinQuality\bin` and puts **Penguin Qua
 cargo run --release --bin pq-matchsim
 ```
 
-Pick a folder of past Matches (defaults to the season folder) and a Deploy Directory, click **Launch Penguin Quality**, then **Play next**. Stop the WPILib simulator first; both want port 5810. The sandbox lives in `%LOCALAPPDATA%\PenguinQuality\matchsim` (**Reset sandbox** clears it). Back-to-back replays are spaced so logs never overlap; the simulated robot clock can run ahead of the wall clock to do that.
+Pick a folder of past Matches (defaults to the season folder) and a Deploy Directory, click **Launch Penguin Quality**, then **Play next**. Stop the WPILib simulator first; both want port 5810. The sandbox lives in `%LOCALAPPDATA%\PenguinQuality\matchsim` and is cleared each time the simulator starts (**Reset sandbox** clears it mid-run). Back-to-back replays are spaced so logs never overlap; the simulated robot clock can run ahead of the wall clock to do that.
 
 ### CLI
 
