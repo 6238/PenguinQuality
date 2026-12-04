@@ -43,9 +43,9 @@ pub fn app_data_dir() -> PathBuf {
     env::temp_dir().join("PenguinQuality")
 }
 
-/// Running with `PENGUIN_QUALITY_HOME` (the Match Simulator's sandbox).
+/// Started by the Match Simulator (`PENGUIN_QUALITY_SANDBOX=1`), so the window says so.
 pub fn is_sandboxed() -> bool {
-    env::var_os("PENGUIN_QUALITY_HOME").is_some_and(|v| !v.is_empty())
+    env::var("PENGUIN_QUALITY_SANDBOX").is_ok_and(|v| v.trim() == "1")
 }
 
 /// Where `penguin-quality install` copies the exe(s). Always the real app data folder.

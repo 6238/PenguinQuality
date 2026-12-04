@@ -62,6 +62,9 @@ struct State {
     topics: BTreeMap<String, Topic>,
     next_id: i64,
     clients: Vec<String>,
+    /// When each client name last connected. Penguin Quality polls with connections that last
+    /// milliseconds, so "connected right now" almost never catches it.
+    seen: HashMap<String, Instant>,
     status: String,
 }
 
@@ -156,6 +159,24 @@ impl NtServer {
         self.state.lock().unwrap().clients.clone()
     }
 
+    /// Client names that connected within `within` (including ones connected now).
+    pub fn recent_clients(&self, within: Duration) -> Vec<String> {
+        let st = self.state.lock().unwrap();
+        let mut out: Vec<String> = st
+            .seen
+            .iter()
+            .filter(|(_, t)| t.elapsed() <= within)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for c in &st.clients {
+            if !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// A string or bool value a client published (e.g. `/PenguinQuality/Verdict`).
     pub fn client_value(&self, name: &str) -> Option<String> {
         let st = self.state.lock().unwrap();
@@ -248,7 +269,11 @@ impl NtServer {
             return;
         };
         let label = client_name.clone();
-        self.state.lock().unwrap().clients.push(label.clone());
+        {
+            let mut st = self.state.lock().unwrap();
+            st.clients.push(label.clone());
+            st.seen.insert(label.clone(), Instant::now());
+        }
 
         let mut updates = self.updates.subscribe();
         let mut online = self.online.subscribe();

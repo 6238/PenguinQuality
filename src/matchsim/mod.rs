@@ -137,6 +137,7 @@ impl Sandbox {
             ("PENGUIN_QUALITY_DS", self.ds().display().to_string()),
             ("PENGUIN_QUALITY_PHOTON_FROM", self.photon().display().to_string()),
             ("PENGUIN_QUALITY_CLOUD", "off".into()),
+            ("PENGUIN_QUALITY_SANDBOX", "1".into()),
         ]
     }
 
@@ -273,6 +274,9 @@ struct SimApp {
     prematch_healthy: bool,
     /// A normal (not sandboxed) Penguin Quality is connected; warned about once.
     warned_outside: bool,
+    /// Last time a normal Penguin Quality was connected. It polls with short connections, so
+    /// the warning holds for a while instead of flickering.
+    outside_seen: Option<Instant>,
 }
 
 impl SimApp {
@@ -319,6 +323,7 @@ impl SimApp {
             manual_mode: "PitCheck".into(),
             prematch_healthy: true,
             warned_outside: false,
+            outside_seen: None,
         };
         app.robot_clock_end = corpus::robot_logs_end(&app.sandbox.robot_logs());
         app.apply_deploy();
@@ -652,6 +657,14 @@ impl SimApp {
             }
             _ => {}
         }
+        if self
+            .nt
+            .recent_clients(Duration::from_secs(5))
+            .iter()
+            .any(|c| c.starts_with("PenguinQuality") && !c.ends_with("-Sandbox"))
+        {
+            self.outside_seen = Some(Instant::now());
+        }
         let outside = self.outside_pq();
         if outside && !self.warned_outside {
             self.say("A normal Penguin Quality (Start menu / Desktop) is connected. It reads your real robot log folder, so simulated Matches won't show in it. Close it and use Launch Penguin Quality.");
@@ -669,10 +682,8 @@ impl SimApp {
 
     /// Some Penguin Quality not started by the simulator is talking to the fake robot.
     fn outside_pq(&self) -> bool {
-        self.nt
-            .clients()
-            .iter()
-            .any(|c| c.starts_with("PenguinQuality") && !c.ends_with("-Sandbox"))
+        self.outside_seen
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
     }
 
     fn pq_exe() -> Option<PathBuf> {
@@ -860,7 +871,8 @@ impl SimApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("PQ Match Simulator").color(AMBER).size(20.0).strong());
             ui.add_space(12.0);
-            let clients = self.nt.clients();
+            // Penguin Quality connects briefly every few seconds; count who's been by lately.
+            let clients = self.nt.recent_clients(Duration::from_secs(10));
             let (nt_text, nt_color) = if !self.nt.online() {
                 ("offline".to_string(), MUTED)
             } else if self.nt.status().starts_with("listening") {
