@@ -30,7 +30,6 @@ rules:
     sources:
       - rio
       - ds
-      - photon
     check: source_gap
     expr: "!missing"
     when: postmatch
