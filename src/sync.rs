@@ -41,6 +41,12 @@ pub struct LiveStatus {
     pub analyzing_utility_mode: Option<String>,
     pub last_led: Option<String>,
     pub last_report: Option<(PathBuf, SavedReport)>,
+    /// Why the last Utility Mode produced no Prematch Report, if it didn't.
+    pub prematch_note: Option<String>,
+    /// A Match is running or just ended and its Postmatch isn't written yet.
+    pub match_pending: bool,
+    /// Why the last Match produced no Postmatch Report, if it didn't.
+    pub postmatch_note: Option<String>,
 }
 
 impl Default for LiveStatus {
@@ -51,6 +57,9 @@ impl Default for LiveStatus {
             analyzing_utility_mode: None,
             last_led: None,
             last_report: None,
+            prematch_note: None,
+            match_pending: false,
+            postmatch_note: None,
         }
     }
 }
@@ -62,7 +71,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let rt = tokio::runtime::Runtime::new()?;
-    if cfg.once || cfg.cli_from || cfg.photon_from.is_some() {
+    if cfg.once || cfg.cli_from || cfg.cli_photon_from {
         rt.block_on(sync_once(&cfg, None))?;
     } else {
         rt.block_on(watch(&cfg, None))?;
@@ -155,6 +164,8 @@ struct SyncConfig {
     photons: Vec<PhotonTarget>,
     photon_logs: String,
     photon_from: Option<PathBuf>,
+    /// `--photon-from` on the command line (one pass). The env var keeps watching.
+    cli_photon_from: bool,
     no_photon: bool,
     cli_photons: Vec<String>,
     ds: PathBuf,
@@ -185,12 +196,15 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
         cli_from: false,
         photons: Vec::new(),
         photon_logs,
-        photon_from: None,
+        photon_from: std::env::var_os("PENGUIN_QUALITY_PHOTON_FROM")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        cli_photon_from: false,
         no_photon: false,
         cli_photons: Vec::new(),
         ds: default_ds_dir(),
         out: default_out_dir(),
-        cloud: Some(default_cloud_dir()),
+        cloud: cloud_enabled().then(default_cloud_dir),
         deploy: None,
         cli_deploy: None,
         dry_run: false,
@@ -240,6 +254,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
                 cfg.photon_from = Some(PathBuf::from(
                     args.get(i).ok_or("--photon-from needs a path")?,
                 ));
+                cfg.cli_photon_from = true;
             }
             "--deploy" => {
                 i += 1;
@@ -351,10 +366,14 @@ pub fn library_dir() -> PathBuf {
 }
 
 fn default_out_dir() -> PathBuf {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base).join("PenguinQuality").join("sessions");
-    }
-    std::env::temp_dir().join("PenguinQuality").join("sessions")
+    settings::app_data_dir().join("sessions")
+}
+
+/// `PENGUIN_QUALITY_CLOUD=off` (or `none`) turns the Cloud mirror off.
+fn cloud_enabled() -> bool {
+    !std::env::var("PENGUIN_QUALITY_CLOUD")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0"))
+        .unwrap_or(false)
 }
 
 pub fn default_cloud_dir() -> PathBuf {
@@ -527,6 +546,8 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
                     update_status(status.as_ref(), |st| {
                         st.phase = "In Match (FMS)".into();
                         st.active_utility_mode = None;
+                        st.match_pending = true;
+                        st.postmatch_note = None;
                     });
                     tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
                     continue;
@@ -554,6 +575,7 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
                         st.phase = format!("Running {mode}");
                         st.active_utility_mode = Some(mode.clone());
                         st.analyzing_utility_mode = None;
+                        st.prematch_note = None;
                     });
                     active_utility = Some(mode);
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -603,7 +625,54 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
 
-        match sync_once(&live_cfg, status.as_ref()).await {
+        let report_before = report_key(status.as_ref());
+        let result = sync_once(&live_cfg, status.as_ref()).await;
+        // Only the app tracks Reports in LiveStatus; the CLI prints each Report itself.
+        if let (Some(mode), Some(_)) = (&ended_utility, status.as_ref()) {
+            let got_prematch = status
+                .as_ref()
+                .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+                .is_some_and(|(_, r)| r.kind == "prematch")
+                && report_key(status.as_ref()) != report_before;
+            let note = if got_prematch {
+                None
+            } else if live_cfg.deploy.is_none() {
+                Some(format!(
+                    "'{mode}' ended, but there's no Deploy Directory yet, so no Rules to judge it with."
+                ))
+            } else {
+                Some(format!(
+                    "'{mode}' ended, but the synced robot logs have no Prematch for it. The robot code has to log the Utility Mode to {utility_field} for Penguin Quality to find it."
+                ))
+            };
+            if let Some(n) = &note {
+                println!("{n}");
+            }
+            update_status(status.as_ref(), |st| st.prematch_note = note);
+        }
+        // The first Sync after a Match settles it: a Postmatch, or a note saying why not.
+        if let Some(st) = status.as_ref().and_then(|s| s.lock().ok()).filter(|st| st.match_pending) {
+            drop(st);
+            let got_postmatch = report_key(status.as_ref()) != report_before
+                && status
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+                    .is_some_and(|(_, r)| r.kind == "postmatch");
+            if got_postmatch || result.is_ok() {
+                let note = (!got_postmatch).then(|| {
+                    if live_cfg.deploy.is_none() {
+                        "The Match ended, but there's no Deploy Directory yet, so no Rules to judge it with.".to_string()
+                    } else {
+                        "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
+                    }
+                });
+                update_status(status.as_ref(), |st| {
+                    st.match_pending = false;
+                    st.postmatch_note = note;
+                });
+            }
+        }
+        match result {
             Ok(copied) if copied > 0 => {
                 println!("idle — watching for new Log Files");
             }
@@ -621,6 +690,12 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
     }
 }
 
+fn report_key(status: Option<&Arc<Mutex<LiveStatus>>>) -> Option<String> {
+    let st = status?.lock().ok()?;
+    let (dir, r) = st.last_report.as_ref()?;
+    Some(format!("{}|{}|{:?}|{:?}|{:?}", dir.display(), r.kind, r.utility_mode, r.event, r.match_number))
+}
+
 async fn host_reachable(host: &str) -> bool {
     tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -633,9 +708,10 @@ async fn host_reachable(host: &str) -> bool {
 }
 
 async fn nt4_reachable(host: &str) -> bool {
+    let (host, port) = nt::split_host_port(host);
     tokio::time::timeout(
         Duration::from_millis(800),
-        tokio::net::TcpStream::connect((host, 5810u16)),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
     )
     .await
     .ok()
@@ -817,6 +893,10 @@ async fn sync_once(
         if let Some((day_dir, saved)) = newest_report {
             update_status(status, |st| {
                 st.last_report = Some((day_dir.clone(), saved.clone()));
+                if saved.kind == "postmatch" {
+                    st.match_pending = false;
+                    st.postmatch_note = None;
+                }
             });
             if rio_ok && nt4_reachable(&cfg.robot).await {
                 let payload = VerdictPayload::from_saved(&saved);
@@ -2122,6 +2202,7 @@ rules:
             photons: vec![],
             photon_logs: PHOTON_LOGS.into(),
             photon_from: Some(photon),
+            cli_photon_from: true,
             no_photon: false,
             cli_photons: vec![],
             ds,

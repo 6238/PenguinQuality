@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use crate::timeline::{self, Timeline, TimelineReport};
+use crate::wiring::{self, Diagnosis};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -21,6 +22,8 @@ pub const POSTMATCH_REPORT: &str = "postmatch.json";
 pub const UTILITY_MODE_FIELD: &str = "/PenguinQuality/UtilityMode";
 pub const REAL_OUTPUTS_UTILITY_MODE_FIELD: &str = "/RealOutputs/PenguinQuality/UtilityMode";
 pub const FMS_ATTACHED_FIELD: &str = "/DriverStation/FMSAttached";
+/// AdvantageKit's autonomous flag, for the auto / teleop split on a Report's time axis.
+pub const AUTONOMOUS_FIELD: &str = "/DriverStation/Autonomous";
 
 /// PowerShell turns `"C:\foo\"` into `C:\foo"` (the `\"` escapes the quote).
 pub fn clean_user_path(raw: &str) -> PathBuf {
@@ -52,6 +55,8 @@ pub fn parse_ruleset(text: &str) -> Result<Ruleset> {
 pub struct Names {
     by_field: HashMap<String, String>,
     devices: Vec<Device>,
+    /// CAN layout from the Names File `buses:` section, for the Wiring Map.
+    pub wiring: Option<wiring::Layout>,
 }
 
 impl Names {
@@ -104,6 +109,8 @@ fn fallback_name(field: &str) -> String {
 struct NamesFile {
     #[serde(default)]
     devices: Vec<Device>,
+    #[serde(default)]
+    buses: Vec<wiring::BusSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +120,12 @@ struct Device {
     bus: Option<String>,
     #[serde(default)]
     fields: Vec<String>,
+    #[serde(rename = "type", default)]
+    kind: Option<wiring::DeviceType>,
+    #[serde(default)]
+    pdh: Option<u32>,
+    #[serde(default)]
+    group: Option<String>,
 }
 
 pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
@@ -133,6 +146,21 @@ pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
     let file: NamesFile =
         serde_yaml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
     let mut names = Names::default();
+    let specs: Vec<wiring::DeviceSpec<'_>> = file
+        .devices
+        .iter()
+        .map(|d| wiring::DeviceSpec {
+            name: &d.name,
+            can: d.can,
+            bus: d.bus.as_deref(),
+            kind: d.kind,
+            pdh: d.pdh,
+            group: d.group.as_deref(),
+            fields: &d.fields,
+        })
+        .collect();
+    names.wiring = wiring::Layout::build(&file.buses, &specs)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     for device in file.devices {
         for field in &device.fields {
             names.by_field.insert(field.clone(), device.name.clone());
@@ -498,6 +526,10 @@ pub struct Rule {
     min_drop_volts: Option<f64>,
     max_current_cv: Option<f64>,
     window_ms: Option<u64>,
+    /// `wiring`: a silence at least this long is a dropout.
+    min_dropout_ms: Option<u64>,
+    /// `wiring`: ignore silences this soon after a hoot log starts (boot).
+    startup_grace_ms: Option<u64>,
 }
 
 impl Rule {
@@ -591,6 +623,7 @@ enum CheckKind {
     PathResistance,
     Reboot,
     SourceGap,
+    Wiring,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1108,6 +1141,7 @@ struct EvalCache {
     path_res: HashMap<PathResKey, (Vec<PathResEntry>, Vec<String>)>,
     source_cov: HashMap<String, timeline::SourceCoverage>,
     reboot: Option<timeline::RebootStats>,
+    hoot_scans: Option<std::result::Result<Vec<wiring::HootScan>, String>>,
 }
 
 struct TimelineEvalCtx<'a> {
@@ -1126,6 +1160,10 @@ pub struct RuleResult {
     pub detail: String,
     pub note: Option<String>,
     pub measured: Vec<(String, f64)>,
+    /// Set by the `wiring` check.
+    pub wiring: Option<Box<Diagnosis>>,
+    /// When a Failure happened, as (start, end) unix seconds. Empty when it can't be placed.
+    pub when_unix: Vec<(f64, f64)>,
 }
 
 #[derive(Debug)]
@@ -1138,9 +1176,51 @@ pub struct Report {
     leftover: usize,
     hoots: Vec<HootFile>,
     pub results: Vec<RuleResult>,
+    /// Enabled time in the window, as unix seconds.
+    pub enabled_unix: Vec<(f64, f64)>,
+    /// Autonomous enabled time in the window, as unix seconds.
+    pub auto_unix: Vec<(f64, f64)>,
 }
 
 impl Report {
+    /// The Report's time axis: second 0 is the first enable.
+    pub fn clock(&self) -> Option<MatchClock> {
+        let start = self.enabled_unix.iter().map(|w| w.0).reduce(f64::min)?;
+        let end = self.enabled_unix.iter().map(|w| w.1).reduce(f64::max)?;
+        if end <= start {
+            return None;
+        }
+        // Autonomous counts only when it opens the Match (a Prematch may not have one).
+        let auto_s = self
+            .auto_unix
+            .iter()
+            .filter(|w| w.0 - start < 2.0)
+            .map(|w| w.1 - start)
+            .reduce(f64::max)
+            .filter(|s| *s > 0.0);
+        Some(MatchClock {
+            length_s: end - start,
+            auto_s,
+        })
+    }
+
+    /// Unix-second spans as `[start, end]` seconds on `clock()`, clipped to it, in order.
+    pub fn clock_spans(&self, spans: &[(f64, f64)]) -> Vec<[f64; 2]> {
+        let (Some(start), Some(clock)) = (
+            self.enabled_unix.iter().map(|w| w.0).reduce(f64::min),
+            self.clock(),
+        ) else {
+            return Vec::new();
+        };
+        let mut out: Vec<[f64; 2]> = spans
+            .iter()
+            .map(|&(a, b)| [(a - start).max(0.0), (b - start).min(clock.length_s)])
+            .filter(|s| s[1] >= s[0] && s[0] <= clock.length_s)
+            .map(|s| [round_tenth(s[0]), round_tenth(s[1])])
+            .collect();
+        out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        out
+    }
     pub fn red(&self) -> bool {
         self.results.iter().any(|r| r.verdict == Verdict::Fail)
     }
@@ -1161,15 +1241,102 @@ pub struct SavedReport {
     pub match_number: Option<String>,
     pub utility_mode: Option<String>,
     pub failures: Vec<SavedFailure>,
+    /// Failures a pit-crew Silence kept from turning this Verdict Red.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub silenced: Vec<SilencedFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_ms: Option<u64>,
+    /// The Wiring Map, when a `wiring` Rule ran. Kept on Green too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiring: Option<Diagnosis>,
+    /// The enabled span the Failure times are measured on. Missing on older Reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<MatchClock>,
+}
+
+/// The time axis of a Report: second 0 is the first enable.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MatchClock {
+    /// First enable to last disable, reboot gaps included.
+    pub length_s: f64,
+    /// How long autonomous ran, when the log says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedFailure {
+    /// The Rule's `id`, so the pit crew can Silence it. Missing on older Reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     pub title: String,
     pub detail: String,
     pub note: Option<String>,
+    /// This Failure came from the `wiring` Rule; its map is `SavedReport::wiring`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wiring: bool,
+    /// When it happened, as `[start, end]` seconds on the Report's `clock`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SilencedFailure {
+    pub rule_id: String,
+    pub title: String,
+    pub detail: String,
+    /// Matches the Silence still covers after this Report.
+    pub matches_left: u32,
+    /// Would this Rule have failed without the Silence? Older Reports only listed failures.
+    #[serde(default = "yes")]
+    pub failed: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn round_tenth(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+const UNIX_MICROS: u64 = 1_000_000_000_000_000;
+
+/// Maps a wpilog's microsecond timestamps onto unix seconds.
+#[derive(Debug, Clone, Copy)]
+struct LogClock {
+    file_start: f64,
+    min_ts: u64,
+}
+
+impl LogClock {
+    fn of(path: &Path, timeline: Option<&Timeline>) -> Self {
+        let min_ts = timeline::wpilog_bounds(path).map(|b| b.0).unwrap_or(0);
+        let file_start = timeline
+            .and_then(|t| t.file_start(path))
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(timeline::parse_stamp)
+            })
+            .unwrap_or(0);
+        Self {
+            file_start: file_start as f64,
+            min_ts,
+        }
+    }
+
+    fn unix(&self, ts: u64) -> f64 {
+        if self.min_ts >= UNIX_MICROS {
+            ts as f64 / 1e6
+        } else {
+            self.file_start + ts.saturating_sub(self.min_ts) as f64 / 1e6
+        }
+    }
+
+    fn spans(&self, spans: &[(u64, u64)]) -> Vec<(f64, f64)> {
+        spans.iter().map(|&(a, b)| (self.unix(a), self.unix(b))).collect()
+    }
 }
 
 impl SavedReport {
@@ -1187,12 +1354,21 @@ impl SavedReport {
                 .failures()
                 .into_iter()
                 .map(|f| SavedFailure {
+                    rule_id: Some(f.rule_id.clone()),
                     title: f.title.clone(),
                     detail: f.detail.clone(),
                     note: f.note.clone(),
+                    wiring: f.wiring.is_some(),
+                    when: report.clock_spans(&f.when_unix),
                 })
                 .collect(),
+            silenced: Vec::new(),
             eval_ms: None,
+            wiring: report
+                .results
+                .iter()
+                .find_map(|r| r.wiring.as_deref().cloned()),
+            clock: report.clock(),
         }
     }
 
@@ -1246,6 +1422,7 @@ fn evaluate_log_filtered(
     wanted.insert(ruleset.header.utility_mode_field().to_string());
     wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
     wanted.insert(FMS_ATTACHED_FIELD.into());
+    wanted.insert(AUTONOMOUS_FIELD.into());
     if let Some(f) = &ruleset.enabled_field {
         wanted.insert(f.clone());
     }
@@ -1263,6 +1440,11 @@ fn evaluate_log_filtered(
         }
         for f in rule.field_names() {
             wanted.insert(f.to_string());
+        }
+        if rule.check == CheckKind::Wiring {
+            if let Some(layout) = &names.wiring {
+                wanted.extend(layout.log_fields());
+            }
         }
         if rule.check == CheckKind::PathResistance {
             wanted.insert("/PowerDistribution/Voltage".into());
@@ -1301,6 +1483,13 @@ fn evaluate_log_filtered(
     let event = last_text(&log, ruleset.header.event.as_deref());
     let match_number = last_text(&log, ruleset.header.match_field());
 
+    let clock = LogClock::of(path, tl_ctx.map(|c| c.timeline));
+    let auto_windows = log
+        .series
+        .get(AUTONOMOUS_FIELD)
+        .map(|s| intersect_intervals(&true_intervals(s), &display_windows))
+        .unwrap_or_default();
+
     let mut cache = EvalCache::default();
     let mut results = Vec::new();
     for rule in &ruleset.rules {
@@ -1309,7 +1498,7 @@ fn evaluate_log_filtered(
                 continue;
             }
         }
-        results.push(eval_rule(
+        let mut result = eval_rule(
             rule,
             ruleset,
             &log,
@@ -1320,7 +1509,12 @@ fn evaluate_log_filtered(
             path,
             tl_ctx,
             &mut cache,
-        ));
+        );
+        if result.verdict == Verdict::Fail {
+            let spans = failure_spans(rule, ruleset, &log, &enabled, range, &utility_windows, &result);
+            result.when_unix = clock.spans(&spans);
+        }
+        results.push(result);
     }
 
     Ok(Report {
@@ -1332,7 +1526,147 @@ fn evaluate_log_filtered(
         leftover: log.leftover,
         hoots: sibling_hoots(path),
         results,
+        enabled_unix: clock.spans(&display_windows),
+        auto_unix: clock.spans(&auto_windows),
     })
+}
+
+/// When a failed Rule went bad, in log microseconds. Facts from the samples only: bad boolean
+/// stretches, values past the threshold, counters going up, devices dropping.
+fn failure_spans(
+    rule: &Rule,
+    ruleset: &Ruleset,
+    log: &LogData,
+    enabled: &[(u64, u64)],
+    range: Option<&[(u64, u64)]>,
+    utility_windows: &[(u64, u64)],
+    result: &RuleResult,
+) -> Vec<(u64, u64)> {
+    if let Some(d) = &result.wiring {
+        return d
+            .events_ms
+            .iter()
+            .map(|&(a, b)| ((a.max(0) as u64) * 1000, (b.max(0) as u64) * 1000))
+            .collect();
+    }
+    let (mut windows, _) = rule_windows(rule, ruleset, enabled, range, utility_windows);
+    if windows.is_empty() {
+        windows = range.map(|r| r.to_vec()).unwrap_or_default();
+    }
+    if windows.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for field in rule.field_names() {
+        let Some(series) = log.series.get(field) else {
+            continue;
+        };
+        match rule.check {
+            CheckKind::AlwaysTrue => out.extend(held_spans(series, &windows, |v| v == Some(false))),
+            CheckKind::NeverTrue => out.extend(held_spans(series, &windows, |v| v == Some(true))),
+            CheckKind::Min | CheckKind::Max => {
+                if let (Some(op), Some(threshold)) = (rule.op, rule.value) {
+                    let nums = series.as_numeric_cow();
+                    out.extend(numeric_spans(&nums, &windows, |v| !compare(v, op, threshold)));
+                }
+            }
+            CheckKind::Last | CheckKind::Delta => {
+                out.extend(increases(&series.as_numeric_cow(), &windows));
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Stretches inside `windows` where a held boolean sample is `bad`.
+fn held_spans<F: Fn(Option<bool>) -> bool>(
+    series: &Series,
+    windows: &[(u64, u64)],
+    bad: F,
+) -> Vec<(u64, u64)> {
+    let n = series.len();
+    let mut out = Vec::new();
+    for &(start, end) in windows {
+        let idx = partition_ts(series, start);
+        let held = if idx > 0 { series.bool_at(idx - 1) } else { None };
+        let mut open = bad(held).then_some(start);
+        for i in idx..n {
+            let ts = series.ts_at(i);
+            if ts >= end {
+                break;
+            }
+            if bad(series.bool_at(i)) {
+                open.get_or_insert(ts);
+            } else if let Some(o) = open.take() {
+                out.push((o, ts));
+            }
+        }
+        if let Some(o) = open {
+            out.push((o, end));
+        }
+    }
+    out
+}
+
+/// Stretches inside `windows` where a held numeric sample is `bad`.
+fn numeric_spans<F: Fn(f64) -> bool>(
+    nums: &[(u64, f64)],
+    windows: &[(u64, u64)],
+    bad: F,
+) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(start, end) in windows {
+        let idx = nums.partition_point(|&(ts, _)| ts <= start);
+        let mut open = (idx > 0 && bad(nums[idx - 1].1)).then_some(start);
+        for &(ts, v) in &nums[idx..] {
+            if ts >= end {
+                break;
+            }
+            if bad(v) {
+                open.get_or_insert(ts);
+            } else if let Some(o) = open.take() {
+                out.push((o, ts));
+            }
+        }
+        if let Some(o) = open {
+            out.push((o, end));
+        }
+    }
+    out
+}
+
+/// Moments inside `windows` where a counter went up.
+fn increases(nums: &[(u64, f64)], windows: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(start, end) in windows {
+        let idx = nums.partition_point(|&(ts, _)| ts <= start);
+        let mut prev = if idx > 0 { Some(nums[idx - 1].1) } else { None };
+        for &(ts, v) in &nums[idx..] {
+            if ts >= end {
+                break;
+            }
+            if prev.is_some_and(|p| v > p) {
+                out.push((ts, ts));
+            }
+            prev = Some(v);
+        }
+    }
+    out
+}
+
+fn partition_ts(series: &Series, ts: u64) -> usize {
+    let (mut lo, mut hi) = (0usize, series.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if series.ts_at(mid) <= ts {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 pub fn rules_path_in_deploy(deploy: &Path) -> Option<PathBuf> {
@@ -1357,7 +1691,7 @@ pub fn load_deploy(deploy: &Path) -> Result<(Ruleset, Names)> {
     Ok((ruleset, names))
 }
 
-pub(crate) fn ruleset_utility_mode_field(ruleset: &Ruleset) -> &str {
+pub fn ruleset_utility_mode_field(ruleset: &Ruleset) -> &str {
     ruleset.header.utility_mode_field()
 }
 
@@ -1576,7 +1910,13 @@ pub(crate) fn evaluate_match_pieces(
         timeline,
         start: unix_start,
         end,
-        match_pieces: found.pieces.len(),
+        // Robot logs, not FMS windows: FMS can drop and reattach inside one log without a reboot.
+        match_pieces: found
+            .pieces
+            .iter()
+            .map(|(p, _, _)| p)
+            .collect::<HashSet<_>>()
+            .len(),
     });
     let mut merged: Option<Report> = None;
     for (wpilog, start, end) in &found.pieces {
@@ -1596,8 +1936,124 @@ pub(crate) fn evaluate_match_pieces(
             None => report,
         });
     }
-    let report = merged.ok_or("match had no pieces")?;
+    let mut report = merged.ok_or("match had no pieces")?;
+    // A reboot is the stretch between one robot log ending and the next starting.
+    let mut logs: Vec<(f64, f64)> = found
+        .pieces
+        .iter()
+        .map(|(p, _, _)| p)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter_map(|p| {
+            let (lo, hi) = timeline::wpilog_bounds(p)?;
+            let clock = LogClock::of(p, Some(timeline));
+            Some((clock.unix(lo), clock.unix(hi)))
+        })
+        .collect();
+    logs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let gaps: Vec<(f64, f64)> = logs.windows(2).map(|w| (w[0].1, w[1].0.max(w[0].1))).collect();
+    for r in &mut report.results {
+        let is_reboot = ruleset
+            .rules
+            .iter()
+            .any(|rule| rule.id == r.rule_id && rule.check == CheckKind::Reboot);
+        if is_reboot && r.verdict == Verdict::Fail {
+            r.when_unix = gaps.clone();
+        }
+    }
     Ok((report, unix_start, unix_end))
+}
+
+/// A Match or Prematch window found inside one wpilog, in log timestamps (microseconds).
+#[derive(Debug, Clone)]
+pub struct LogSpan {
+    pub event: Option<String>,
+    pub match_number: Option<String>,
+    pub utility_mode: Option<String>,
+    pub start_us: u64,
+    pub end_us: u64,
+}
+
+/// The Matches and Prematch Utility Modes in a wpilog, read the same way Sync finds them.
+pub fn log_spans(wpilog: &Path, ruleset: &Ruleset) -> Result<Vec<LogSpan>> {
+    let mut wanted = HashSet::new();
+    wanted.insert(ruleset.header.utility_mode_field().to_string());
+    wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
+    wanted.insert(FMS_ATTACHED_FIELD.into());
+    if let Some(f) = &ruleset.header.event {
+        wanted.insert(f.clone());
+    }
+    if let Some(f) = ruleset.header.match_field() {
+        wanted.insert(f.to_string());
+    }
+    let log = read_wpilog(wpilog, &wanted)?;
+    let mut out: Vec<LogSpan> = match_spans(&log, ruleset)
+        .into_iter()
+        .map(|m| LogSpan {
+            event: m.event,
+            match_number: Some(m.match_number),
+            utility_mode: None,
+            start_us: m.start_us,
+            end_us: m.end_us,
+        })
+        .collect();
+    out.extend(prematch_spans(&log, ruleset).into_iter().map(|p| LogSpan {
+        event: None,
+        match_number: None,
+        utility_mode: Some(p.mode),
+        start_us: p.start_us,
+        end_us: p.end_us,
+    }));
+    out.sort_by_key(|s| s.start_us);
+    Ok(out)
+}
+
+/// A value a test log can write for one field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SampleValue {
+    Bool(bool),
+    Double(f64),
+}
+
+/// For a test Prematch log (Match Simulator): each field a Prematch Rule reads, with a first and
+/// last value that passes the Rule's `op`/`value`. Rules that read hoots or the Timeline, and
+/// CEL-only numeric checks, are left out — a test log can't satisfy those honestly.
+pub fn healthy_prematch_samples(ruleset: &Ruleset) -> Vec<(String, SampleValue, SampleValue)> {
+    let mut out: Vec<(String, SampleValue, SampleValue)> = Vec::new();
+    for rule in &ruleset.rules {
+        if !rule.applies.runs(ReportKind::Prematch) {
+            continue;
+        }
+        let target = |v: f64| match rule.op {
+            Some(Op::Gt) => v + 1.0,
+            Some(Op::Lt) => v - 1.0,
+            _ => v,
+        };
+        let pair = match rule.check {
+            CheckKind::AlwaysTrue => (SampleValue::Bool(true), SampleValue::Bool(true)),
+            CheckKind::NeverTrue => (SampleValue::Bool(false), SampleValue::Bool(false)),
+            CheckKind::Min | CheckKind::Max | CheckKind::Last => match rule.value {
+                Some(v) => (SampleValue::Double(target(v)), SampleValue::Double(target(v))),
+                None => continue,
+            },
+            CheckKind::Delta => match rule.value {
+                Some(v) => (SampleValue::Double(0.0), SampleValue::Double(target(v))),
+                None => continue,
+            },
+            _ => continue,
+        };
+        for f in rule.field_names() {
+            if !out.iter().any(|(name, _, _)| name == f) {
+                out.push((f.to_string(), pair.0.clone(), pair.1.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The field a Rules File uses for "the robot is enabled" (default `/DriverStation/Enabled`).
+pub fn ruleset_enabled_field(ruleset: &Ruleset) -> &str {
+    ruleset.enabled_field.as_deref().unwrap_or("/DriverStation/Enabled")
 }
 
 pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<SavedReport>> {
@@ -1662,6 +2118,13 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
         let (report, unix_start, unix_end) =
             evaluate_match_pieces(&found, &timeline, &ruleset, &names)?;
         let mut saved = SavedReport::from_eval(ReportKind::Postmatch, &report, None);
+        let day_name = day.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let match_key = format!(
+            "{day_name}|{}|{}",
+            found.event.as_deref().unwrap_or(""),
+            found.match_number
+        );
+        crate::silence::apply(&mut saved, Some(&match_key), unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
         if latest_written.as_ref().is_none_or(|(t, _)| unix_start >= *t) {
@@ -1715,6 +2178,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             tl_ctx.as_ref(),
         )?;
         let mut saved = SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
+        crate::silence::apply(&mut saved, None, unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
         if latest_written.as_ref().is_none_or(|(t, _)| unix_start >= *t) {
@@ -1841,18 +2305,25 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
                 by_id.insert(result.rule_id.clone(), result);
             }
             Some(prev) => {
-                let keep = match (prev.verdict, result.verdict) {
+                let both_failed = prev.verdict == Verdict::Fail && result.verdict == Verdict::Fail;
+                let later_when = result.when_unix.clone();
+                let mut keep = match (prev.verdict, result.verdict) {
                     (Verdict::Fail, _) => prev.clone(),
                     (_, Verdict::Fail) => result,
                     (Verdict::Pass, _) => prev.clone(),
                     _ => result,
                 };
+                if both_failed {
+                    keep.when_unix.extend(later_when);
+                }
                 by_id.insert(keep.rule_id.clone(), keep);
             }
         }
     }
     a.results = by_id.into_values().collect();
     a.leftover += b.leftover;
+    a.enabled_unix.extend(b.enabled_unix);
+    a.auto_unix.extend(b.auto_unix);
     a.hoots.extend(b.hoots);
     if a.enabled_s.is_none() {
         a.enabled_s = b.enabled_s;
@@ -2516,6 +2987,139 @@ fn eval_path_resistance(
     }
 }
 
+fn load_hoot_scans<'a>(
+    wpilog: &Path,
+    cache: &'a mut EvalCache,
+) -> std::result::Result<&'a [wiring::HootScan], String> {
+    if cache.hoot_scans.is_none() {
+        let loaded = (|| -> std::result::Result<Vec<wiring::HootScan>, String> {
+            let hoots = sibling_hoots(wpilog);
+            if hoots.is_empty() {
+                return Ok(Vec::new());
+            }
+            let owlet = find_owlet().ok_or_else(|| {
+                "owlet not found (PATH or %LOCALAPPDATA%\\PenguinQuality\\owlet.exe)".to_string()
+            })?;
+            let mut out = Vec::new();
+            for hoot in &hoots {
+                let converted = convert_hoot(&owlet, &hoot.path)
+                    .map_err(|err| format!("converting {}: {err}", hoot.file_name))?;
+                let bytes = fs::read(&converted)
+                    .map_err(|err| format!("reading converted {}: {err}", hoot.file_name))?;
+                out.push(wiring::scan_hoot(&bytes, &hoot.file_name, &hoot.bus)?);
+            }
+            Ok(out)
+        })();
+        cache.hoot_scans = Some(loaded);
+    }
+    match cache.hoot_scans.as_ref().unwrap() {
+        Ok(v) => Ok(v.as_slice()),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+fn eval_wiring(
+    rule: &Rule,
+    names: &Names,
+    akit: &LogData,
+    enabled: &[(u64, u64)],
+    windows: &[(u64, u64)],
+    wpilog: &Path,
+    cache: &mut EvalCache,
+) -> RuleResult {
+    let Some(layout) = &names.wiring else {
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            "no buses: in the Names File, so there is no Wiring Map".into(),
+        );
+    };
+    let scans = match load_hoot_scans(wpilog, cache) {
+        Ok(s) => s,
+        Err(msg) => return finish_rule(rule, Verdict::Skip, msg),
+    };
+    let hoots: Vec<wiring::PlacedHoot<'_>> = scans
+        .iter()
+        .map(|scan| wiring::PlacedHoot {
+            scan,
+            offset_us: enable_offset(enabled, &scan.enabled),
+        })
+        .collect();
+    let windows_ms: Vec<(i64, i64)> = windows
+        .iter()
+        .map(|&(a, b)| (a as i64 / 1000, b as i64 / 1000))
+        .collect();
+    let booleans = |field: &str| -> Option<Vec<(i64, bool)>> {
+        let series = akit.series.get(field)?;
+        Some(
+            (0..series.len())
+                .filter_map(|i| series.bool_at(i).map(|b| ((series.ts_at(i) / 1000) as i64, b)))
+                .collect(),
+        )
+    };
+    let numeric_range = |field: &str| -> Option<(f64, f64)> {
+        let series = akit.series.get(field)?.as_numeric_cow();
+        let mut range: Option<(f64, f64)> = None;
+        for &(ts, v) in series.iter() {
+            if !windows.is_empty() && !windows.iter().any(|w| ts >= w.0 && ts <= w.1) {
+                continue;
+            }
+            range = Some(match range {
+                None => (v, v),
+                Some((lo, hi)) => (lo.min(v), hi.max(v)),
+            });
+        }
+        range
+    };
+    let defaults = wiring::LogOptions::default();
+    let source = wiring::LogEvidence {
+        hoots,
+        windows_ms,
+        booleans: &booleans,
+        numeric_range: &numeric_range,
+        options: wiring::LogOptions {
+            min_dropout_ms: rule
+                .min_dropout_ms
+                .map_or(defaults.min_dropout_ms, |v| v as i64),
+            startup_grace_ms: rule
+                .startup_grace_ms
+                .map_or(defaults.startup_grace_ms, |v| v as i64),
+        },
+    };
+    let diagnosis = wiring::diagnose(layout, &source);
+    let bad = diagnosis.bad_devices();
+    let ok = if rule.expr.is_some() {
+        match eval_cel_with(rule, |ctx, vars| {
+            if vars & VAR_VALUE != 0 {
+                ctx.add_variable_from_value("value", bad as i64);
+            }
+            if vars & VAR_OK != 0 {
+                ctx.add_variable_from_value("ok", diagnosis.is_clean());
+            }
+        }) {
+            Ok(b) => b,
+            Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+        }
+    } else {
+        diagnosis.is_clean()
+    };
+    let detail = if ok {
+        diagnosis.summary()
+    } else {
+        let mut lines = vec![diagnosis.summary()];
+        lines.extend(diagnosis.findings.iter().map(|f| f.text.clone()));
+        lines.join("\n")
+    };
+    let mut result = finish_rule_measured(
+        rule,
+        if ok { Verdict::Pass } else { Verdict::Fail },
+        detail,
+        vec![("bad devices".into(), bad as f64)],
+    );
+    result.wiring = Some(Box::new(diagnosis));
+    result
+}
+
 fn enable_offset(akit: &[(u64, u64)], hoot: &[(u64, u64)]) -> i64 {
     match (akit.first(), hoot.first()) {
         (Some((a, _)), Some((h, _))) => *a as i64 - *h as i64,
@@ -2913,6 +3517,9 @@ fn eval_rule(
     if rule.check == CheckKind::PathResistance {
         return eval_path_resistance(rule, names, log, &windows, wpilog, window_key, cache);
     }
+    if rule.check == CheckKind::Wiring {
+        return eval_wiring(rule, names, log, enabled, &windows, wpilog, cache);
+    }
     let fields = rule.field_names();
     if fields.is_empty() {
         return finish_rule(rule, Verdict::Skip, "rule has no field".into());
@@ -3062,6 +3669,8 @@ fn finish_rule_measured(
         detail,
         note: rule.note.clone(),
         measured,
+        wiring: None,
+        when_unix: Vec::new(),
     }
 }
 
@@ -3362,7 +3971,7 @@ fn check_field_cached(
             };
             eval_numeric_stats(rule, field, stats, names)
         }
-        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap => {
+        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap | CheckKind::Wiring => {
             unreachable!("not a per-field check")
         }
     }
@@ -3503,7 +4112,7 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
                 .ok_or_else(|| format!("{field}: not numeric"))?;
             eval_numeric_stats(rule, field, stats, &names)
         }
-        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap => {
+        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap | CheckKind::Wiring => {
             unreachable!("not a per-field check")
         }
     }
@@ -3530,7 +4139,8 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::AlwaysTrue
         | CheckKind::PathResistance
         | CheckKind::Reboot
-        | CheckKind::SourceGap => "",
+        | CheckKind::SourceGap
+        | CheckKind::Wiring => "",
     }
 }
 
@@ -3736,7 +4346,7 @@ pub fn print_report(report: &Report) {
         };
         let line = format!("[{tag}] {} ({})", result.title, result.rule_id);
         println!("{}", color_line(tag, &line));
-        println!("      {}", result.detail);
+        println!("      {}", result.detail.replace('\n', "\n      "));
         if result.verdict == Verdict::Fail {
             if let Some(note) = &result.note {
                 println!("      {note}");
@@ -3885,6 +4495,8 @@ mod tests {
             min_drop_volts: None,
             max_current_cv: None,
             window_ms: None,
+            min_dropout_ms: None,
+            startup_grace_ms: None,
         };
         let out = eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
         assert!(out.ok);
@@ -3914,6 +4526,8 @@ mod tests {
             min_drop_volts: None,
             max_current_cv: None,
             window_ms: None,
+            min_dropout_ms: None,
+            startup_grace_ms: None,
         };
         let series = Series::Number(vec![(0, 11.0), (10, 8.0)]);
         let out = check_samples(&rule, "/SystemStats/BatteryVoltage", &series).unwrap();
@@ -3935,6 +4549,46 @@ mod tests {
             .expect("windows");
         assert!(n > 0);
         assert!((r - 0.02).abs() < 1e-6, "r={r}");
+    }
+
+    #[test]
+    fn failure_spans_from_samples() {
+        let connected = Series::Bool(vec![(0, true), (2_000_000, false), (3_000_000, true), (9_000_000, false)]);
+        let windows = [(1_000_000, 10_000_000)];
+        assert_eq!(
+            held_spans(&connected, &windows, |v| v == Some(false)),
+            vec![(2_000_000, 3_000_000), (9_000_000, 10_000_000)]
+        );
+        let volts = [(0, 12.0), (4_000_000, 6.5), (5_000_000, 11.0)];
+        assert_eq!(numeric_spans(&volts, &windows, |v| v < 7.0), vec![(4_000_000, 5_000_000)]);
+        let count = [(0, 0.0), (6_000_000, 1.0), (7_000_000, 1.0), (8_000_000, 2.0)];
+        assert_eq!(
+            increases(&count, &windows),
+            vec![(6_000_000, 6_000_000), (8_000_000, 8_000_000)]
+        );
+    }
+
+    #[test]
+    fn clock_starts_at_first_enable_and_splits_auto() {
+        let report = Report {
+            log_path: PathBuf::new(),
+            ruleset_name: String::new(),
+            event: None,
+            match_number: None,
+            enabled_s: None,
+            leftover: 0,
+            hoots: Vec::new(),
+            results: Vec::new(),
+            enabled_unix: vec![(1000.0, 1020.0), (1021.0, 1160.0)],
+            auto_unix: vec![(1000.0, 1020.0)],
+        };
+        let clock = report.clock().unwrap();
+        assert_eq!(clock.length_s, 160.0);
+        assert_eq!(clock.auto_s, Some(20.0));
+        assert_eq!(
+            report.clock_spans(&[(1133.5, 1141.5), (990.0, 1001.0)]),
+            vec![[0.0, 1.0], [133.5, 141.5]]
+        );
     }
 
     #[test]
@@ -4212,12 +4866,18 @@ rules:
             can: Some(10),
             bus: Some("canivore".into()),
             fields: vec![],
+            kind: None,
+            pdh: None,
+            group: None,
         });
         names.devices.push(Device {
             name: "Rio Motor".into(),
             can: Some(10),
             bus: Some("rio".into()),
             fields: vec![],
+            kind: None,
+            pdh: None,
+            group: None,
         });
         assert_eq!(names.can_device(10, "canivore").unwrap().name, "Canivore Motor");
         assert_eq!(names.can_device(10, "rio").unwrap().name, "Rio Motor");
@@ -4229,6 +4889,9 @@ rules:
             can: Some(39),
             bus: Some("can_s0".into()),
             fields: vec![],
+            kind: None,
+            pdh: None,
+            group: None,
         });
         assert_eq!(names.can_device(39, "All networks").unwrap().name, "Flywheel");
     }

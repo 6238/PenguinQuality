@@ -11,7 +11,10 @@ See [CONTEXT.md](CONTEXT.md) for the domain glossary and [docs/adr/](docs/adr/) 
 - **Prematch & Postmatch**:
   - **Prematch**: detects a robot Utility Mode (`/PenguinQuality/UtilityMode` or configured OpMode) over NT4, syncs immediately when it ends, evaluates Rules over the Utility Mode sample window, shows the Verdict alongside the per-Match human **Checklist**, and publishes retained `/PenguinQuality/Verdict*` topics back to the robot for LEDs.
   - **Postmatch**: runs once after a Match (auto-loaded in the UI if a Match ended less than 15 minutes ago). Missing Sync sources and mid-Match reboots are Timeline Gaps handled by deletable Rules (`reboot`, `source_gap`).
-- **Fast Rules & CEL**: named single-pass checks (`min`, `max`, `last`, `delta`, `always_true`, `never_true`, `path_resistance`, `reboot`, `source_gap`) with cached measurements, supporting both `op`/`value` and optional CEL `expr:` predicates.
+- **Fast Rules & CEL**: named single-pass checks (`min`, `max`, `last`, `delta`, `always_true`, `never_true`, `path_resistance`, `reboot`, `source_gap`, `wiring`) with cached measurements, supporting both `op`/`value` and optional CEL `expr:` predicates.
+- **Wiring Map**: the Names File's `buses:` section lists each CAN bus's devices in wire order. The `wiring` Rule reads hoot logs to find dropouts, missing devices, and reboots, and says where to look first: a chain wire, one connector, a whole bus, or power. The **Wiring** tab draws every bus and device, from a Report or live from the robot over NT4. See [docs/wiring.md](docs/wiring.md).
+- **Silenced Rules**: on any Failure card, **Silence for N Matches** stops that Rule turning the Verdict Red for the next N Matches (each Postmatch Report uses one; Prematch honors it without using one). Silenced Failures still show on the Report, and the robot LED follows the silenced Verdict. Silences live on the laptop (`%LOCALAPPDATA%\PenguinQuality\silences.json`), never in the Rules File, and never rewrite an existing Report.
+- **Match Simulator** (`pq-matchsim`): a fake SystemCore for testing without a robot. It serves NT4 on `127.0.0.1:5810`, steps through past Matches from a season folder or the Library (queue → auto → teleop → FMS detach), and at the end of each Match drops that Match's Log Files into a fake robot, renamed so the Match "just ended". Penguin Quality runs in a sandbox (its own Library, settings, and Silences; no Google Drive mirror), so you can watch Sync, Postmatch auto-load, Silences, and the LED Verdict (shown in the simulator) end to end. Auto-advance plays the whole event; unticking **Robot reachable** unplugs the robot. **Run Utility Mode** tests Prematch: the season logs have no Utility Mode in them, so the simulator writes a small test log for the run (passing every Rule it can, or with **healthy** unticked, failing one) before it clears the mode.
 - **Read-Only Backtest**: tests candidate Rules against past Matches in the local Library and Google Drive season folder without rewriting Reports, reporting Red rate, failing Matches, and measured `min`/`p50`/`p90`/`max` distributions.
 
 ## Usage
@@ -21,6 +24,23 @@ Run the pit-crew UI (starts background Sync automatically):
 ```powershell
 cargo run --release
 ```
+
+### Desktop shortcut
+
+```powershell
+cargo build --release
+.\target\release\penguin-quality.exe install --sim
+```
+
+Copies both apps into `%LOCALAPPDATA%\PenguinQuality\bin` and puts **Penguin Quality** and **PQ Match Simulator** shortcuts on the Desktop and in the Start Menu (so Start search finds them). Re-run after rebuilding to update the installed copy (close the app first). `--no-copy` points the shortcut at the build instead.
+
+### Match Simulator
+
+```powershell
+cargo run --release --bin pq-matchsim
+```
+
+Pick a folder of past Matches (defaults to the season folder) and a Deploy Directory, click **Launch Penguin Quality**, then **Play next**. Stop the WPILib simulator first; both want port 5810. The sandbox lives in `%LOCALAPPDATA%\PenguinQuality\matchsim` (**Reset sandbox** clears it). Back-to-back replays are spaced so logs never overlap; the simulated robot clock can run ahead of the wall clock to do that.
 
 ### CLI
 
@@ -34,6 +54,13 @@ cargo run --release -- report "G:\Shared drives\Popcorn Penguins\RobotLogs\2026-
 # Read-only Backtest against Library + Google Drive season folder
 cargo run --release -- backtest [--rule-file FILE | --rule-yaml YAML] [--rule-id ID] [--season DIR] [--event NAME] [--json]
 
+# Desktop shortcut (copies into %LOCALAPPDATA%\PenguinQuality\bin)
+cargo run --release -- install [--sim] [--no-copy]
+
+# Convert an old event/match folder tree (or flat dump) into Day folders + timeline.json
+# (dry run unless --apply; copies unless --move; non-log files kept in _legacy/)
+cargo run --release -- migrate <OLD_FOLDER> <NEW_SEASON_FOLDER> [--apply] [--move] [--reports [--deploy DIR]]
+
 # Rebuild every Day timeline.json in the Library
 cargo run --release -- rebuild
 
@@ -41,7 +68,19 @@ cargo run --release -- rebuild
 cargo run --release -- publish [--robot HOST] [--verdict green|red]
 ```
 
+### Environment
+
+| Variable | Effect |
+| --- | --- |
+| `PENGUIN_QUALITY_HOME` | App data folder (Library, settings, Silences, deploy cache). The Match Simulator sets it to sandbox the app. |
+| `PENGUIN_QUALITY_ROBOT` | Robot host (default `robot.local`). |
+| `PENGUIN_QUALITY_ROBOT_LOCAL_LOGS` | Read robot Log Files from a folder instead of SFTP. |
+| `PENGUIN_QUALITY_PHOTON_FROM` | Read PhotonVision Log Files from a folder instead of SFTP. |
+| `PENGUIN_QUALITY_DS` | Driver Station log folder. |
+| `PENGUIN_QUALITY_CLOUD` | Cloud mirror folder, or `off`. |
+| `PENGUIN_QUALITY_DEPLOY` | Deploy Directory override. |
+
 ## Templates & Dependencies
 
 - Starter templates live in [rules/default.yaml](rules/default.yaml), [rules/names.yaml](rules/names.yaml), and [rules/checklist.yaml](rules/checklist.yaml) — copy them into your robot repo's `src/main/deploy/` as `rules.yaml`, `names.yaml`, and `checklist.yaml`.
-- Motor power-path resistance converts sibling `.hoot` logs with [owlet](https://docs.ctr-electronics.com/cli-tools.html) (`%LOCALAPPDATA%\PenguinQuality\owlet.exe`, `PENGUIN_QUALITY_OWLET`, or `PATH`).
+- Motor power-path resistance and the Wiring Map convert sibling `.hoot` logs with [owlet](https://docs.ctr-electronics.com/cli-tools.html) (`%LOCALAPPDATA%\PenguinQuality\owlet.exe`, `PENGUIN_QUALITY_OWLET`, or `PATH`).

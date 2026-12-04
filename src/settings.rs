@@ -31,11 +31,30 @@ pub enum DeploySource {
     RobotCache,
 }
 
+/// `%LOCALAPPDATA%\PenguinQuality`, or `PENGUIN_QUALITY_HOME` when set (the Match Simulator
+/// uses this to run Penguin Quality in a sandbox with its own Library, settings, and silences).
 pub fn app_data_dir() -> PathBuf {
+    if let Some(home) = env::var_os("PENGUIN_QUALITY_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home);
+    }
     if let Some(base) = env::var_os("LOCALAPPDATA") {
         return PathBuf::from(base).join("PenguinQuality");
     }
     env::temp_dir().join("PenguinQuality")
+}
+
+/// Started by the Match Simulator (`PENGUIN_QUALITY_SANDBOX=1`), so the window says so.
+pub fn is_sandboxed() -> bool {
+    env::var("PENGUIN_QUALITY_SANDBOX").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Where `penguin-quality install` copies the exe(s). Always the real app data folder.
+pub fn install_dir() -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("PenguinQuality")
+        .join("bin")
 }
 
 pub fn settings_path() -> PathBuf {

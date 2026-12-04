@@ -84,6 +84,10 @@ _Avoid_: recap, postmatch session, wait for complete logs, hardcoded reboot fail
 A configurable test in the Rules File. Penguin Quality evaluates Rules to produce a Verdict. A Rule names a check — how to measure — and may add an expression on that measurement. It declares Prematch, Postmatch, or both; if it does not say, it runs on both. A Rule also declares its sample window; if it does not say, it uses enabled time inside that Prematch or Match. A missing signal the Rule needed is a Failure. A Gap is a Failure only when a Rule says so.
 _Avoid_: Step, trigger, threshold, CEL script, match window
 
+**Silence**:
+A pit-crew choice that a Rule may not turn the Verdict Red for the next N Matches, for a Failure the pit already knows about and is choosing not to fix yet. Kept on the laptop, not in the Rules File. Applied when a Report is first written; each Postmatch uses one Match, Prematch uses none. A Silenced Failure is still listed on the Report, just not counted.
+_Avoid_: mute, ignore, disable rule, snooze, yellow
+
 **Rules File**:
 The team's file of Rules, kept in the robot Deploy Directory so it versions with robot code. Prematch and Postmatch both use it. Penguin Quality ships a template — including reboot-during-Match as a deletable Rule, not a product Failure. The live file is the copy in the Deploy Directory. Teams add Rules as they discover Failures, including via Distill Rule. Penguin Quality evaluates it off the robot so the first Report can be written later from the Library with no robot present. It does not rewrite an existing Report.
 _Avoid_: TestMode config, on-robot checker, app-repo rules, complete starter pack, built-in rules, hardcoded reboot
@@ -97,8 +101,16 @@ A skill that turns a condition or error into a Rule, Backtests and tunes it, and
 _Avoid_: auto rule, generate rules, copilot, pit button, on-robot edit
 
 **Names File**:
-The robot's map of pit-crew device names, CAN IDs, and buses. Lives in the Deploy Directory next to the Rules File.
-_Avoid_: names.yaml as a Penguin Quality file
+The robot's map of pit-crew device names, CAN IDs, and buses. Lives in the Deploy Directory next to the Rules File. Its `buses:` section lists each CAN bus's devices in physical wire order, which is what the Wiring Map draws.
+_Avoid_: names.yaml as a Penguin Quality file, wiring file
+
+**Wiring Map**:
+The robot's CAN buses drawn from the Names File, each device marked connected, dropped, flaky, rebooted, or missing. From the chain order it says where to look first: a chain wire, one device's connector, a whole bus, or power. It comes from a Report (the `wiring` Rule) or live from the robot. Not a Verdict; the `wiring` Rule is.
+_Avoid_: CAN debugger, electrical diagram, debug mode
+
+**Match Simulator**:
+A separate test app that stands in for SystemCore: it serves NetworkTables, plays past Matches from the Library or season folder through queue, Match, and FMS detach, and drops each Match's Log Files as if it just ended. Penguin Quality runs against it in a sandbox. A testing tool, not a Backtest and not a Check.
+_Avoid_: replay, robot sim, WPILib sim, fake match
 
 **Deploy Directory**:
 The robot-code deploy folder Penguin Quality is aimed at. It holds the Rules File and the Names File.
