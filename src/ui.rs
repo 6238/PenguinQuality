@@ -657,6 +657,11 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
             .show(ui, |ui| {
                 ui.label(RichText::new("Prematch").color(MUTED).size(14.0));
                 ui.add_space(6.0);
+                if let Some(note) = &live.prematch_note {
+                    ui.label(RichText::new("No Prematch Report").color(AMBER).size(15.0).strong());
+                    ui.label(RichText::new(note).color(TEXT).size(14.0));
+                    ui.add_space(10.0);
+                }
                 ui.label(RichText::new("WAITING FOR UTILITY MODE").color(ICE).size(32.0).strong());
                 ui.add_space(4.0);
                 ui.label(

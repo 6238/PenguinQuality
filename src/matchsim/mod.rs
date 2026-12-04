@@ -11,6 +11,7 @@
 
 pub mod corpus;
 pub mod nt_server;
+pub mod synth;
 
 use std::collections::HashMap;
 use std::fs;
@@ -267,6 +268,8 @@ struct SimApp {
     pq: Option<PqChild>,
     utility_field: String,
     manual_mode: String,
+    /// The test Prematch log passes every Rule (else one field is flipped to fail).
+    prematch_healthy: bool,
     /// A normal (not sandboxed) Penguin Quality is connected; warned about once.
     warned_outside: bool,
 }
@@ -313,6 +316,7 @@ impl SimApp {
             pq: None,
             utility_field: report::UTILITY_MODE_FIELD.to_string(),
             manual_mode: "PitCheck".into(),
+            prematch_healthy: true,
             warned_outside: false,
         };
         app.robot_clock_end = corpus::robot_logs_end(&app.sandbox.robot_logs());
@@ -515,6 +519,46 @@ impl SimApp {
         self.enter(Phase::Pit, 0);
     }
 
+    /// A Utility Mode run from the Utility Mode box ended: write its test Prematch log onto the
+    /// robot, then clear the mode (that's when Penguin Quality syncs).
+    fn finish_utility(&mut self) {
+        let mode = self.manual_mode.trim().to_string();
+        match self.ruleset() {
+            Some(rs) => {
+                let len = synth::log_len_s(self.cfg.utility_s);
+                let start = (now_unix() - len).max(self.robot_clock_end + 10);
+                match synth::write_prematch_log(
+                    &self.sandbox.robot_logs(),
+                    &rs,
+                    &mode,
+                    start,
+                    self.cfg.utility_s,
+                    self.prematch_healthy,
+                ) {
+                    Ok(path) => {
+                        self.robot_clock_end = start + len;
+                        let plan = synth::plan(&rs);
+                        let how = if self.prematch_healthy {
+                            format!("{} Rule field(s) passing", plan.fields)
+                        } else {
+                            format!(
+                                "broken: {} fails",
+                                plan.broken_field.unwrap_or_else(|| "nothing to break".into())
+                            )
+                        };
+                        self.say(format!(
+                            "Utility Mode '{mode}' ended: wrote {} ({how})",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("log")
+                        ));
+                    }
+                    Err(e) => self.say(format!("Writing the Prematch log failed: {e}")),
+                }
+            }
+            None => self.say("Utility Mode ended, but there's no Deploy Directory, so no Prematch log was written"),
+        }
+        self.enter(Phase::Pit, 0);
+    }
+
     fn abort(&mut self) {
         if self.phase != Phase::Pit {
             self.say("Aborted — no Log Files dropped");
@@ -602,8 +646,7 @@ impl SimApp {
                 if self.playing.is_some() {
                     self.finish();
                 } else {
-                    self.say("Utility Mode ended (no logs dropped)");
-                    self.enter(Phase::Pit, 0);
+                    self.finish_utility();
                 }
             }
             _ => {}
@@ -951,9 +994,14 @@ impl SimApp {
                 ui.add_space(12.0);
                 ui.label(RichText::new("Utility Mode").color(MUTED).size(13.0));
                 ui.add(egui::TextEdit::singleline(&mut self.manual_mode).desired_width(120.0));
-                if button(ui, "Run (no logs)", false, in_pit) {
+                ui.checkbox(&mut self.prematch_healthy, "healthy")
+                    .on_hover_text("Ticked: the Prematch log passes every Rule it can. Unticked: one Rule's field fails, so Prematch comes out Red.");
+                if button(ui, "Run Utility Mode", false, in_pit && !self.manual_mode.trim().is_empty()) {
+                    if self.cfg.deploy.as_deref().is_some_and(|d| self.sandbox.deploy_stale(d)) {
+                        self.apply_deploy();
+                    }
                     self.playing = None;
-                    self.say(format!("Utility Mode '{}' started (detection test, no logs)", self.manual_mode));
+                    self.say(format!("Utility Mode '{}' started", self.manual_mode.trim()));
                     self.enter(Phase::Utility, self.cfg.utility_s);
                 }
             });

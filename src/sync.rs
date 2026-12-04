@@ -41,6 +41,8 @@ pub struct LiveStatus {
     pub analyzing_utility_mode: Option<String>,
     pub last_led: Option<String>,
     pub last_report: Option<(PathBuf, SavedReport)>,
+    /// Why the last Utility Mode produced no Prematch Report, if it didn't.
+    pub prematch_note: Option<String>,
 }
 
 impl Default for LiveStatus {
@@ -51,6 +53,7 @@ impl Default for LiveStatus {
             analyzing_utility_mode: None,
             last_led: None,
             last_report: None,
+            prematch_note: None,
         }
     }
 }
@@ -564,6 +567,7 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
                         st.phase = format!("Running {mode}");
                         st.active_utility_mode = Some(mode.clone());
                         st.analyzing_utility_mode = None;
+                        st.prematch_note = None;
                     });
                     active_utility = Some(mode);
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -613,7 +617,32 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
 
-        match sync_once(&live_cfg, status.as_ref()).await {
+        let report_before = report_key(status.as_ref());
+        let result = sync_once(&live_cfg, status.as_ref()).await;
+        // Only the app tracks Reports in LiveStatus; the CLI prints each Report itself.
+        if let (Some(mode), Some(_)) = (&ended_utility, status.as_ref()) {
+            let got_prematch = status
+                .as_ref()
+                .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+                .is_some_and(|(_, r)| r.kind == "prematch")
+                && report_key(status.as_ref()) != report_before;
+            let note = if got_prematch {
+                None
+            } else if live_cfg.deploy.is_none() {
+                Some(format!(
+                    "'{mode}' ended, but there's no Deploy Directory yet, so no Rules to judge it with."
+                ))
+            } else {
+                Some(format!(
+                    "'{mode}' ended, but the synced robot logs have no Prematch for it. The robot code has to log the Utility Mode to {utility_field} for Penguin Quality to find it."
+                ))
+            };
+            if let Some(n) = &note {
+                println!("{n}");
+            }
+            update_status(status.as_ref(), |st| st.prematch_note = note);
+        }
+        match result {
             Ok(copied) if copied > 0 => {
                 println!("idle — watching for new Log Files");
             }
@@ -631,6 +660,12 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
     }
 }
 
+fn report_key(status: Option<&Arc<Mutex<LiveStatus>>>) -> Option<String> {
+    let st = status?.lock().ok()?;
+    let (dir, r) = st.last_report.as_ref()?;
+    Some(format!("{}|{}|{:?}|{:?}|{:?}", dir.display(), r.kind, r.utility_mode, r.event, r.match_number))
+}
+
 async fn host_reachable(host: &str) -> bool {
     tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -643,9 +678,10 @@ async fn host_reachable(host: &str) -> bool {
 }
 
 async fn nt4_reachable(host: &str) -> bool {
+    let (host, port) = nt::split_host_port(host);
     tokio::time::timeout(
         Duration::from_millis(800),
-        tokio::net::TcpStream::connect((host, 5810u16)),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
     )
     .await
     .ok()

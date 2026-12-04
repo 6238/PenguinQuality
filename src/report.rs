@@ -1424,7 +1424,7 @@ pub fn load_deploy(deploy: &Path) -> Result<(Ruleset, Names)> {
     Ok((ruleset, names))
 }
 
-pub(crate) fn ruleset_utility_mode_field(ruleset: &Ruleset) -> &str {
+pub fn ruleset_utility_mode_field(ruleset: &Ruleset) -> &str {
     ruleset.header.utility_mode_field()
 }
 
@@ -1715,6 +1715,54 @@ pub fn log_spans(wpilog: &Path, ruleset: &Ruleset) -> Result<Vec<LogSpan>> {
     }));
     out.sort_by_key(|s| s.start_us);
     Ok(out)
+}
+
+/// A value a test log can write for one field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SampleValue {
+    Bool(bool),
+    Double(f64),
+}
+
+/// For a test Prematch log (Match Simulator): each field a Prematch Rule reads, with a first and
+/// last value that passes the Rule's `op`/`value`. Rules that read hoots or the Timeline, and
+/// CEL-only numeric checks, are left out — a test log can't satisfy those honestly.
+pub fn healthy_prematch_samples(ruleset: &Ruleset) -> Vec<(String, SampleValue, SampleValue)> {
+    let mut out: Vec<(String, SampleValue, SampleValue)> = Vec::new();
+    for rule in &ruleset.rules {
+        if !rule.applies.runs(ReportKind::Prematch) {
+            continue;
+        }
+        let target = |v: f64| match rule.op {
+            Some(Op::Gt) => v + 1.0,
+            Some(Op::Lt) => v - 1.0,
+            _ => v,
+        };
+        let pair = match rule.check {
+            CheckKind::AlwaysTrue => (SampleValue::Bool(true), SampleValue::Bool(true)),
+            CheckKind::NeverTrue => (SampleValue::Bool(false), SampleValue::Bool(false)),
+            CheckKind::Min | CheckKind::Max | CheckKind::Last => match rule.value {
+                Some(v) => (SampleValue::Double(target(v)), SampleValue::Double(target(v))),
+                None => continue,
+            },
+            CheckKind::Delta => match rule.value {
+                Some(v) => (SampleValue::Double(0.0), SampleValue::Double(target(v))),
+                None => continue,
+            },
+            _ => continue,
+        };
+        for f in rule.field_names() {
+            if !out.iter().any(|(name, _, _)| name == f) {
+                out.push((f.to_string(), pair.0.clone(), pair.1.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The field a Rules File uses for "the robot is enabled" (default `/DriverStation/Enabled`).
+pub fn ruleset_enabled_field(ruleset: &Ruleset) -> &str {
+    ruleset.enabled_field.as_deref().unwrap_or("/DriverStation/Enabled")
 }
 
 pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<SavedReport>> {

@@ -103,7 +103,7 @@ pub fn tagged_client_name(base: &str) -> String {
 }
 
 /// `10.62.38.2`, `localhost`, or `localhost:5811`.
-fn split_host_port(address: &str) -> (String, u16) {
+pub fn split_host_port(address: &str) -> (String, u16) {
     let address = address.trim();
     if let Some((host, port)) = address.rsplit_once(':') {
         if let Ok(port) = port.parse() {
