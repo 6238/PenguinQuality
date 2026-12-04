@@ -4332,7 +4332,7 @@ pub fn print_report(report: &Report) {
             .unwrap_or_else(|| "unknown".into()),
     };
 
-    let overall = if report.red() { "RED" } else { "GREEN" };
+    let overall = if report.red() { "FAIL" } else { "PASS" };
 
     println!("Penguin Quality");
     println!("{}", color_line(overall, &format!("Verdict:  {overall}")));

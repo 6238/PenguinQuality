@@ -681,8 +681,8 @@ fn header(ui: &mut Ui, app: &mut App) {
                 let compact = ui.available_width() < needed;
                 let status_item = |ui: &mut Ui, s: Status, t: &str| status_item(ui, s, t, compact);
                 let (led_text, led_color) = match live.last_led.as_deref() {
-                    Some("GREEN") => ("Robot LEDs: GREEN".to_string(), GREEN),
-                    Some("RED") => ("Robot LEDs: RED".to_string(), RED),
+                    Some("GREEN") => ("Robot LEDs: PASS".to_string(), GREEN),
+                    Some("RED") => ("Robot LEDs: FAIL".to_string(), RED),
                     Some("offline") => ("Robot LEDs: couldn't send".to_string(), AMBER),
                     Some(other) => (format!("Robot LEDs: {other}"), MUTED),
                     None => ("Robot LEDs: waiting".to_string(), DIM),
@@ -1112,8 +1112,8 @@ fn nothing_loaded(ui: &mut Ui, live: &LiveStatus) {
 
 fn verdict_card(ui: &mut Ui, session: &SessionEntry, report: Option<&SavedReport>, has_deploy: bool) {
     let (fill, edge, color, word, sub_color) = match report {
-        Some(r) if r.is_red() => (RED_BG, RED_EDGE, RED, "RED", Color32::from_rgb(233, 164, 167)),
-        Some(_) => (GREEN_BG, GREEN_EDGE, GREEN, "GREEN", Color32::from_rgb(143, 211, 174)),
+        Some(r) if r.is_red() => (RED_BG, RED_EDGE, RED, "FAIL", Color32::from_rgb(233, 164, 167)),
+        Some(_) => (GREEN_BG, GREEN_EDGE, GREEN, "PASS", Color32::from_rgb(143, 211, 174)),
         None => (ORANGE_BG, ORANGE_EDGE, AMBER, "NO REPORT", Color32::from_rgb(232, 211, 184)),
     };
     let title = report.map(match_name).unwrap_or_else(|| session.label.clone());
@@ -1189,9 +1189,9 @@ fn recent_row(ui: &mut Ui, entry: &SessionEntry, selected: bool) -> Response {
     let report = entry.postmatch.as_ref();
     let red = report.is_some_and(|r| r.is_red());
     let (chip_bg, chip_fg, word) = if red {
-        (Color32::from_rgb(58, 21, 23), Color32::from_rgb(255, 138, 141), "RED")
+        (Color32::from_rgb(58, 21, 23), Color32::from_rgb(255, 138, 141), "FAIL")
     } else {
-        (Color32::from_rgb(16, 41, 29), Color32::from_rgb(91, 227, 160), "GREEN")
+        (Color32::from_rgb(16, 41, 29), Color32::from_rgb(91, 227, 160), "PASS")
     };
     let chip = Rect::from_min_size(rect.left_center() + Vec2::new(10.0, -12.0), Vec2::new(58.0, 24.0));
     p.rect_filled(chip, 6.0, chip_bg);
@@ -1688,7 +1688,7 @@ fn silence_row(ui: &mut Ui, rule_id: &str, title: &str, silences: &[Silence], ac
     let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(1);
     ui.horizontal(|ui| {
         if secondary(ui, "Silence")
-            .on_hover_text("This problem won't turn the Verdict RED for the next N Matches. Use it when the pit already knows and is choosing not to fix it yet.")
+            .on_hover_text("This problem won't make the Verdict FAIL for the next N Matches. Use it when the pit already knows and is choosing not to fix it yet.")
             .clicked()
         {
             action.silence = Some((rule_id.to_string(), title.to_string(), n));
@@ -1857,7 +1857,7 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Copying logs from the robot and checking Rules. GREEN or RED goes to the robot LEDs when it's done. The last result stays hidden until then.")
+                    RichText::new("Copying logs from the robot and checking Rules. PASS or FAIL goes to the robot LEDs when it's done. The last result stays hidden until then.")
                         .color(MUTED)
                         .size(15.0),
                 );
@@ -1884,7 +1884,7 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 ui.label(RichText::new("Run a Utility Mode").color(TEXT).size(30.0).strong());
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Pick it in Utility Mode on the Driver Station and enable. This screen takes over on its own, and GREEN or RED goes to the robot LEDs.")
+                    RichText::new("Pick it in Utility Mode on the Driver Station and enable. This screen takes over on its own, and PASS or FAIL goes to the robot LEDs.")
                         .color(MUTED)
                         .size(15.0),
                 );
@@ -1958,7 +1958,7 @@ fn checklist_card(ui: &mut Ui, app: &mut App) {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Human checks only. They never turn Prematch RED.").color(DIM).size(13.0));
+            ui.label(RichText::new("Human checks only. They never make Prematch FAIL.").color(DIM).size(13.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.link(RichText::new("Shop day").color(MUTED).size(13.0)).clicked() {
                     app.checklist_match_input.clear();
