@@ -261,7 +261,9 @@ impl Layout {
         let mut out: Vec<Bus> = Vec::new();
         let mut keys = BTreeSet::new();
         for d in devices {
-            let (Some(id), Some(bus)) = (d.can, d.bus) else { continue };
+            let (Some(id), Some(bus)) = (d.can, d.bus) else {
+                continue;
+            };
             let device = Device {
                 id,
                 kind: d.kind.unwrap_or_default(),
@@ -904,11 +906,7 @@ fn classify(
         buses[b].hub_down = true;
         return Finding {
             kind: FindingKind::BusDown { bus: b },
-            text: format!(
-                "All {} devices on {} {went}.",
-                hit.len(),
-                bus.name
-            ),
+            text: format!("All {} devices on {} {went}.", hit.len(), bus.name),
         };
     }
 
@@ -986,10 +984,7 @@ fn power_finding(
         let pdh = d.pdh.map(|c| format!(" (PDH ch {c})")).unwrap_or_default();
         return Finding {
             kind: FindingKind::Power,
-            text: format!(
-                "{} ({}){pdh} rebooted{at}.",
-                d.name, d.id
-            ),
+            text: format!("{} ({}){pdh} rebooted{at}.", d.name, d.id),
         };
     }
     let bus_names: Vec<&str> = bus_set
@@ -1338,7 +1333,8 @@ fn hoot_matches(bus: &Bus, hoot: &HootScan) -> bool {
         // SystemCore names each port in the hoot (`can_s0`); its combined hoot matched above.
         BusKind::Systemcore => {
             let name = bus.name.to_ascii_lowercase();
-            hoot.file.to_ascii_lowercase().contains(&name) || hoot.bus.to_ascii_lowercase().contains(&name)
+            hoot.file.to_ascii_lowercase().contains(&name)
+                || hoot.bus.to_ascii_lowercase().contains(&name)
         }
     }
 }
@@ -1784,7 +1780,9 @@ mod tests {
             d.findings[0].kind,
             FindingKind::WireBreak { bus: 0, wire: 3 }
         );
-        assert!(d.findings[0].text.contains("D (4) through the end of canivore"));
+        assert!(d.findings[0]
+            .text
+            .contains("D (4) through the end of canivore"));
     }
 
     #[test]
@@ -1825,7 +1823,9 @@ mod tests {
         assert_eq!(diag.findings[0].kind, FindingKind::Section { bus: 0 });
         assert!(!diag.findings[0].text.contains("through the end"));
 
-        assert!(Layout::build(&[], &[d("Camera", None, None)]).unwrap().is_none());
+        assert!(Layout::build(&[], &[d("Camera", None, None)])
+            .unwrap()
+            .is_none());
     }
 
     #[test]

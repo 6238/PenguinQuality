@@ -222,7 +222,10 @@ fn load_candidate_and_names(cfg: &BacktestConfig) -> Result<(Ruleset, Names)> {
         let rs = report::parse_candidate_ruleset(&text, base_rs)?;
         let names = report::load_names(file, &rs)
             .ok()
-            .filter(|_| file.parent().is_some_and(|p| p.join("names.yaml").is_file()))
+            .filter(|_| {
+                file.parent()
+                    .is_some_and(|p| p.join("names.yaml").is_file())
+            })
             .or_else(|| base_deploy.map(|(_, n)| n))
             .unwrap_or_default();
         (rs, names)
@@ -392,11 +395,7 @@ pub fn execute(cfg: &BacktestConfig) -> Result<BacktestOutput> {
                 }
                 let key = (
                     day.clone(),
-                    found
-                        .event
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase(),
+                    found.event.as_deref().unwrap_or("").to_ascii_lowercase(),
                     found.match_number.to_ascii_lowercase(),
                 );
                 if !seen_keys.insert(key) {
@@ -666,10 +665,25 @@ mod tests {
         fs::create_dir_all(&season_match2).unwrap();
 
         // Q1 exists in both Library and Season (should be deduplicated!).
-        write_test_match_wpilog(&lib_day.join("akit_2026-10-20_10-00-00.wpilog"), "cc", "Q1", 10.5);
-        write_test_match_wpilog(&season_match1.join("akit_2026-10-20_10-00-00.wpilog"), "cc", "Q1", 10.5);
+        write_test_match_wpilog(
+            &lib_day.join("akit_2026-10-20_10-00-00.wpilog"),
+            "cc",
+            "Q1",
+            10.5,
+        );
+        write_test_match_wpilog(
+            &season_match1.join("akit_2026-10-20_10-00-00.wpilog"),
+            "cc",
+            "Q1",
+            10.5,
+        );
         // Q2 exists only in Season and dips below 9.0V.
-        write_test_match_wpilog(&season_match2.join("akit_2026-10-20_11-00-00.wpilog"), "cc", "Q2", 7.8);
+        write_test_match_wpilog(
+            &season_match2.join("akit_2026-10-20_11-00-00.wpilog"),
+            "cc",
+            "Q2",
+            7.8,
+        );
 
         let cfg = BacktestConfig {
             deploy: None,

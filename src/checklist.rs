@@ -55,7 +55,10 @@ impl MatchChecklist {
     }
 
     pub fn checked_count(&self, items: &[ChecklistItem]) -> usize {
-        items.iter().filter(|i| self.checked.contains(&i.id)).count()
+        items
+            .iter()
+            .filter(|i| self.checked.contains(&i.id))
+            .count()
     }
 }
 
@@ -89,11 +92,7 @@ pub fn state_path(folder: &Path, event: Option<&str>, match_number: &str) -> Pat
     folder.join(state_file_name(event, match_number))
 }
 
-pub fn load_match_state(
-    folder: &Path,
-    event: Option<&str>,
-    match_number: &str,
-) -> MatchChecklist {
+pub fn load_match_state(folder: &Path, event: Option<&str>, match_number: &str) -> MatchChecklist {
     let path = state_path(folder, event, match_number);
     fs::read_to_string(&path)
         .ok()

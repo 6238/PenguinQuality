@@ -141,8 +141,7 @@ pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
             }
         }
     };
-    let text = fs::read_to_string(&path)
-        .map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let file: NamesFile =
         serde_yaml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
     let mut names = Names::default();
@@ -479,9 +478,7 @@ impl HeaderFields {
         if self.utility_modes.is_empty() {
             true
         } else {
-            self.utility_modes
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(t))
+            self.utility_modes.iter().any(|m| m.eq_ignore_ascii_case(t))
         }
     }
 }
@@ -1355,7 +1352,10 @@ impl LogClock {
     }
 
     fn spans(&self, spans: &[(u64, u64)]) -> Vec<(f64, f64)> {
-        spans.iter().map(|&(a, b)| (self.unix(a), self.unix(b))).collect()
+        spans
+            .iter()
+            .map(|&(a, b)| (self.unix(a), self.unix(b)))
+            .collect()
     }
 }
 
@@ -1366,7 +1366,11 @@ impl SavedReport {
                 ReportKind::Prematch => "prematch".into(),
                 ReportKind::Postmatch => "postmatch".into(),
             },
-            verdict: if report.red() { "red".into() } else { "green".into() },
+            verdict: if report.red() {
+                "red".into()
+            } else {
+                "green".into()
+            },
             event: report.event.clone(),
             match_number: report.match_number.clone(),
             utility_mode,
@@ -1540,8 +1544,21 @@ fn evaluate_log_filtered(
             &mut cache,
         );
         if result.verdict == Verdict::Fail {
-            let lanes = failure_spans(rule, ruleset, &log, &enabled, range, &utility_windows, &result);
-            result.when_unix = clock.spans(&lanes.iter().flat_map(|(_, s)| s.iter().copied()).collect::<Vec<_>>());
+            let lanes = failure_spans(
+                rule,
+                ruleset,
+                &log,
+                &enabled,
+                range,
+                &utility_windows,
+                &result,
+            );
+            result.when_unix = clock.spans(
+                &lanes
+                    .iter()
+                    .flat_map(|(_, s)| s.iter().copied())
+                    .collect::<Vec<_>>(),
+            );
             if lanes.len() > 1 {
                 result.lanes_unix = lanes
                     .iter()
@@ -1603,7 +1620,9 @@ fn failure_spans(
             CheckKind::NeverTrue => held_spans(series, &windows, |v| v == Some(true)),
             CheckKind::Min | CheckKind::Max => match (rule.op, rule.value) {
                 (Some(op), Some(threshold)) => {
-                    numeric_spans(&series.as_numeric_cow(), &windows, |v| !compare(v, op, threshold))
+                    numeric_spans(&series.as_numeric_cow(), &windows, |v| {
+                        !compare(v, op, threshold)
+                    })
                 }
                 _ => Vec::new(),
             },
@@ -1626,7 +1645,11 @@ fn held_spans<F: Fn(Option<bool>) -> bool>(
     let mut out = Vec::new();
     for &(start, end) in windows {
         let idx = partition_ts(series, start);
-        let held = if idx > 0 { series.bool_at(idx - 1) } else { None };
+        let held = if idx > 0 {
+            series.bool_at(idx - 1)
+        } else {
+            None
+        };
         let mut open = bad(held).then_some(start);
         for i in idx..n {
             let ts = series.ts_at(i);
@@ -1740,19 +1763,23 @@ pub(crate) fn parse_candidate_ruleset(yaml: &str, base: Option<&Ruleset>) -> Res
     if let Ok(rs) = parse_ruleset(yaml) {
         return Ok(rs);
     }
-    let single: Rule = serde_yaml::from_str(yaml)
-        .map_err(|e| format!("parsing candidate rule YAML: {e}"))?;
+    let single: Rule =
+        serde_yaml::from_str(yaml).map_err(|e| format!("parsing candidate rule YAML: {e}"))?;
     let mut rs = Ruleset {
-        name: base.map(|b| b.name.clone()).unwrap_or_else(|| "candidate".into()),
+        name: base
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "candidate".into()),
         names: base.and_then(|b| b.names.clone()),
         photon: Vec::new(),
-        header: base.map(|b| b.header.clone()).unwrap_or_else(|| HeaderFields {
-            event: Some("/DriverStation/EventName".into()),
-            match_number: Some("/DriverStation/MatchNumber".into()),
-            match_alias: None,
-            utility_mode: None,
-            utility_modes: Vec::new(),
-        }),
+        header: base
+            .map(|b| b.header.clone())
+            .unwrap_or_else(|| HeaderFields {
+                event: Some("/DriverStation/EventName".into()),
+                match_number: Some("/DriverStation/MatchNumber".into()),
+                match_alias: None,
+                utility_mode: None,
+                utility_modes: Vec::new(),
+            }),
         enabled_field: base
             .and_then(|b| b.enabled_field.clone())
             .or_else(|| Some("/DriverStation/Enabled".into())),
@@ -1788,7 +1815,10 @@ fn utility_mode_name(log: &LogData, ruleset: &Ruleset) -> Option<String> {
 }
 
 fn nonempty(value: &Option<String>) -> bool {
-    value.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+    value
+        .as_ref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
 }
 
 fn detect_kind(
@@ -1861,8 +1891,14 @@ pub fn maybe_write_session_reports(
         .last()
         .map(|s| s.mode.clone())
         .or_else(|| utility_mode_name(&probe_log, &ruleset));
-    let report =
-        evaluate_log_filtered(wpilog, &ruleset, &names, Some(kind), range_arg, tl_ctx.as_ref())?;
+    let report = evaluate_log_filtered(
+        wpilog,
+        &ruleset,
+        &names,
+        Some(kind),
+        range_arg,
+        tl_ctx.as_ref(),
+    )?;
     let saved = SavedReport::from_eval(kind, &report, mode);
     if let Err(err) = saved.write(&dest) {
         eprintln!("could not write {}: {err}", dest.display());
@@ -1891,10 +1927,13 @@ pub(crate) fn discover_dir_matches(
             continue;
         };
         for span in match_spans(&log, ruleset) {
-            if let Some(existing) = matches.iter_mut().find(|m| {
-                m.match_number == span.match_number && m.event == span.event
-            }) {
-                existing.pieces.push((wpilog.clone(), span.start_us, span.end_us));
+            if let Some(existing) = matches
+                .iter_mut()
+                .find(|m| m.match_number == span.match_number && m.event == span.event)
+            {
+                existing
+                    .pieces
+                    .push((wpilog.clone(), span.start_us, span.end_us));
             } else {
                 matches.push(FoundMatch {
                     event: span.event,
@@ -1987,7 +2026,10 @@ pub(crate) fn evaluate_match_pieces(
         })
         .collect();
     logs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let gaps: Vec<(f64, f64)> = logs.windows(2).map(|w| (w[0].1, w[1].0.max(w[0].1))).collect();
+    let gaps: Vec<(f64, f64)> = logs
+        .windows(2)
+        .map(|w| (w[0].1, w[1].0.max(w[0].1)))
+        .collect();
     for r in &mut report.results {
         let is_reboot = ruleset
             .rules
@@ -2069,7 +2111,10 @@ pub fn healthy_prematch_samples(ruleset: &Ruleset) -> Vec<(String, SampleValue, 
             CheckKind::AlwaysTrue => (SampleValue::Bool(true), SampleValue::Bool(true)),
             CheckKind::NeverTrue => (SampleValue::Bool(false), SampleValue::Bool(false)),
             CheckKind::Min | CheckKind::Max | CheckKind::Last => match rule.value {
-                Some(v) => (SampleValue::Double(target(v)), SampleValue::Double(target(v))),
+                Some(v) => (
+                    SampleValue::Double(target(v)),
+                    SampleValue::Double(target(v)),
+                ),
                 None => continue,
             },
             CheckKind::Delta => match rule.value {
@@ -2089,7 +2134,10 @@ pub fn healthy_prematch_samples(ruleset: &Ruleset) -> Vec<(String, SampleValue, 
 
 /// The field a Rules File uses for "the robot is enabled" (default `/DriverStation/Enabled`).
 pub fn ruleset_enabled_field(ruleset: &Ruleset) -> &str {
-    ruleset.enabled_field.as_deref().unwrap_or("/DriverStation/Enabled")
+    ruleset
+        .enabled_field
+        .as_deref()
+        .unwrap_or("/DriverStation/Enabled")
 }
 
 pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<SavedReport>> {
@@ -2114,10 +2162,13 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
         }
         let log = read_wpilog(wpilog, &wanted)?;
         for span in match_spans(&log, &ruleset) {
-            if let Some(existing) = matches.iter_mut().find(|m| {
-                m.match_number == span.match_number && m.event == span.event
-            }) {
-                existing.pieces.push((wpilog.clone(), span.start_us, span.end_us));
+            if let Some(existing) = matches
+                .iter_mut()
+                .find(|m| m.match_number == span.match_number && m.event == span.event)
+            {
+                existing
+                    .pieces
+                    .push((wpilog.clone(), span.start_us, span.end_us));
             } else {
                 matches.push(FoundMatch {
                     event: span.event,
@@ -2163,7 +2214,10 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
         crate::silence::apply(&mut saved, Some(&match_key), unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
-        if latest_written.as_ref().is_none_or(|(t, _)| unix_start >= *t) {
+        if latest_written
+            .as_ref()
+            .is_none_or(|(t, _)| unix_start >= *t)
+        {
             latest_written = Some((unix_start, saved));
         }
         timeline.upsert_report(TimelineReport {
@@ -2184,13 +2238,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             *c
         };
         let suffix = if idx > 1 { Some(idx) } else { None };
-        let file = report_file_name(
-            ReportKind::Prematch,
-            None,
-            None,
-            Some(&found.mode),
-            suffix,
-        );
+        let file = report_file_name(ReportKind::Prematch, None, None, Some(&found.mode), suffix);
         let dest = day.join(&file);
         if dest.exists() {
             continue;
@@ -2213,11 +2261,15 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             Some(&range),
             tl_ctx.as_ref(),
         )?;
-        let mut saved = SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
+        let mut saved =
+            SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
         crate::silence::apply(&mut saved, None, unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
-        if latest_written.as_ref().is_none_or(|(t, _)| unix_start >= *t) {
+        if latest_written
+            .as_ref()
+            .is_none_or(|(t, _)| unix_start >= *t)
+        {
             latest_written = Some((unix_start, saved));
         }
         timeline.upsert_report(TimelineReport {
@@ -2657,16 +2709,16 @@ fn now_unix() -> i64 {
 
 pub fn recent_match(library: &Path, max_age_secs: i64) -> Option<SessionEntry> {
     let cutoff = now_unix().saturating_sub(max_age_secs);
-    scan_library(library).into_iter().find(|s| {
-        s.postmatch.is_some() && s.ended_unix.is_some_and(|t| t >= cutoff)
-    })
+    scan_library(library)
+        .into_iter()
+        .find(|s| s.postmatch.is_some() && s.ended_unix.is_some_and(|t| t >= cutoff))
 }
 
 pub fn recent_prematch(library: &Path, max_age_secs: i64) -> Option<SessionEntry> {
     let cutoff = now_unix().saturating_sub(max_age_secs);
-    scan_library(library).into_iter().find(|s| {
-        s.prematch.is_some() && s.ended_unix.is_some_and(|t| t >= cutoff)
-    })
+    scan_library(library)
+        .into_iter()
+        .find(|s| s.prematch.is_some() && s.ended_unix.is_some_and(|t| t >= cutoff))
 }
 
 pub fn scan_library(library: &Path) -> Vec<SessionEntry> {
@@ -2674,7 +2726,11 @@ pub fn scan_library(library: &Path) -> Vec<SessionEntry> {
     let Ok(days) = fs::read_dir(library) else {
         return out;
     };
-    let mut days: Vec<_> = days.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut days: Vec<_> = days
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     days.sort();
     days.reverse();
     for day in days {
@@ -2723,7 +2779,8 @@ fn scan_day(day: &Path) -> Vec<SessionEntry> {
     files.reverse();
     for path in files {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.starts_with("prematch") || name.starts_with("postmatch")) || !name.ends_with(".json")
+        if !(name.starts_with("prematch") || name.starts_with("postmatch"))
+            || !name.ends_with(".json")
         {
             continue;
         }
@@ -2739,12 +2796,24 @@ fn scan_legacy_times(day: &Path) -> Vec<SessionEntry> {
     let Ok(times) = fs::read_dir(day) else {
         return out;
     };
-    let mut times: Vec<_> = times.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut times: Vec<_> = times
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     times.sort();
     times.reverse();
-    let day_s = day.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let day_s = day
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
     for time in times {
-        let time_s = time.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let time_s = time
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         let mut entry = SessionEntry::from_dir(&time);
         entry.label = format!("{day_s} {time_s}");
         out.push(entry);
@@ -2951,11 +3020,7 @@ fn eval_path_resistance(
         } else {
             format!(" ({})", skipped.join(", "))
         };
-        return finish_rule(
-            rule,
-            Verdict::Skip,
-            format!("no resistance windows{extra}"),
-        );
+        return finish_rule(rule, Verdict::Skip, format!("no resistance windows{extra}"));
     }
 
     let mut failed: Vec<&PathResEntry> = Vec::new();
@@ -3002,10 +3067,8 @@ fn eval_path_resistance(
         }
     }
 
-    let measured_vals: Vec<(String, f64)> = measured
-        .iter()
-        .map(|e| (e.name.clone(), e.ohms))
-        .collect();
+    let measured_vals: Vec<(String, f64)> =
+        measured.iter().map(|e| (e.name.clone(), e.ohms)).collect();
     if failed.is_empty() {
         finish_rule_measured(
             rule,
@@ -3026,7 +3089,12 @@ fn eval_path_resistance(
             let op = rule.op.unwrap_or(Op::Lte);
             format!("(need {} {:.0} mΩ)", op_label(op), threshold * 1000.0)
         };
-        finish_rule_measured(rule, Verdict::Fail, format!("{detail} {suffix}"), measured_vals)
+        finish_rule_measured(
+            rule,
+            Verdict::Fail,
+            format!("{detail} {suffix}"),
+            measured_vals,
+        )
     }
 }
 
@@ -3096,7 +3164,11 @@ fn eval_wiring(
         let series = akit.series.get(field)?;
         Some(
             (0..series.len())
-                .filter_map(|i| series.bool_at(i).map(|b| ((series.ts_at(i) / 1000) as i64, b)))
+                .filter_map(|i| {
+                    series
+                        .bool_at(i)
+                        .map(|b| ((series.ts_at(i) / 1000) as i64, b))
+                })
                 .collect(),
         )
     };
@@ -3275,9 +3347,7 @@ fn find_owlet() -> Option<PathBuf> {
         }
     }
     if let Some(base) = env::var_os("LOCALAPPDATA") {
-        let candidate = PathBuf::from(base)
-            .join("PenguinQuality")
-            .join("owlet.exe");
+        let candidate = PathBuf::from(base).join("PenguinQuality").join("owlet.exe");
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -3303,15 +3373,15 @@ fn convert_hoot(owlet: &Path, hoot: &Path) -> Result<PathBuf> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let stem = hoot
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("hoot");
+    let stem = hoot.file_stem().and_then(|s| s.to_str()).unwrap_or("hoot");
     let out = cache.join(format!("{stem}-{stamp}.wpilog"));
     if out.is_file() {
         return Ok(out);
     }
-    eprintln!("converting {}...", hoot.file_name().unwrap_or_default().to_string_lossy());
+    eprintln!(
+        "converting {}...",
+        hoot.file_name().unwrap_or_default().to_string_lossy()
+    );
     let status = Command::new(owlet)
         .arg(hoot)
         .arg(&out)
@@ -3343,8 +3413,8 @@ where
         Some(c) => c.as_ref(),
         None => {
             let src = rule.expr.as_deref().ok_or("missing expr")?;
-            compiled_tmp = CompiledExpr::compile(src)
-                .map_err(|e| format!("compiling expr '{}': {e}", src))?;
+            compiled_tmp =
+                CompiledExpr::compile(src).map_err(|e| format!("compiling expr '{}': {e}", src))?;
             &compiled_tmp
         }
     };
@@ -3359,11 +3429,7 @@ where
                 other
             )
             .into()),
-            Err(err) => Err(format!(
-                "expr '{}': {err}",
-                rule.expr.as_deref().unwrap_or("")
-            )
-            .into()),
+            Err(err) => Err(format!("expr '{}': {err}", rule.expr.as_deref().unwrap_or("")).into()),
         }
     })
 }
@@ -3374,7 +3440,11 @@ fn eval_reboot(
     cache: &mut EvalCache,
 ) -> RuleResult {
     let Some(tl) = tl_ctx else {
-        return finish_rule(rule, Verdict::Skip, "no Timeline window for reboot check".into());
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            "no Timeline window for reboot check".into(),
+        );
     };
     let stats = cache
         .reboot
@@ -3452,7 +3522,11 @@ fn eval_source_gap(
         return finish_rule(rule, Verdict::Skip, "rule has no source".into());
     }
     let Some(tl) = tl_ctx else {
-        return finish_rule(rule, Verdict::Skip, "no Timeline window for Gap check".into());
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            "no Timeline window for Gap check".into(),
+        );
     };
 
     let mut passed_labels = Vec::new();
@@ -3687,10 +3761,7 @@ fn format_outcome(names: &Names, outcome: &FieldOutcome) -> String {
             stat,
             measured,
             expr,
-        } => format!(
-            "{name} {stat}={} (expr: {expr})",
-            format_number(*measured),
-        ),
+        } => format!("{name} {stat}={} (expr: {expr})", format_number(*measured),),
     }
 }
 
@@ -3850,10 +3921,7 @@ fn compute_bool_stats(series: &Series) -> Option<BoolStats> {
 }
 
 /// Zero-copy O(log N + K) bool duration stats over hold-last-value scoped intervals.
-fn compute_bool_stats_in_scope(
-    series: &Series,
-    intervals: &[(u64, u64)],
-) -> Option<BoolStats> {
+fn compute_bool_stats_in_scope(series: &Series, intervals: &[(u64, u64)]) -> Option<BoolStats> {
     if series.is_empty() {
         return None;
     }
@@ -4015,7 +4083,10 @@ fn check_field_cached(
             };
             eval_numeric_stats(rule, field, stats, names)
         }
-        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap | CheckKind::Wiring => {
+        CheckKind::PathResistance
+        | CheckKind::Reboot
+        | CheckKind::SourceGap
+        | CheckKind::Wiring => {
             unreachable!("not a per-field check")
         }
     }
@@ -4152,11 +4223,14 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
             eval_bool_stats(rule, field, stats, &names)
         }
         CheckKind::Min | CheckKind::Max | CheckKind::Last | CheckKind::Delta => {
-            let stats = compute_numeric_stats(series)
-                .ok_or_else(|| format!("{field}: not numeric"))?;
+            let stats =
+                compute_numeric_stats(series).ok_or_else(|| format!("{field}: not numeric"))?;
             eval_numeric_stats(rule, field, stats, &names)
         }
-        CheckKind::PathResistance | CheckKind::Reboot | CheckKind::SourceGap | CheckKind::Wiring => {
+        CheckKind::PathResistance
+        | CheckKind::Reboot
+        | CheckKind::SourceGap
+        | CheckKind::Wiring => {
             unreachable!("not a per-field check")
         }
     }
@@ -4542,7 +4616,8 @@ mod tests {
             min_dropout_ms: None,
             startup_grace_ms: None,
         };
-        let out = eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
+        let out =
+            eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
         assert!(out.ok);
     }
 
@@ -4589,23 +4664,36 @@ mod tests {
             volts.push((t, 11.2));
             pdh.push((t, 12.0));
         }
-        let (r, n) = estimate_resistance(&amps, &volts, &pdh, 0, 200_000, 20.0, 0.2, 0.2)
-            .expect("windows");
+        let (r, n) =
+            estimate_resistance(&amps, &volts, &pdh, 0, 200_000, 20.0, 0.2, 0.2).expect("windows");
         assert!(n > 0);
         assert!((r - 0.02).abs() < 1e-6, "r={r}");
     }
 
     #[test]
     fn failure_spans_from_samples() {
-        let connected = Series::Bool(vec![(0, true), (2_000_000, false), (3_000_000, true), (9_000_000, false)]);
+        let connected = Series::Bool(vec![
+            (0, true),
+            (2_000_000, false),
+            (3_000_000, true),
+            (9_000_000, false),
+        ]);
         let windows = [(1_000_000, 10_000_000)];
         assert_eq!(
             held_spans(&connected, &windows, |v| v == Some(false)),
             vec![(2_000_000, 3_000_000), (9_000_000, 10_000_000)]
         );
         let volts = [(0, 12.0), (4_000_000, 6.5), (5_000_000, 11.0)];
-        assert_eq!(numeric_spans(&volts, &windows, |v| v < 7.0), vec![(4_000_000, 5_000_000)]);
-        let count = [(0, 0.0), (6_000_000, 1.0), (7_000_000, 1.0), (8_000_000, 2.0)];
+        assert_eq!(
+            numeric_spans(&volts, &windows, |v| v < 7.0),
+            vec![(4_000_000, 5_000_000)]
+        );
+        let count = [
+            (0, 0.0),
+            (6_000_000, 1.0),
+            (7_000_000, 1.0),
+            (8_000_000, 2.0),
+        ];
         assert_eq!(
             increases(&count, &windows),
             vec![(6_000_000, 6_000_000), (8_000_000, 8_000_000)]
@@ -4694,10 +4782,8 @@ mod tests {
             leftover: 0,
             series: BTreeMap::new(),
         };
-        log.series.insert(
-            FMS_ATTACHED_FIELD.into(),
-            Series::Bool(vec![(1, false)]),
-        );
+        log.series
+            .insert(FMS_ATTACHED_FIELD.into(), Series::Bool(vec![(1, false)]));
         log.series.insert(
             "/DriverStation/MatchNumber".into(),
             Series::Text(vec![(1, "Q1".into())]),
@@ -4788,17 +4874,61 @@ rules:
         let mut cache = EvalCache::default();
         let dummy_path = Path::new("dummy.wpilog");
 
-        let r0 = eval_rule(&ruleset.rules[0], &ruleset, &log, &enabled, None, &[], &names, dummy_path, None, &mut cache);
+        let r0 = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &log,
+            &enabled,
+            None,
+            &[],
+            &names,
+            dummy_path,
+            None,
+            &mut cache,
+        );
         assert_eq!(r0.verdict, Verdict::Pass, "detail={}", r0.detail);
 
-        let r1 = eval_rule(&ruleset.rules[1], &ruleset, &log, &enabled, None, &[], &names, dummy_path, None, &mut cache);
+        let r1 = eval_rule(
+            &ruleset.rules[1],
+            &ruleset,
+            &log,
+            &enabled,
+            None,
+            &[],
+            &names,
+            dummy_path,
+            None,
+            &mut cache,
+        );
         assert_eq!(r1.verdict, Verdict::Fail, "detail={}", r1.detail);
         assert!(r1.detail.contains("expr: value >= 9.0"));
 
-        let r2 = eval_rule(&ruleset.rules[2], &ruleset, &log, &enabled, None, &[], &names, dummy_path, None, &mut cache);
+        let r2 = eval_rule(
+            &ruleset.rules[2],
+            &ruleset,
+            &log,
+            &enabled,
+            None,
+            &[],
+            &names,
+            dummy_path,
+            None,
+            &mut cache,
+        );
         assert_eq!(r2.verdict, Verdict::Pass, "detail={}", r2.detail);
 
-        let r3 = eval_rule(&ruleset.rules[3], &ruleset, &log, &enabled, None, &[], &names, dummy_path, None, &mut cache);
+        let r3 = eval_rule(
+            &ruleset.rules[3],
+            &ruleset,
+            &log,
+            &enabled,
+            None,
+            &[],
+            &names,
+            dummy_path,
+            None,
+            &mut cache,
+        );
         assert_eq!(r3.verdict, Verdict::Fail, "detail={}", r3.detail);
         assert!(r3.detail.contains("down 0.20s"));
 
@@ -4891,11 +5021,33 @@ rules:
         let mut cache = EvalCache::default();
         let dummy = Path::new("dummy.wpilog");
 
-        let reboot = eval_rule(&ruleset.rules[0], &ruleset, &log, &[], None, &[], &names, dummy, Some(&tl_ctx), &mut cache);
+        let reboot = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &log,
+            &[],
+            None,
+            &[],
+            &names,
+            dummy,
+            Some(&tl_ctx),
+            &mut cache,
+        );
         assert_eq!(reboot.verdict, Verdict::Fail, "detail={}", reboot.detail);
         assert!(reboot.detail.contains("1 reboot(s)"));
 
-        let gap = eval_rule(&ruleset.rules[1], &ruleset, &log, &[], None, &[], &names, dummy, Some(&tl_ctx), &mut cache);
+        let gap = eval_rule(
+            &ruleset.rules[1],
+            &ruleset,
+            &log,
+            &[],
+            None,
+            &[],
+            &names,
+            dummy,
+            Some(&tl_ctx),
+            &mut cache,
+        );
         assert_eq!(gap.verdict, Verdict::Fail, "detail={}", gap.detail);
         assert!(gap.detail.contains("photon missing"));
         assert!(!gap.detail.contains("rio missing"));
@@ -4923,7 +5075,10 @@ rules:
             pdh: None,
             group: None,
         });
-        assert_eq!(names.can_device(10, "canivore").unwrap().name, "Canivore Motor");
+        assert_eq!(
+            names.can_device(10, "canivore").unwrap().name,
+            "Canivore Motor"
+        );
         assert_eq!(names.can_device(10, "rio").unwrap().name, "Rio Motor");
         assert!(names.can_device(10, "other").is_none());
         // Ambiguous CAN ID 10 does not guess on "All networks", while unique CAN ID 39 resolves.
@@ -4937,7 +5092,10 @@ rules:
             pdh: None,
             group: None,
         });
-        assert_eq!(names.can_device(39, "All networks").unwrap().name, "Flywheel");
+        assert_eq!(
+            names.can_device(39, "All networks").unwrap().name,
+            "Flywheel"
+        );
     }
 
     #[test]
@@ -4980,7 +5138,9 @@ devices:
 
     #[test]
     fn template_default_yaml_parses_and_compiles() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules").join("default.yaml");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("rules")
+            .join("default.yaml");
         let ruleset = load_ruleset(&path).unwrap();
         assert!(ruleset.rules.iter().any(|r| r.id == "reboot_during_match"));
         assert!(ruleset.rules.iter().any(|r| r.id == "source_gaps"));
@@ -5189,7 +5349,18 @@ rules:
             let t_eval = Instant::now();
             let mut cache = EvalCache::default();
             for r in &ruleset.rules {
-                let _ = eval_rule(r, &ruleset, &log, &enabled, None, &[], &names, cc_q67, None, &mut cache);
+                let _ = eval_rule(
+                    r,
+                    &ruleset,
+                    &log,
+                    &enabled,
+                    None,
+                    &[],
+                    &names,
+                    cc_q67,
+                    None,
+                    &mut cache,
+                );
             }
             let rules_only_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
             println!(
@@ -5253,13 +5424,35 @@ rules:
         let t1 = Instant::now();
         let mut cache = EvalCache::default();
         for r in &ruleset.rules {
-            let _ = eval_rule(r, &ruleset, &log, &enabled, None, &[], &names, dummy, None, &mut cache);
+            let _ = eval_rule(
+                r,
+                &ruleset,
+                &log,
+                &enabled,
+                None,
+                &[],
+                &names,
+                dummy,
+                None,
+                &mut cache,
+            );
         }
         let eval_cold_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
         let t2 = Instant::now();
         for r in &ruleset.rules {
-            let _ = eval_rule(r, &ruleset, &log, &enabled, None, &[], &names, dummy, None, &mut cache);
+            let _ = eval_rule(
+                r,
+                &ruleset,
+                &log,
+                &enabled,
+                None,
+                &[],
+                &names,
+                dummy,
+                None,
+                &mut cache,
+            );
         }
         let eval_warm_ms = t2.elapsed().as_secs_f64() * 1000.0;
 

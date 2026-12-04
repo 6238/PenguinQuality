@@ -98,7 +98,10 @@ fn rebuild_library() -> Result<ExitCode> {
 }
 
 fn run_report(args: &[String]) -> Result<ExitCode> {
-    if matches!(args.first().map(String::as_str), Some("-h") | Some("--help")) {
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h") | Some("--help")
+    ) {
         print_usage();
         return Ok(ExitCode::SUCCESS);
     }

@@ -14,7 +14,11 @@ use crate::settings;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub const SIM_EXE: &str = if cfg!(windows) { "pq-matchsim.exe" } else { "pq-matchsim" };
+pub const SIM_EXE: &str = if cfg!(windows) {
+    "pq-matchsim.exe"
+} else {
+    "pq-matchsim"
+};
 
 pub fn run_cli(args: &[String]) -> Result<ExitCode> {
     let mut copy = true;
@@ -79,7 +83,11 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
             )
             .into());
         }
-        let sim_target = if copy { copy_exe(&sim_src, &bin)? } else { sim_src };
+        let sim_target = if copy {
+            copy_exe(&sim_src, &bin)?
+        } else {
+            sim_src
+        };
         let sim_ico = bin.join("pq-matchsim.ico");
         fs::write(&sim_ico, icon::ico_bytes(Variant::MatchSim))?;
         made.extend(
@@ -121,7 +129,12 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Write `<name>.lnk` on the Desktop and in the Start Menu (so Start search finds it) with
 /// WScript.Shell. Returns the .lnk paths.
-fn create_shortcut(name: &str, target: &Path, icon: &Path, description: &str) -> Result<Vec<PathBuf>> {
+fn create_shortcut(
+    name: &str,
+    target: &Path,
+    icon: &Path,
+    description: &str,
+) -> Result<Vec<PathBuf>> {
     let workdir = target.parent().unwrap_or(Path::new("."));
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
@@ -143,7 +156,14 @@ fn create_shortcut(name: &str, target: &Path, icon: &Path, description: &str) ->
         desc = ps_quote(description),
     );
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
         .output()
         .map_err(|e| format!("running powershell: {e}"))?;
     if !out.status.success() {

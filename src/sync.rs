@@ -1,4 +1,4 @@
-﻿//! Sync: pull Log Files off SystemCore (rio), Driver Station, and PhotonVision
+//! Sync: pull Log Files off SystemCore (rio), Driver Station, and PhotonVision
 //! into Pacific-Time Day folders, then rebuild each Day's Timeline and write Reports.
 
 use std::collections::HashMap;
@@ -651,7 +651,11 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
             update_status(status.as_ref(), |st| st.prematch_note = note);
         }
         // The first Sync after a Match settles it: a Postmatch, or a note saying why not.
-        if let Some(st) = status.as_ref().and_then(|s| s.lock().ok()).filter(|st| st.match_pending) {
+        if let Some(st) = status
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .filter(|st| st.match_pending)
+        {
             drop(st);
             let got_postmatch = report_key(status.as_ref()) != report_before
                 && status
@@ -693,7 +697,14 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
 fn report_key(status: Option<&Arc<Mutex<LiveStatus>>>) -> Option<String> {
     let st = status?.lock().ok()?;
     let (dir, r) = st.last_report.as_ref()?;
-    Some(format!("{}|{}|{:?}|{:?}|{:?}", dir.display(), r.kind, r.utility_mode, r.event, r.match_number))
+    Some(format!(
+        "{}|{}|{:?}|{:?}|{:?}",
+        dir.display(),
+        r.kind,
+        r.utility_mode,
+        r.event,
+        r.match_number
+    ))
 }
 
 async fn host_reachable(host: &str) -> bool {
@@ -719,10 +730,7 @@ async fn nt4_reachable(host: &str) -> bool {
     .is_some()
 }
 
-async fn sync_once(
-    cfg: &SyncConfig,
-    status: Option<&Arc<Mutex<LiveStatus>>>,
-) -> Result<usize> {
+async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) -> Result<usize> {
     if let Err(err) = rehome_store(&cfg.out) {
         println!("rehome skipped: {err}");
     }
@@ -742,11 +750,17 @@ async fn sync_once(
         }
         // In local Simulation mode (`<robot-repo>/logs`), also cache `<robot-repo>/src/main/deploy`.
         if !cfg.dry_run {
-            if let Some(local_deploy) = from.parent().map(|p| p.join("src").join("main").join("deploy")) {
+            if let Some(local_deploy) = from
+                .parent()
+                .map(|p| p.join("src").join("main").join("deploy"))
+            {
                 if local_deploy.is_dir() {
                     if let Ok(n) = sync_robot_deploy_local(&local_deploy, &deploy_cache) {
                         if n > 0 {
-                            println!("cached {n} robot deploy file(s) → {}", deploy_cache.display());
+                            println!(
+                                "cached {n} robot deploy file(s) → {}",
+                                deploy_cache.display()
+                            );
                         }
                     }
                 }
@@ -766,7 +780,10 @@ async fn sync_once(
                 .await
             {
                 Ok(n) if n > 0 => {
-                    println!("cached {n} robot deploy file(s) → {}", deploy_cache.display());
+                    println!(
+                        "cached {n} robot deploy file(s) → {}",
+                        deploy_cache.display()
+                    );
                 }
                 Ok(_) => {}
                 Err(err) => println!("robot deploy cache skipped ({err})"),
@@ -778,7 +795,10 @@ async fn sync_once(
     if cfg.ds.is_dir() {
         match collect_local(&cfg.ds, LocalSourceKind::DriverStation) {
             Ok(files) => incoming.extend(files),
-            Err(err) => println!("Driver Station ({}) unreadable ({err}) — Gap", cfg.ds.display()),
+            Err(err) => println!(
+                "Driver Station ({}) unreadable ({err}) — Gap",
+                cfg.ds.display()
+            ),
         }
     } else {
         println!("Driver Station folder missing ({}) — Gap", cfg.ds.display());
@@ -786,7 +806,10 @@ async fn sync_once(
 
     // 3. PhotonVision (one or more coprocessors)
     if let Some(photon_from) = &cfg.photon_from {
-        println!("reading PhotonVision Log Files from {}", photon_from.display());
+        println!(
+            "reading PhotonVision Log Files from {}",
+            photon_from.display()
+        );
         match collect_local(photon_from, LocalSourceKind::Photon) {
             Ok(files) => incoming.extend(files),
             Err(err) => println!(
@@ -864,7 +887,10 @@ async fn sync_once(
             for (idx, target) in cfg.photons.iter().enumerate() {
                 match pull_photon_remote_files(target, idx, &cfg.out, &days).await {
                     Ok(n) => copied += n,
-                    Err(err) => println!("PhotonVision ({}) download failed ({err}) — Gap", target.host),
+                    Err(err) => println!(
+                        "PhotonVision ({}) download failed ({err}) — Gap",
+                        target.host
+                    ),
                 }
             }
         }
@@ -872,8 +898,8 @@ async fn sync_once(
 
     if !cfg.dry_run {
         // Resolve Deploy Directory AFTER caching from the robot so the very first Sync uses it.
-        let active_deploy = settings::resolve_deploy_dir(cfg.cli_deploy.as_deref())
-            .or_else(|| cfg.deploy.clone());
+        let active_deploy =
+            settings::resolve_deploy_dir(cfg.cli_deploy.as_deref()).or_else(|| cfg.deploy.clone());
         let mut newest_report: Option<(PathBuf, SavedReport)> = None;
         for day in &days {
             let day_dir = cfg.out.join(&day.day);
@@ -1123,7 +1149,6 @@ fn start_from_path(path: &Path, root: &Path, mtime: SystemTime) -> (i64, bool) {
     (start, false)
 }
 
-
 fn dest_for(dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
     let dest = dir.join(name);
     if dest.is_file() && dest.metadata().map(|m| m.len() == size).unwrap_or(false) {
@@ -1251,8 +1276,7 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
             fs::create_dir_all(&dest_dir)
                 .map_err(|e| format!("creating {}: {e}", dest_dir.display()))?;
             if dest.exists() {
-                fs::remove_file(&dest)
-                    .map_err(|e| format!("replacing {}: {e}", dest.display()))?;
+                fs::remove_file(&dest).map_err(|e| format!("replacing {}: {e}", dest.display()))?;
             }
             fs::copy(&path, &dest)
                 .map_err(|e| format!("cloud copy {} → {}: {e}", path.display(), dest.display()))?;
@@ -1428,7 +1452,8 @@ fn relocate(src: &Path, dest_dir: &Path, name: &str) -> Result<usize> {
     if dest.exists() {
         fs::remove_file(&dest).map_err(|e| format!("replacing {}: {e}", dest.display()))?;
     }
-    fs::rename(src, &dest).map_err(|e| format!("moving {} → {}: {e}", src.display(), dest.display()))?;
+    fs::rename(src, &dest)
+        .map_err(|e| format!("moving {} → {}: {e}", src.display(), dest.display()))?;
     Ok(1)
 }
 
@@ -1482,7 +1507,10 @@ impl client::Handler for AcceptAll {
     }
 }
 
-async fn connect_sftp(host: &str, creds: &[(String, String)]) -> Result<(Handle<AcceptAll>, SftpSession)> {
+async fn connect_sftp(
+    host: &str,
+    creds: &[(String, String)],
+) -> Result<(Handle<AcceptAll>, SftpSession)> {
     let mut last_err: Option<String> = None;
     for (user, pass) in creds {
         let config = client::Config::default();
@@ -1900,7 +1928,10 @@ async fn pull_photon_remote_files(
     pull_needed(&sftp, needed).await
 }
 
-async fn pull_needed(sftp: &SftpSession, needed: Vec<(String, PathBuf, u64, i64)>) -> Result<usize> {
+async fn pull_needed(
+    sftp: &SftpSession,
+    needed: Vec<(String, PathBuf, u64, i64)>,
+) -> Result<usize> {
     let mut copied = 0usize;
     for (remote, dest, _size, start) in needed {
         if let Some(parent) = dest.parent() {
@@ -2085,7 +2116,11 @@ mod tests {
         assert_eq!(mirror_store(&from, &to, false).unwrap(), 1);
         let dest = to.join("2026-11-05").join("16-08-09").join("akit.wpilog");
         assert_eq!(fs::read(&dest).unwrap(), b"abc");
-        assert!(!to.join("2026-11-05").join("16-08-09").join("notes.txt").exists());
+        assert!(!to
+            .join("2026-11-05")
+            .join("16-08-09")
+            .join("notes.txt")
+            .exists());
         assert_eq!(mirror_store(&from, &to, false).unwrap(), 0);
         fs::write(session.join("akit.wpilog"), b"abcdef").unwrap();
         assert_eq!(mirror_store(&from, &to, false).unwrap(), 1);
@@ -2117,7 +2152,11 @@ mod tests {
             Some(FileKind::Photon)
         );
         assert_eq!(
-            photon_dest_name(Some("photonvision.local"), "photonvision-2026-11-05_15-23-01.log", false),
+            photon_dest_name(
+                Some("photonvision.local"),
+                "photonvision-2026-11-05_15-23-01.log",
+                false
+            ),
             "photonvision-2026-11-05_15-23-01.log"
         );
         let multi_name = photon_dest_name(
@@ -2125,7 +2164,10 @@ mod tests {
             "photonvision-2026-11-05_15-23-01.log",
             true,
         );
-        assert_eq!(multi_name, "photon-10-62-38-11_photonvision-2026-11-05_15-23-01.log");
+        assert_eq!(
+            multi_name,
+            "photon-10-62-38-11_photonvision-2026-11-05_15-23-01.log"
+        );
         assert_eq!(crate::timeline::log_kind(&multi_name), Some("photon"));
         assert!(crate::timeline::parse_stamp(&multi_name).is_some());
     }

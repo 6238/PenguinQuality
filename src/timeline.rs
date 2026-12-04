@@ -947,10 +947,7 @@ mod tests {
 
     #[test]
     fn epoch_double_accepts_unix_seconds_or_micros() {
-        assert_eq!(
-            unix_from_epoch_double(1_791_312_127.0),
-            Some(1_791_312_127)
-        );
+        assert_eq!(unix_from_epoch_double(1_791_312_127.0), Some(1_791_312_127));
         assert_eq!(
             unix_from_epoch_double(1_791_312_127_849_488.0),
             Some(1_791_312_127)
@@ -1018,8 +1015,14 @@ mod tests {
 
     #[test]
     fn photon_log_kind_stamp_and_line_coverage() {
-        assert_eq!(log_kind("photonvision-2026-4-5_15-23-01.log"), Some("photon"));
-        assert_eq!(log_kind("photon_2026-11-05_15-23-01.wpilog"), Some("photon"));
+        assert_eq!(
+            log_kind("photonvision-2026-4-5_15-23-01.log"),
+            Some("photon")
+        );
+        assert_eq!(
+            log_kind("photon_2026-11-05_15-23-01.wpilog"),
+            Some("photon")
+        );
         let t = parse_stamp("photonvision-2026-4-5_15-23-01.log").unwrap();
         assert_eq!(stamp_label(t), "2026-04-05_15-23-01");
 

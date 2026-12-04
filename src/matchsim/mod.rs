@@ -44,7 +44,9 @@ pub fn run() -> eframe::Result {
             .with_inner_size([1020.0, 860.0])
             .with_min_inner_size([760.0, 560.0])
             .with_title("PQ Match Simulator")
-            .with_icon(Arc::new(crate::icon::egui_icon(crate::icon::Variant::MatchSim))),
+            .with_icon(Arc::new(crate::icon::egui_icon(
+                crate::icon::Variant::MatchSim,
+            ))),
         renderer: crate::ui::RENDERER,
         ..Default::default()
     };
@@ -133,16 +135,28 @@ impl Sandbox {
         vec![
             ("PENGUIN_QUALITY_HOME", self.pq_home().display().to_string()),
             ("PENGUIN_QUALITY_ROBOT", "127.0.0.1".into()),
-            ("PENGUIN_QUALITY_ROBOT_LOCAL_LOGS", self.robot_logs().display().to_string()),
+            (
+                "PENGUIN_QUALITY_ROBOT_LOCAL_LOGS",
+                self.robot_logs().display().to_string(),
+            ),
             ("PENGUIN_QUALITY_DS", self.ds().display().to_string()),
-            ("PENGUIN_QUALITY_PHOTON_FROM", self.photon().display().to_string()),
+            (
+                "PENGUIN_QUALITY_PHOTON_FROM",
+                self.photon().display().to_string(),
+            ),
             ("PENGUIN_QUALITY_CLOUD", "off".into()),
             ("PENGUIN_QUALITY_SANDBOX", "1".into()),
         ]
     }
 
     fn ensure(&self) {
-        for d in [self.pq_home(), self.robot_logs(), self.robot_deploy(), self.ds(), self.photon()] {
+        for d in [
+            self.pq_home(),
+            self.robot_logs(),
+            self.robot_deploy(),
+            self.ds(),
+            self.photon(),
+        ] {
             let _ = fs::create_dir_all(d);
         }
     }
@@ -170,13 +184,17 @@ impl Sandbox {
 
     /// The robot's deploy differs from `from` (the Rules were edited since the last copy).
     fn deploy_stale(&self, from: &Path) -> bool {
-        let Ok(read) = fs::read_dir(from) else { return false };
+        let Ok(read) = fs::read_dir(from) else {
+            return false;
+        };
         read.flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file() && is_yaml(p))
             .any(|p| {
                 let theirs = fs::read(&p).ok();
-                let ours = p.file_name().and_then(|n| fs::read(self.robot_deploy().join(n)).ok());
+                let ours = p
+                    .file_name()
+                    .and_then(|n| fs::read(self.robot_deploy().join(n)).ok());
                 theirs != ours
             })
     }
@@ -355,7 +373,10 @@ impl SimApp {
             return;
         };
         match self.sandbox.seed_deploy(&deploy) {
-            Ok(n) => self.say(format!("Robot deploy ← {} ({n} YAML file(s))", deploy.display())),
+            Ok(n) => self.say(format!(
+                "Robot deploy ← {} ({n} YAML file(s))",
+                deploy.display()
+            )),
             Err(e) => self.say(format!("Deploy copy failed: {e}")),
         }
         if let Some(rs) = self.ruleset() {
@@ -432,12 +453,21 @@ impl SimApp {
             String::new()
         };
         self.nt.set("/FMSInfo/FMSControlData", Val::Int(word));
-        self.nt.set("/FMSInfo/EventName", Val::Str(if fms { event } else { String::new() }));
-        self.nt.set("/FMSInfo/MatchNumber", Val::Int(if fms { number } else { 0 }));
+        self.nt.set(
+            "/FMSInfo/EventName",
+            Val::Str(if fms { event } else { String::new() }),
+        );
+        self.nt.set(
+            "/FMSInfo/MatchNumber",
+            Val::Int(if fms { number } else { 0 }),
+        );
         self.nt.set("/DriverStation/FMSAttached", Val::Bool(fms));
         self.nt.set("/DriverStation/Enabled", Val::Bool(enabled));
         self.nt.set(&self.utility_field, Val::Str(mode));
-        self.nt.set("/PenguinQuality/Sim/Phase", Val::Str(self.phase.label().into()));
+        self.nt.set(
+            "/PenguinQuality/Sim/Phase",
+            Val::Str(self.phase.label().into()),
+        );
     }
 
     fn enter(&mut self, phase: Phase, secs: u32) {
@@ -579,7 +609,11 @@ impl SimApp {
         let Some(old) = self.ledger.remove(&entry.wpilog) else {
             return;
         };
-        for dir in [self.sandbox.robot_logs(), self.sandbox.ds(), self.sandbox.photon()] {
+        for dir in [
+            self.sandbox.robot_logs(),
+            self.sandbox.ds(),
+            self.sandbox.photon(),
+        ] {
             for name in &old {
                 let _ = fs::remove_file(dir.join(name));
             }
@@ -589,16 +623,24 @@ impl SimApp {
             .into_iter()
             .map(|(e, n)| report_file("postmatch", e.as_deref(), Some(&n)))
             .collect();
-        let prematch_prefix = entry
-            .utility_mode()
-            .map(|m| report_file("prematch", None, Some(m)).trim_end_matches(".json").to_string());
-        let Ok(days) = fs::read_dir(self.sandbox.library()) else { return };
+        let prematch_prefix = entry.utility_mode().map(|m| {
+            report_file("prematch", None, Some(m))
+                .trim_end_matches(".json")
+                .to_string()
+        });
+        let Ok(days) = fs::read_dir(self.sandbox.library()) else {
+            return;
+        };
         let mut removed = 0;
         for day in days.flatten().map(|d| d.path()).filter(|p| p.is_dir()) {
-            let Ok(files) = fs::read_dir(&day) else { continue };
+            let Ok(files) = fs::read_dir(&day) else {
+                continue;
+            };
             for f in files.flatten() {
                 let name = f.file_name().to_string_lossy().into_owned();
-                let stale_log = old.iter().any(|o| name == *o || name.ends_with(&format!("_{o}")));
+                let stale_log = old
+                    .iter()
+                    .any(|o| name == *o || name.ends_with(&format!("_{o}")));
                 let stale_report = report_names.contains(&name)
                     || prematch_prefix
                         .as_deref()
@@ -611,7 +653,9 @@ impl SimApp {
             }
         }
         if removed > 0 {
-            self.say(format!("Replay: removed {removed} old copy/Report file(s) from the sandbox Library"));
+            self.say(format!(
+                "Replay: removed {removed} old copy/Report file(s) from the sandbox Library"
+            ));
         }
     }
 
@@ -688,7 +732,11 @@ impl SimApp {
 
     fn pq_exe() -> Option<PathBuf> {
         let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        let name = if cfg!(windows) { "penguin-quality.exe" } else { "penguin-quality" };
+        let name = if cfg!(windows) {
+            "penguin-quality.exe"
+        } else {
+            "penguin-quality"
+        };
         let p = dir.join(name);
         p.is_file().then_some(p)
     }
@@ -698,7 +746,9 @@ impl SimApp {
             return;
         }
         let Some(exe) = Self::pq_exe() else {
-            self.say("penguin-quality.exe not found next to the simulator — run `cargo build --release`");
+            self.say(
+                "penguin-quality.exe not found next to the simulator — run `cargo build --release`",
+            );
             return;
         };
         self.sandbox.ensure();
@@ -725,7 +775,10 @@ impl SimApp {
                 if let Some(err) = child.stderr.take() {
                     pipe_to_log(err, Arc::clone(&self.log));
                 }
-                self.say(format!("Launched Penguin Quality (sandbox) — pid {}", child.id()));
+                self.say(format!(
+                    "Launched Penguin Quality (sandbox) — pid {}",
+                    child.id()
+                ));
                 self.pq = Some(PqChild(child));
             }
             Err(e) => self.say(format!("Launch failed: {e}")),
@@ -742,7 +795,9 @@ impl SimApp {
         self.stop_pq();
         self.abort();
         match self.sandbox.reset() {
-            Ok(()) => self.say("Sandbox reset: Library, Silences, settings, and robot logs cleared"),
+            Ok(()) => {
+                self.say("Sandbox reset: Library, Silences, settings, and robot logs cleared")
+            }
             Err(e) => self.say(format!("Reset failed: {e}")),
         }
         self.ledger.clear();
@@ -806,7 +861,11 @@ impl eframe::App for SimApp {
         ctx.request_repaint_after(Duration::from_millis(250));
 
         egui::TopBottomPanel::top("top")
-            .frame(Frame::NONE.fill(PANEL).inner_margin(Margin::symmetric(20, 12)))
+            .frame(
+                Frame::NONE
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(20, 12)),
+            )
             .show(ctx, |ui| self.header(ui));
 
         egui::CentralPanel::default()
@@ -863,13 +922,19 @@ fn button(ui: &mut Ui, text: &str, primary: bool, enabled: bool) -> bool {
 
 fn secs(ui: &mut Ui, label: &str, v: &mut u32, max: u32) -> bool {
     ui.label(RichText::new(label).color(MUTED).size(13.0));
-    ui.add(egui::DragValue::new(v).range(0..=max).suffix(" s")).changed()
+    ui.add(egui::DragValue::new(v).range(0..=max).suffix(" s"))
+        .changed()
 }
 
 impl SimApp {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("PQ Match Simulator").color(AMBER).size(20.0).strong());
+            ui.label(
+                RichText::new("PQ Match Simulator")
+                    .color(AMBER)
+                    .size(20.0)
+                    .strong(),
+            );
             ui.add_space(12.0);
             // Penguin Quality connects briefly every few seconds; count who's been by lately.
             let clients = self.nt.recent_clients(Duration::from_secs(10));
@@ -885,15 +950,31 @@ impl SimApp {
             };
             chip(ui, "NT4", &nt_text, nt_color);
             let verdict = self.nt.client_value("/PenguinQuality/Verdict");
-            let label = self.nt.client_value("/PenguinQuality/VerdictLabel").unwrap_or_default();
+            let label = self
+                .nt
+                .client_value("/PenguinQuality/VerdictLabel")
+                .unwrap_or_default();
             match verdict.as_deref() {
                 Some(v) => {
-                    let color = if v.eq_ignore_ascii_case("red") { RED } else { GREEN };
-                    chip(ui, "Robot LED", &format!("{} · {label}", v.to_ascii_uppercase()), color);
+                    let color = if v.eq_ignore_ascii_case("red") {
+                        RED
+                    } else {
+                        GREEN
+                    };
+                    chip(
+                        ui,
+                        "Robot LED",
+                        &format!("{} · {label}", v.to_ascii_uppercase()),
+                        color,
+                    );
                 }
                 None => chip(ui, "Robot LED", "no Verdict yet", MUTED),
             }
-            let pq = if self.pq.is_some() { ("running", GREEN) } else { ("not running", MUTED) };
+            let pq = if self.pq.is_some() {
+                ("running", GREEN)
+            } else {
+                ("not running", MUTED)
+            };
             chip(ui, "Penguin Quality", pq.0, pq.1);
         });
         if self.outside_pq() {
@@ -926,14 +1007,26 @@ impl SimApp {
                 .and_then(|i| self.entries.get(i))
                 .map(|e| e.label.clone());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(self.phase.label()).color(self.phase.color()).size(30.0).strong());
+                ui.label(
+                    RichText::new(self.phase.label())
+                        .color(self.phase.color())
+                        .size(30.0)
+                        .strong(),
+                );
                 if self.phase != Phase::Pit {
-                    let left = self.phase_until.saturating_duration_since(Instant::now()).as_secs();
+                    let left = self
+                        .phase_until
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
                     ui.label(RichText::new(format!("{left}s")).color(MUTED).size(20.0));
                 } else if self.cfg.auto_advance {
                     let left = (self.cfg.pit_gap_s as u64)
                         .saturating_sub(self.pit_since.elapsed().as_secs());
-                    ui.label(RichText::new(format!("next in {left}s")).color(MUTED).size(16.0));
+                    ui.label(
+                        RichText::new(format!("next in {left}s"))
+                            .color(MUTED)
+                            .size(16.0),
+                    );
                 }
             });
             if let Some(l) = &entry_label {
@@ -953,7 +1046,12 @@ impl SimApp {
                         self.play(i);
                     }
                 }
-                if button(ui, "▶ Play selected", false, in_pit && self.selected.is_some()) {
+                if button(
+                    ui,
+                    "▶ Play selected",
+                    false,
+                    in_pit && self.selected.is_some(),
+                ) {
                     if let Some(i) = self.selected {
                         self.play(i);
                     }
@@ -1031,9 +1129,12 @@ impl SimApp {
                 if self.scan.running.load(Ordering::SeqCst) {
                     ui.spinner();
                     ui.label(
-                        RichText::new(format!("reading logs… {}", self.scan.progress.load(Ordering::Relaxed)))
-                            .color(MUTED)
-                            .size(12.0),
+                        RichText::new(format!(
+                            "reading logs… {}",
+                            self.scan.progress.load(Ordering::Relaxed)
+                        ))
+                        .color(MUTED)
+                        .size(12.0),
                     );
                 }
             });
@@ -1046,7 +1147,8 @@ impl SimApp {
                     .unwrap_or_else(|| "none".into());
                 ui.label(RichText::new(folder).color(TEXT).size(12.0));
                 if button(ui, "Choose folder…", false, true) {
-                    let mut d = rfd::FileDialog::new().set_title("Folder of past Matches (season, event, or Library)");
+                    let mut d = rfd::FileDialog::new()
+                        .set_title("Folder of past Matches (season, event, or Library)");
                     if let Some(c) = &self.cfg.corpus {
                         d = d.set_directory(c);
                     }
@@ -1056,10 +1158,18 @@ impl SimApp {
                         self.rescan();
                     }
                 }
-                if button(ui, "Rescan", false, !self.scan.running.load(Ordering::SeqCst)) {
+                if button(
+                    ui,
+                    "Rescan",
+                    false,
+                    !self.scan.running.load(Ordering::SeqCst),
+                ) {
                     self.rescan();
                 }
-                if ui.checkbox(&mut self.cfg.matches_only, "Matches & Prematch only").changed() {
+                if ui
+                    .checkbox(&mut self.cfg.matches_only, "Matches & Prematch only")
+                    .changed()
+                {
                     self.save();
                 }
             });
@@ -1135,16 +1245,23 @@ impl SimApp {
                     }
                 });
             ui.label(
-                RichText::new("Click to select · double-click to play · right-click to move the ▶ cursor")
-                    .color(MUTED)
-                    .size(11.0),
+                RichText::new(
+                    "Click to select · double-click to play · right-click to move the ▶ cursor",
+                )
+                .color(MUTED)
+                .size(11.0),
             );
         });
     }
 
     fn pq_card(&mut self, ui: &mut Ui) {
         card(ui, LINE, |ui| {
-            ui.label(RichText::new("Penguin Quality (sandbox)").color(ICE).size(16.0).strong());
+            ui.label(
+                RichText::new("Penguin Quality (sandbox)")
+                    .color(ICE)
+                    .size(16.0)
+                    .strong(),
+            );
             ui.label(
                 RichText::new("Runs with its own Library, settings, and Silences, pointed at this simulator. Your real Library and Google Drive are never touched.")
                     .color(MUTED)
@@ -1163,9 +1280,13 @@ impl SimApp {
                     self.reset_sandbox();
                 }
                 if button(ui, "Open sandbox folder", false, true) {
-                    let _ = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" })
-                        .arg(&self.sandbox.root)
-                        .spawn();
+                    let _ = Command::new(if cfg!(windows) {
+                        "explorer"
+                    } else {
+                        "xdg-open"
+                    })
+                    .arg(&self.sandbox.root)
+                    .spawn();
                 }
             });
             ui.add_space(6.0);
@@ -1193,21 +1314,25 @@ impl SimApp {
                     self.apply_deploy();
                 }
             });
-            egui::CollapsingHeader::new(RichText::new("Run it yourself (cargo run)").color(MUTED).size(13.0))
-                .id_salt("env")
-                .show(ui, |ui| {
-                    let mut text = String::new();
-                    for (k, v) in self.sandbox.env() {
-                        text.push_str(&format!("$env:{k} = '{v}'\n"));
-                    }
-                    text.push_str("cargo run --release");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut text)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY)
-                            .interactive(true),
-                    );
-                });
+            egui::CollapsingHeader::new(
+                RichText::new("Run it yourself (cargo run)")
+                    .color(MUTED)
+                    .size(13.0),
+            )
+            .id_salt("env")
+            .show(ui, |ui| {
+                let mut text = String::new();
+                for (k, v) in self.sandbox.env() {
+                    text.push_str(&format!("$env:{k} = '{v}'\n"));
+                }
+                text.push_str("cargo run --release");
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .interactive(true),
+                );
+            });
         });
     }
 

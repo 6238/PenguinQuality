@@ -36,7 +36,8 @@ impl Writer {
     fn record(&mut self, entry: u32, ts: u64, payload: &[u8]) {
         self.buf.push(0b0111_1111);
         self.buf.extend_from_slice(&entry.to_le_bytes());
-        self.buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.buf
+            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
         self.buf.extend_from_slice(&ts.to_le_bytes());
         self.buf.extend_from_slice(payload);
     }
@@ -154,7 +155,13 @@ pub fn write_prematch_log(
         .unwrap_or_default();
     let clean: String = mode
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("akit_{stamp}_prematch_{clean}.wpilog"));

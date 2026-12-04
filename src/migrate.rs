@@ -59,7 +59,10 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
     let plan = plan(&a.src, &a.dest);
     print_plan(&a, &plan);
     if !a.apply {
-        println!("\ndry run — nothing written. Add --apply to {}.", if a.move_files { "move" } else { "copy" });
+        println!(
+            "\ndry run — nothing written. Add --apply to {}.",
+            if a.move_files { "move" } else { "copy" }
+        );
         return Ok(ExitCode::SUCCESS);
     }
     apply(&a, &plan)?;
@@ -84,7 +87,9 @@ fn parse(args: &[String]) -> Result<Option<Args>> {
             "--reports" => a.reports = true,
             "--deploy" => {
                 i += 1;
-                a.deploy = Some(report::clean_user_path(args.get(i).ok_or("--deploy needs a path")?));
+                a.deploy = Some(report::clean_user_path(
+                    args.get(i).ok_or("--deploy needs a path")?,
+                ));
             }
             "-h" | "--help" => {
                 eprintln!(
@@ -116,7 +121,11 @@ fn plan(src: &Path, dest: &Path) -> Vec<Planned> {
     let mut claimed: BTreeMap<(String, String), u64> = BTreeMap::new();
     let mut out = Vec::new();
     for path in files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
         if name.eq_ignore_ascii_case("desktop.ini") || name.starts_with('.') {
             continue;
         }
@@ -124,12 +133,20 @@ fn plan(src: &Path, dest: &Path) -> Vec<Planned> {
         let rel = path.strip_prefix(src).unwrap_or(&path).to_path_buf();
         // Converting in place: files already in a Day folder or in _legacy stay where they are,
         // so a re-run (or a run after an interruption) only picks up what's left.
-        let top = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or("");
+        let top = rel
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("");
         if src == dest && (timeline::is_day_name(top) || top == LEGACY) {
             continue;
         }
         if timeline::log_kind(&name).is_none() || size == 0 {
-            out.push(Planned { src: path, size, action: Action::Legacy { rel } });
+            out.push(Planned {
+                src: path,
+                size,
+                action: Action::Legacy { rel },
+            });
             continue;
         }
         let day = timeline::pacific_day(log_start(&path));
@@ -158,7 +175,10 @@ fn plan(src: &Path, dest: &Path) -> Vec<Planned> {
                     out.push(Planned {
                         src: path.clone(),
                         size,
-                        action: Action::Place { day: day.clone(), name: final_name.clone() },
+                        action: Action::Place {
+                            day: day.clone(),
+                            name: final_name.clone(),
+                        },
                     });
                     break;
                 }
@@ -195,11 +215,19 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 /// When a Log File started: the stamp in its name, else a Day folder it sits in, else its
 /// modified time (same order Sync uses).
 fn log_start(path: &Path) -> i64 {
-    if let Some(t) = path.file_name().and_then(|n| n.to_str()).and_then(timeline::parse_stamp) {
+    if let Some(t) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(timeline::parse_stamp)
+    {
         return t;
     }
     for anc in path.ancestors().skip(1).take(2) {
-        if let Some(noon) = anc.file_name().and_then(|n| n.to_str()).and_then(timeline::day_noon) {
+        if let Some(noon) = anc
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(timeline::day_noon)
+        {
             return noon;
         }
     }
@@ -230,7 +258,10 @@ fn print_plan(a: &Args, plan: &[Planned]) {
     }
     println!("{} → {}", a.src.display(), a.dest.display());
     for (day, (n, bytes)) in &days {
-        println!("  {day}  {n:>3} Log File(s)  {:>8.1} MB", *bytes as f64 / 1e6);
+        println!(
+            "  {day}  {n:>3} Log File(s)  {:>8.1} MB",
+            *bytes as f64 / 1e6
+        );
     }
     let total: u64 = days.values().map(|d| d.1).sum();
     println!(
@@ -243,7 +274,11 @@ fn print_plan(a: &Args, plan: &[Planned]) {
     if renamed > 0 {
         println!("{renamed} file(s) share a name with a different file and get a -2/-3 suffix");
     }
-    for p in plan.iter().filter(|p| matches!(p.action, Action::Legacy { .. })).take(8) {
+    for p in plan
+        .iter()
+        .filter(|p| matches!(p.action, Action::Legacy { .. }))
+        .take(8)
+    {
         if let Action::Legacy { rel } = &p.action {
             println!("  {LEGACY}/{}", rel.display());
         }
@@ -252,7 +287,10 @@ fn print_plan(a: &Args, plan: &[Planned]) {
 
 fn apply(a: &Args, plan: &[Planned]) -> Result<()> {
     let mut touched: Vec<String> = Vec::new();
-    let total = plan.iter().filter(|p| !matches!(p.action, Action::AlreadyThere { .. })).count();
+    let total = plan
+        .iter()
+        .filter(|p| !matches!(p.action, Action::AlreadyThere { .. }))
+        .count();
     let mut done = 0usize;
     for p in plan {
         let dest = match &p.action {
@@ -274,7 +312,10 @@ fn apply(a: &Args, plan: &[Planned]) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         done += 1;
-        println!("[{done}/{total}] {}", dest.strip_prefix(&a.dest).unwrap_or(&dest).display());
+        println!(
+            "[{done}/{total}] {}",
+            dest.strip_prefix(&a.dest).unwrap_or(&dest).display()
+        );
         transfer(&p.src, &dest, a.move_files)
             .map_err(|e| format!("{} → {}: {e}", p.src.display(), dest.display()))?;
     }
@@ -373,18 +414,37 @@ mod tests {
             .collect();
         assert_eq!(places, vec!["2026-04-10"; 3]);
         assert!(p.iter().any(|x| x.action
-            == Action::Legacy { rel: PathBuf::from("DCMP").join("CANCMP_Q17").join("test-report.html") }));
+            == Action::Legacy {
+                rel: PathBuf::from("DCMP")
+                    .join("CANCMP_Q17")
+                    .join("test-report.html")
+            }));
 
-        let a = Args { src: src.clone(), dest: dest.clone(), apply: true, move_files: false, reports: false, deploy: None };
+        let a = Args {
+            src: src.clone(),
+            dest: dest.clone(),
+            apply: true,
+            move_files: false,
+            reports: false,
+            deploy: None,
+        };
         apply(&a, &p).unwrap();
         let day = dest.join("2026-04-10");
         assert!(day.join("timeline.json").is_file());
-        assert!(day.join("akit_26-04-10_22-00-43_cancmp_q17.wpilog").is_file());
-        assert!(q17.join("akit_26-04-10_21-58-05_cancmp_q17.wpilog").is_file(), "copy keeps source");
+        assert!(day
+            .join("akit_26-04-10_22-00-43_cancmp_q17.wpilog")
+            .is_file());
+        assert!(
+            q17.join("akit_26-04-10_21-58-05_cancmp_q17.wpilog")
+                .is_file(),
+            "copy keeps source"
+        );
 
         // Re-running finds everything already there.
         let again = plan(&src, &dest);
-        assert!(again.iter().all(|x| !matches!(x.action, Action::Place { .. })));
+        assert!(again
+            .iter()
+            .all(|x| !matches!(x.action, Action::Place { .. })));
     }
 
     #[test]
@@ -403,7 +463,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(names, vec!["rio_2026-04-10_21-58-02.hoot", "rio_2026-04-10_21-58-02-2.hoot"]);
+        assert_eq!(
+            names,
+            vec![
+                "rio_2026-04-10_21-58-02.hoot",
+                "rio_2026-04-10_21-58-02-2.hoot"
+            ]
+        );
     }
 }
 
@@ -419,11 +485,29 @@ mod in_place_tests {
         fs::create_dir_all(&q).unwrap();
         fs::write(q.join("akit_26-09-19_18-48-24_cc_q12.wpilog"), b"a").unwrap();
         fs::write(q.join("postmatch.json"), b"{}").unwrap();
-        let a = Args { src: root.clone(), dest: root.clone(), apply: true, move_files: true, reports: false, deploy: None };
+        let a = Args {
+            src: root.clone(),
+            dest: root.clone(),
+            apply: true,
+            move_files: true,
+            reports: false,
+            deploy: None,
+        };
         apply(&a, &plan(&root, &root)).unwrap();
-        assert!(root.join("2026-09-19").join("akit_26-09-19_18-48-24_cc_q12.wpilog").is_file());
-        assert!(root.join(LEGACY).join("ChezyChamps").join("cc_Q12").join("postmatch.json").is_file());
-        assert!(!root.join("ChezyChamps").exists(), "emptied event folders are removed");
+        assert!(root
+            .join("2026-09-19")
+            .join("akit_26-09-19_18-48-24_cc_q12.wpilog")
+            .is_file());
+        assert!(root
+            .join(LEGACY)
+            .join("ChezyChamps")
+            .join("cc_Q12")
+            .join("postmatch.json")
+            .is_file());
+        assert!(
+            !root.join("ChezyChamps").exists(),
+            "emptied event folders are removed"
+        );
         assert!(plan(&root, &root).is_empty());
     }
 }

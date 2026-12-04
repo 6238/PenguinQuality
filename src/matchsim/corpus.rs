@@ -86,13 +86,18 @@ impl Entry {
 
     /// The last Utility Mode name, for a Prematch replay.
     pub fn utility_mode(&self) -> Option<&str> {
-        self.spans.iter().rev().find_map(|s| s.utility_mode.as_deref())
+        self.spans
+            .iter()
+            .rev()
+            .find_map(|s| s.utility_mode.as_deref())
     }
 
     pub fn match_labels(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for s in &self.spans {
-            let Some(n) = s.match_number.as_deref() else { continue };
+            let Some(n) = s.match_number.as_deref() else {
+                continue;
+            };
             let label = match &s.event {
                 Some(e) if !e.is_empty() => format!("{e} {n}"),
                 _ => n.to_string(),
@@ -255,9 +260,7 @@ fn build_entry(group: Vec<RobotLog>, files: &[(PathBuf, FileRole, i64)], folder:
     let companions: Vec<PathBuf> = files
         .iter()
         .filter(|(_, role, s)| {
-            *role != FileRole::Robot
-                && *s >= start_unix - COMPANION_LEAD_S
-                && *s <= end_unix
+            *role != FileRole::Robot && *s >= start_unix - COMPANION_LEAD_S && *s <= end_unix
         })
         .map(|(p, _, _)| p.clone())
         .collect();
@@ -293,7 +296,9 @@ fn build_entry(group: Vec<RobotLog>, files: &[(PathBuf, FileRole, i64)], folder:
             .to_string(),
     };
     if group.len() > 1 {
-        entry.label.push_str(&format!(" · {} robot logs (rebooted)", group.len()));
+        entry
+            .label
+            .push_str(&format!(" · {} robot logs (rebooted)", group.len()));
     }
     entry
 }
@@ -416,7 +421,9 @@ pub fn restamp(name: &str, unix: i64) -> String {
 
 /// When the last robot log in `dir` ends (unix), so the next replay can start after it.
 pub fn robot_logs_end(dir: &Path) -> i64 {
-    let Ok(read) = fs::read_dir(dir) else { return 0 };
+    let Ok(read) = fs::read_dir(dir) else {
+        return 0;
+    };
     read.flatten()
         .filter_map(|e| {
             let p = e.path();
@@ -505,7 +512,11 @@ mod tests {
             "photonvision-2026-3-4_15-23-01.log",
         ] {
             let new = restamp(name, 1_800_000_000);
-            assert_eq!(timeline::parse_stamp(&new), Some(1_800_000_000), "{name} -> {new}");
+            assert_eq!(
+                timeline::parse_stamp(&new),
+                Some(1_800_000_000),
+                "{name} -> {new}"
+            );
             let ext = name.rsplit('.').next().unwrap();
             assert!(new.ends_with(ext));
         }
@@ -560,9 +571,24 @@ mod tests {
     #[test]
     fn reboot_logs_of_one_match_become_one_entry() {
         let logs = vec![
-            (PathBuf::from("a.wpilog"), 1_000, 90, vec![span("17", 63, 88)]),
-            (PathBuf::from("b.wpilog"), 1_158, 300, vec![span("17", 0, 295)]),
-            (PathBuf::from("c.wpilog"), 3_000, 400, vec![span("23", 50, 380)]),
+            (
+                PathBuf::from("a.wpilog"),
+                1_000,
+                90,
+                vec![span("17", 63, 88)],
+            ),
+            (
+                PathBuf::from("b.wpilog"),
+                1_158,
+                300,
+                vec![span("17", 0, 295)],
+            ),
+            (
+                PathBuf::from("c.wpilog"),
+                3_000,
+                400,
+                vec![span("23", 50, 380)],
+            ),
         ];
         let groups = group_logs(logs);
         assert_eq!(groups.len(), 2);

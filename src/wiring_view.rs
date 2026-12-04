@@ -433,9 +433,11 @@ fn bus_section(
             status_chips(ui, bus);
             if !bus.ordered {
                 ui.label(
-                    RichText::new("Order is the devices: list in the Names File, not a checked wire order.")
-                        .color(DIM)
-                        .size(12.0),
+                    RichText::new(
+                        "Order is the devices: list in the Names File, not a checked wire order.",
+                    )
+                    .color(DIM)
+                    .size(12.0),
                 );
             }
             let key = format!("{context}/{}", bus.name);
@@ -600,12 +602,16 @@ pub fn bus_map(ui: &mut Ui, bus: &BusView, context: &str) {
         FontId::proportional(11.0),
         MUTED,
     );
-    ui.interact(hub, ui.id().with(("hub", context, &bus.name)), Sense::hover())
-        .on_hover_text(if bus.hub_down {
-            "Every device on this bus dropped at the same moment."
-        } else {
-            "Bus controller. The chain starts here."
-        });
+    ui.interact(
+        hub,
+        ui.id().with(("hub", context, &bus.name)),
+        Sense::hover(),
+    )
+    .on_hover_text(if bus.hub_down {
+        "Every device on this bus dropped at the same moment."
+    } else {
+        "Bus controller. The chain starts here."
+    });
 
     // Devices.
     for (i, device) in bus.devices.iter().enumerate() {

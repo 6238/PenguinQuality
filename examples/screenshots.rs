@@ -49,7 +49,10 @@ impl Ctx {
         let r = self.ps(pid, "click", &["-Name", name]);
         let ok = r.starts_with("clicked");
         if !ok {
-            println!("   (click '{name}' failed: {})", r.lines().next().unwrap_or(""));
+            println!(
+                "   (click '{name}' failed: {})",
+                r.lines().next().unwrap_or("")
+            );
         }
         sleep(0.8);
         ok
@@ -81,7 +84,13 @@ struct Sandbox {
 }
 
 fn launch_pq(sb: &Sandbox, extra_env: &[(&str, &str)]) -> Child {
-    let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("penguin-quality.exe");
+    let exe = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("penguin-quality.exe");
     let mut c = Command::new(exe);
     c.env("PENGUIN_QUALITY_HOME", &sb.home)
         .env("PENGUIN_QUALITY_ROBOT", format!("127.0.0.1:{PORT}"))
@@ -141,7 +150,16 @@ fn play(nt: &NtServer, sb: &Sandbox, e: &Entry, clock: &mut i64) -> Option<Strin
     sleep(5.0);
     let (start, anchor) = corpus::place(e, chrono::Utc::now().timestamp(), *clock);
     *clock = start + e.duration_s;
-    corpus::drop_entry(e, &DropDirs { robot_logs: &sb.logs, ds: &sb.ds, photon: &sb.photon }, anchor).unwrap();
+    corpus::drop_entry(
+        e,
+        &DropDirs {
+            robot_logs: &sb.logs,
+            ds: &sb.ds,
+            photon: &sb.photon,
+        },
+        anchor,
+    )
+    .unwrap();
     nt.clear_client_values();
     fms(nt, false, false);
     let v = wait_led(nt, 180);
@@ -160,8 +178,17 @@ fn sim_shots(ctx: &mut Ctx, base: &Path, season: &Path, design_deploy: &Path) {
         "pit_gap_s": 30, "auto_advance": false, "matches_only": true
     });
     std::fs::write(simdir.join("matchsim.json"), cfg.to_string()).unwrap();
-    let sim_exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("pq-matchsim.exe");
-    let mut sim = Command::new(sim_exe).env("PENGUIN_QUALITY_HOME", &simhome).spawn().unwrap();
+    let sim_exe = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("pq-matchsim.exe");
+    let mut sim = Command::new(sim_exe)
+        .env("PENGUIN_QUALITY_HOME", &simhome)
+        .spawn()
+        .unwrap();
     let spid = sim.id();
     place(&ctx, spid);
     sleep(12.0);
@@ -185,16 +212,24 @@ fn sim_shots(ctx: &mut Ctx, base: &Path, season: &Path, design_deploy: &Path) {
     ctx.shot(spid, "sim-utility-mode-running");
     sleep(10.0);
     // a normal (non-sandbox) Penguin Quality pointed at the simulator
-    let mut outside = launch_pq(&Sandbox {
-        home: base.join("Outside"), logs: base.join("Outside/logs"), ds: base.join("Outside/ds"), photon: base.join("Outside/photon"),
-    }, &[("PENGUIN_QUALITY_ROBOT", "127.0.0.1")]);
+    let mut outside = launch_pq(
+        &Sandbox {
+            home: base.join("Outside"),
+            logs: base.join("Outside/logs"),
+            ds: base.join("Outside/ds"),
+            photon: base.join("Outside/photon"),
+        },
+        &[("PENGUIN_QUALITY_ROBOT", "127.0.0.1")],
+    );
     sleep(10.0);
     ctx.shot(spid, "sim-outside-pq-warning");
     ctx.scroll(spid, -40);
     ctx.shot(spid, "sim-log");
     let _ = outside.kill();
     let _ = sim.kill();
-    let _ = Command::new("taskkill").args(["/IM", "penguin-quality.exe", "/F"]).output();
+    let _ = Command::new("taskkill")
+        .args(["/IM", "penguin-quality.exe", "/F"])
+        .output();
 }
 
 fn main() {
@@ -205,7 +240,11 @@ fn main() {
     if a.get(5).map(String::as_str) == Some("sim") {
         let base = PathBuf::from(&a[4]);
         let _ = std::fs::remove_dir_all(base.join("SimHome"));
-        let mut ctx = Ctx { ps1: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/screenshots/pq-ui.ps1"), out: root.join("out-sim"), n: 39 };
+        let mut ctx = Ctx {
+            ps1: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/screenshots/pq-ui.ps1"),
+            out: root.join("out-sim"),
+            n: 39,
+        };
         let _ = std::fs::remove_dir_all(&ctx.out);
         std::fs::create_dir_all(&ctx.out).unwrap();
         sim_shots(&mut ctx, &base, &season, &design_deploy);
@@ -238,17 +277,32 @@ fn main() {
     let mut entries: Vec<Entry> = Vec::new();
     for day in ["2026-04-10", "2026-04-11"] {
         entries.extend(
-            corpus::scan(&season.join(day), Some(&rs), &root.join("scan.json"), &AtomicUsize::new(0))
-                .into_iter()
-                .filter(|e| e.kind == EntryKind::Match),
+            corpus::scan(
+                &season.join(day),
+                Some(&rs),
+                &root.join("scan.json"),
+                &AtomicUsize::new(0),
+            )
+            .into_iter()
+            .filter(|e| e.kind == EntryKind::Match),
         );
     }
     for e in &entries {
         println!("  {}", e.label);
     }
-    let find = |s: &str| entries.iter().find(|e| e.label.starts_with(s)).cloned().unwrap();
+    let find = |s: &str| {
+        entries
+            .iter()
+            .find(|e| e.label.starts_with(s))
+            .cloned()
+            .unwrap()
+    };
 
-    let mut ctx = Ctx { ps1: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/screenshots/pq-ui.ps1"), out: out.clone(), n: 0 };
+    let mut ctx = Ctx {
+        ps1: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tools/screenshots/pq-ui.ps1"),
+        out: out.clone(),
+        n: 0,
+    };
     let nt = NtServer::start(PORT);
     nt.set_online(false);
     fms(&nt, false, false);
@@ -275,7 +329,10 @@ fn main() {
     ctx.ps(pid, "keys", &["-Text", "Q18"]);
     sleep(1.2);
     ctx.shot(pid, "prematch-checklist-fresh");
-    for label in ["Fresh charged battery installed & strapped", "Bumpers bolted & correct alliance color"] {
+    for label in [
+        "Fresh charged battery installed & strapped",
+        "Bumpers bolted & correct alliance color",
+    ] {
         ctx.click(pid, label);
     }
     ctx.shot(pid, "prematch-checklist-partial");
@@ -295,7 +352,12 @@ fn main() {
         let mut i = 0;
         for bus in &layout.buses {
             for d in &bus.chain {
-                let key = format!("/PenguinQuality/Wiring/{}/{}-{}", bus.name, d.kind.key_name(), d.id);
+                let key = format!(
+                    "/PenguinQuality/Wiring/{}/{}-{}",
+                    bus.name,
+                    d.kind.key_name(),
+                    d.id
+                );
                 // a couple of flaky / dropped devices so the live map has something to say
                 let connected = !(i == 7 || i == 8);
                 nt.set(&format!("{key}/Connected"), Val::Bool(connected));
@@ -309,8 +371,17 @@ fn main() {
     sleep(2.0);
     // flip a device mid-watch so it shows as flaky
     if let Some(layout) = &names.wiring {
-        if let Some(d) = layout.buses.first().and_then(|b| b.chain.get(3).map(|d| (b.name.clone(), d.clone()))) {
-            let key = format!("/PenguinQuality/Wiring/{}/{}-{}/Connected", d.0, d.1.kind.key_name(), d.1.id);
+        if let Some(d) = layout
+            .buses
+            .first()
+            .and_then(|b| b.chain.get(3).map(|d| (b.name.clone(), d.clone())))
+        {
+            let key = format!(
+                "/PenguinQuality/Wiring/{}/{}-{}/Connected",
+                d.0,
+                d.1.kind.key_name(),
+                d.1.id
+            );
             nt.set(&key, Val::Bool(false));
             sleep(1.2);
             nt.set(&key, Val::Bool(true));
@@ -385,9 +456,15 @@ fn main() {
     let q25 = find("CANCMP 25");
     let v = play(&nt, &sb, &q25, &mut clock);
     println!("Q25 → {v:?}");
-    ctx.shot(pid, &format!("postmatch-{}", v.clone().unwrap_or("none".into())));
+    ctx.shot(
+        pid,
+        &format!("postmatch-{}", v.clone().unwrap_or("none".into())),
+    );
     ctx.scroll(pid, -15);
-    ctx.shot(pid, &format!("postmatch-{}-scrolled", v.unwrap_or("none".into())));
+    ctx.shot(
+        pid,
+        &format!("postmatch-{}-scrolled", v.unwrap_or("none".into())),
+    );
     ctx.scroll(pid, 30);
 
     let q17 = find("CANCMP 17");
@@ -437,7 +514,12 @@ fn main() {
     nt.set_online(true);
 
     // ---------- opened folder + Deploy override ----------
-    let day = std::fs::read_dir(sb.home.join("sessions")).unwrap().flatten().next().unwrap().path();
+    let day = std::fs::read_dir(sb.home.join("sessions"))
+        .unwrap()
+        .flatten()
+        .next()
+        .unwrap()
+        .path();
     let settings = serde_json::json!({
         "deploy_directory": rdep, "opened_folder": day, "photon_hosts": [],
         "season_directory": null, "robot_host": null, "local_robot_logs": null

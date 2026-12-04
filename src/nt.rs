@@ -189,8 +189,7 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
                 for (id, ty, val) in decode_nt4_frames(&data) {
                     let topic = topic_names.get(&id).map(String::as_str);
                     match (topic, ty) {
-                        (Some("/FMSInfo/FMSControlData"), NT4_TYPE_INT)
-                        | (None, NT4_TYPE_INT) => {
+                        (Some("/FMSInfo/FMSControlData"), NT4_TYPE_INT) | (None, NT4_TYPE_INT) => {
                             if let Some(word) = mp_as_i64(&val) {
                                 fms = if fms_from_control_word(word) {
                                     FmsState::Attached
@@ -380,7 +379,10 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
             }
             "--verdict" => {
                 i += 1;
-                let v = args.get(i).ok_or("--verdict needs green or red")?.to_ascii_lowercase();
+                let v = args
+                    .get(i)
+                    .ok_or("--verdict needs green or red")?
+                    .to_ascii_lowercase();
                 if v != "green" && v != "red" {
                     return Err("--verdict must be 'green' or 'red'".into());
                 }
@@ -388,7 +390,10 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
             }
             "--kind" => {
                 i += 1;
-                kind = args.get(i).ok_or("--kind needs prematch or postmatch")?.clone();
+                kind = args
+                    .get(i)
+                    .ok_or("--kind needs prematch or postmatch")?
+                    .clone();
             }
             "--label" => {
                 i += 1;
@@ -405,7 +410,11 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
 
     let payload = if let Some(v) = verdict {
         VerdictPayload {
-            failure_count: if v == "red" && !summary.is_empty() { 1 } else { 0 },
+            failure_count: if v == "red" && !summary.is_empty() {
+                1
+            } else {
+                0
+            },
             verdict: v,
             kind,
             label,
@@ -416,7 +425,9 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
         let latest = report::scan_library(&lib)
             .into_iter()
             .find_map(|s| s.latest_report().cloned())
-            .ok_or("no Report in Library to publish (pass --verdict green|red for bench testing)")?;
+            .ok_or(
+                "no Report in Library to publish (pass --verdict green|red for bench testing)",
+            )?;
         VerdictPayload::from_saved(&latest)
     };
 
@@ -532,7 +543,10 @@ async fn watch_session(
                     };
                     let event = if let Some(b) = value.as_bool() {
                         LiveEvent::Bool(topic.clone(), b)
-                    } else if let Some(n) = value.as_f64().or_else(|| mp_as_i64(&value).map(|n| n as f64)) {
+                    } else if let Some(n) = value
+                        .as_f64()
+                        .or_else(|| mp_as_i64(&value).map(|n| n as f64))
+                    {
                         LiveEvent::Number(topic.clone(), n)
                     } else {
                         continue;
@@ -601,8 +615,14 @@ mod tests {
     }
     #[test]
     fn address_defaults_to_nt4_port() {
-        assert_eq!(split_host_port("10.62.38.2"), ("10.62.38.2".to_string(), 5810));
-        assert_eq!(split_host_port("localhost:5811"), ("localhost".to_string(), 5811));
+        assert_eq!(
+            split_host_port("10.62.38.2"),
+            ("10.62.38.2".to_string(), 5810)
+        );
+        assert_eq!(
+            split_host_port("localhost:5811"),
+            ("localhost".to_string(), 5811)
+        );
     }
 
     #[test]
@@ -672,7 +692,10 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                LiveEvent::Bool("/PenguinQuality/Wiring/rio/TalonFX-1/Connected".into(), false),
+                LiveEvent::Bool(
+                    "/PenguinQuality/Wiring/rio/TalonFX-1/Connected".into(),
+                    false
+                ),
                 LiveEvent::Number("/PenguinQuality/Wiring/rio/Status/OffCount".into(), 3.0),
             ]
         );

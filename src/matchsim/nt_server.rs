@@ -243,28 +243,29 @@ impl NtServer {
 
     async fn serve(self, stream: TcpStream) {
         let mut client_name = String::from("client");
-        let ws = tokio_tungstenite::accept_hdr_async(stream, |req: &Request, mut resp: Response| {
-            if let Some(name) = req.uri().path().strip_prefix("/nt/") {
-                client_name = name.to_string();
-            }
-            let offered = req
-                .headers()
-                .get("Sec-WebSocket-Protocol")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let pick = offered
-                .split(',')
-                .map(str::trim)
-                .find(|p| *p == SUBPROTOCOL)
-                .or_else(|| offered.split(',').map(str::trim).find(|p| !p.is_empty()));
-            if let Some(p) = pick {
-                if let Ok(v) = HeaderValue::from_str(p) {
-                    resp.headers_mut().insert("Sec-WebSocket-Protocol", v);
+        let ws =
+            tokio_tungstenite::accept_hdr_async(stream, |req: &Request, mut resp: Response| {
+                if let Some(name) = req.uri().path().strip_prefix("/nt/") {
+                    client_name = name.to_string();
                 }
-            }
-            Ok(resp)
-        })
-        .await;
+                let offered = req
+                    .headers()
+                    .get("Sec-WebSocket-Protocol")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let pick = offered
+                    .split(',')
+                    .map(str::trim)
+                    .find(|p| *p == SUBPROTOCOL)
+                    .or_else(|| offered.split(',').map(str::trim).find(|p| !p.is_empty()));
+                if let Some(p) = pick {
+                    if let Ok(v) = HeaderValue::from_str(p) {
+                        resp.headers_mut().insert("Sec-WebSocket-Protocol", v);
+                    }
+                }
+                Ok(resp)
+            })
+            .await;
         let Ok(mut ws) = ws else {
             return;
         };
@@ -335,7 +336,11 @@ impl NtServer {
                     let topics = params
                         .get("topics")
                         .and_then(|t| t.as_array())
-                        .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|t| t.as_str().map(str::to_string))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     let prefix = params
                         .get("options")
@@ -443,7 +448,9 @@ impl NtServer {
         }
         let mut out = Vec::new();
         if !announces.is_empty() {
-            out.push(Message::Text(serde_json::Value::Array(announces).to_string()));
+            out.push(Message::Text(
+                serde_json::Value::Array(announces).to_string(),
+            ));
         }
         if !buf.is_empty() {
             out.push(Message::Binary(buf));
