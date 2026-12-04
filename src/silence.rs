@@ -143,11 +143,24 @@ fn apply_at(path: &Path, saved: &mut SavedReport, match_key: Option<&str>, end_u
                 title: f.title,
                 detail: f.detail,
                 matches_left: s.remaining(),
+                failed: true,
             }),
             None => kept.push(f),
         }
     }
     saved.failures = kept;
+    // Silenced Rules that passed anyway, so the pit can see it is safe to Unsilence.
+    for s in &covering {
+        if !saved.silenced.iter().any(|f| f.rule_id == s.rule_id) {
+            saved.silenced.push(SilencedFailure {
+                rule_id: s.rule_id.clone(),
+                title: s.title.clone(),
+                detail: String::new(),
+                matches_left: s.remaining(),
+                failed: false,
+            });
+        }
+    }
     saved.verdict = if saved.failures.is_empty() {
         "green".into()
     } else {
@@ -197,12 +210,26 @@ mod tests {
                     detail: "bad".into(),
                     note: None,
                     wiring: false,
+                    when: Vec::new(),
                 })
                 .collect(),
             silenced: Vec::new(),
             eval_ms: None,
             wiring: None,
+            clock: None,
         }
+    }
+
+    #[test]
+    fn silenced_rule_that_passed_is_listed_as_passed() {
+        let p = tmp("passed");
+        add_at(&p, "cameras", "Cameras", 2, 100).unwrap();
+        let mut r = red(&["motors"]);
+        apply_at(&p, &mut r, Some("d|CC|Q1"), Some(200));
+        assert_eq!(r.verdict, "red");
+        assert_eq!(r.silenced.len(), 1);
+        assert!(!r.silenced[0].failed);
+        assert_eq!(r.silenced[0].matches_left, 1);
     }
 
     #[test]

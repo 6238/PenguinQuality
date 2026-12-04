@@ -478,7 +478,7 @@ pub enum FindingKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub kind: FindingKind,
-    /// Starts with what to check first.
+    /// What dropped and when, in plain words. Facts only, no guessed cause.
     pub text: String,
 }
 
@@ -486,6 +486,10 @@ pub struct Finding {
 pub struct Diagnosis {
     pub buses: Vec<BusView>,
     pub findings: Vec<Finding>,
+    /// When devices dropped, as (start, end) on the evidence clock (ms). Not saved in Reports:
+    /// a Report keeps these as its Failure's times instead.
+    #[serde(skip)]
+    pub events_ms: Vec<(i64, i64)>,
 }
 
 impl Diagnosis {
@@ -562,8 +566,13 @@ pub fn diagnose(layout: &Layout, source: &dyn WiringSource) -> Diagnosis {
         evidence.push(bus_evidence);
     }
 
-    findings.extend(locate(layout, &evidence, &mut buses, source));
-    Diagnosis { buses, findings }
+    let (located, events_ms) = locate(layout, &evidence, &mut buses, source);
+    findings.extend(located);
+    Diagnosis {
+        buses,
+        findings,
+        events_ms,
+    }
 }
 
 fn device_view(
@@ -637,6 +646,8 @@ struct Event {
     bus: usize,
     device: usize,
     at: i64,
+    /// When it came back (or `at` for a reboot with no dropout).
+    end: i64,
     rebooted: bool,
 }
 
@@ -645,7 +656,8 @@ fn locate(
     evidence: &[Vec<Option<DeviceEvidence>>],
     buses: &mut [BusView],
     source: &dyn WiringSource,
-) -> Vec<Finding> {
+) -> (Vec<Finding>, Vec<(i64, i64)>) {
+    let end_of_evidence = source.end_ms();
     let mut events = Vec::new();
     for (b, bus_ev) in evidence.iter().enumerate() {
         for (d, ev) in bus_ev.iter().enumerate() {
@@ -662,6 +674,7 @@ fn locate(
                     bus: b,
                     device: d,
                     at: span.start_ms,
+                    end: span.end_ms.unwrap_or(end_of_evidence).max(span.start_ms),
                     rebooted,
                 });
             }
@@ -675,6 +688,7 @@ fn locate(
                         bus: b,
                         device: d,
                         at: *reboot,
+                        end: *reboot,
                         rebooted: true,
                     });
                 }
@@ -682,6 +696,7 @@ fn locate(
         }
     }
     events.sort_by_key(|e| e.at);
+    let mut times: Vec<(i64, i64)> = Vec::new();
 
     let mut clusters: Vec<Vec<Event>> = Vec::new();
     for event in events {
@@ -708,6 +723,7 @@ fn locate(
                 bus: b,
                 device: d,
                 at: i64::MIN,
+                end: i64::MIN,
                 rebooted: false,
             })
             .collect();
@@ -720,6 +736,10 @@ fn locate(
     type Counted = (Finding, Vec<(usize, usize)>, usize);
     let mut findings: Vec<Counted> = Vec::new();
     for cluster in clusters {
+        if cluster[0].at != i64::MIN {
+            let end = cluster.iter().map(|e| e.end).max().unwrap_or(cluster[0].at);
+            times.push((cluster[0].at, end));
+        }
         let finding = classify(layout, evidence, buses, &cluster, source);
         let mut who: Vec<(usize, usize)> = cluster.iter().map(|e| (e.bus, e.device)).collect();
         who.sort_unstable();
@@ -732,7 +752,7 @@ fn locate(
             findings.push((finding, who, 1));
         }
     }
-    findings
+    let findings = findings
         .into_iter()
         .map(|(mut finding, _, times)| {
             if times > 1 {
@@ -740,7 +760,8 @@ fn locate(
             }
             finding
         })
-        .collect()
+        .collect();
+    (findings, times)
 }
 
 fn monitored_indices(evidence: &[Option<DeviceEvidence>]) -> Vec<usize> {
@@ -795,16 +816,10 @@ fn classify(
 
     if monitored.len() >= 2 && hit.len() == monitored.len() {
         buses[b].hub_down = true;
-        let link = match bus.kind {
-            BusKind::Canivore => {
-                "the CANivore itself: its USB cable to the roboRIO, its power, and the terminator"
-            }
-            BusKind::Rio => "the roboRIO CAN port, the first wire off it, and the terminator",
-        };
         return Finding {
             kind: FindingKind::BusDown { bus: b },
             text: format!(
-                "Check first: {link}. All {} devices on {} {went}.",
+                "All {} devices on {} {went}.",
                 hit.len(),
                 bus.name
             ),
@@ -818,13 +833,16 @@ fn classify(
                 bus: b,
                 device: hit[0],
             },
-            text: format!(
-                "Check first: the CAN pigtail and connector on {} ({}). Its neighbors stayed connected{}.",
-                device.name,
-                device.id,
-                when.map(|w| format!("; it dropped at {w}"))
-                    .unwrap_or_else(|| "; it never showed up in the log".into())
-            ),
+            text: match when {
+                Some(w) => format!(
+                    "{} ({}) dropped alone at {w}. Its neighbors stayed connected.",
+                    device.name, device.id
+                ),
+                None => format!(
+                    "{} ({}) never showed up in the log. Its neighbors did.",
+                    device.name, device.id
+                ),
+            },
         };
     }
 
@@ -842,11 +860,11 @@ fn classify(
         return Finding {
             kind: FindingKind::WireBreak { bus: b, wire: first },
             text: format!(
-                "Check first: the CAN wire from {from} to {} ({}). {} devices from there to the end of {} {went}, and nothing rebooted.",
+                "{} ({}) through the end of {} {went}: {} devices. {from} and everything before it stayed up, and nothing rebooted.",
                 to.name,
                 to.id,
-                hit.len(),
-                bus.name
+                bus.name,
+                hit.len()
             ),
         };
     }
@@ -862,7 +880,7 @@ fn classify(
     Finding {
         kind: FindingKind::Section { bus: b },
         text: format!(
-            "Check first: the connectors between {names}. They {went} while the rest of {} stayed up.{shared}",
+            "{names} {went} while the rest of {} stayed up.{shared}",
             bus.name
         ),
     }
@@ -883,7 +901,7 @@ fn power_finding(
         return Finding {
             kind: FindingKind::Power,
             text: format!(
-                "Check first: power to {} ({}){pdh}: its breaker and power leads. It rebooted{at}, so it lost power, not CAN.",
+                "{} ({}){pdh} rebooted{at}.",
                 d.name, d.id
             ),
         };
@@ -895,7 +913,7 @@ fn power_finding(
     let mut why = Vec::new();
     if bus_set.len() >= 2 {
         why.push(format!(
-            "devices on {} dropped at the same moment, and separate CAN chains can't break together",
+            "devices on {} dropped at the same moment",
             bus_names.join(" and ")
         ));
     }
@@ -928,7 +946,7 @@ fn power_finding(
     Finding {
         kind: FindingKind::Power,
         text: format!(
-            "Likely power, not CAN: {} devices dropped together{at}; {}.{shared}{chans}",
+            "{} devices dropped together{at}; {}.{shared}{chans}",
             devices.len(),
             why.join(", and ")
         ),
@@ -1674,7 +1692,7 @@ mod tests {
             d.findings[0].kind,
             FindingKind::WireBreak { bus: 0, wire: 3 }
         );
-        assert!(d.findings[0].text.contains("from C (3) to D (4)"));
+        assert!(d.findings[0].text.contains("D (4) through the end of canivore"));
     }
 
     #[test]
@@ -1804,8 +1822,11 @@ mod tests {
     #[test]
     fn diagnosis_round_trips_through_json() {
         let src = Fake::default().with("canivore", "TalonFX-2", drop_at(10_000, Some(10_500)));
-        let d = diagnose(&layout(), &src);
+        let mut d = diagnose(&layout(), &src);
+        assert_eq!(d.events_ms, vec![(10_000, 10_500)]);
         let back: Diagnosis = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        // Drop times live on the Report's Failure, not in the saved map.
+        d.events_ms.clear();
         assert_eq!(back, d);
     }
 
