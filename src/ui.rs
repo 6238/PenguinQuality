@@ -2326,7 +2326,6 @@ fn checklist_card(ui: &mut Ui, app: &mut App) {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Human checks only. They never make Prematch FAIL.").color(DIM).size(13.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.link(RichText::new("Shop day").color(MUTED).size(13.0)).clicked() {
                     app.checklist_match_input.clear();
