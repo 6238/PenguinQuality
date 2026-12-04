@@ -1257,7 +1257,13 @@ fn verdict_card(
         ui.label(RichText::new(title).color(sub_color).size(14.0).strong());
         ui.add_space(4.0);
         let size = if word.len() > 5 { 44.0 } else { 88.0 };
-        ui.label(RichText::new(word).color(color).size(size).strong());
+        ui.label(
+            RichText::new(word)
+                .color(color)
+                .family(heavy())
+                .size(size)
+                .extra_letter_spacing(-size * 0.01),
+        );
         match report {
             Some(r) => {
                 ui.label(RichText::new(problems_text(r.failures.len())).color(TEXT).size(19.0).strong());
@@ -1356,7 +1362,7 @@ fn recent_row(ui: &mut Ui, entry: &SessionEntry, selected: bool) -> Response {
         chip.center(),
         Align2::CENTER_CENTER,
         word,
-        FontId::proportional(12.0),
+        FontId::new(12.5, heavy()),
         chip_fg,
     );
     let name = report
@@ -2403,7 +2409,37 @@ fn ellipsize(s: &str, max: usize) -> String {
     }
 }
 
+/// Font family for the big PASS / FAIL words.
+const HEAVY: &str = "heavy";
+
+fn heavy() -> FontFamily {
+    FontFamily::Name(HEAVY.into())
+}
+
+/// Inter Display Black (SIL Open Font License, `assets/fonts/Inter-LICENSE.txt`), the heavy
+/// face the design uses for the big PASS / FAIL words.
+const INTER_BLACK: &[u8] = include_bytes!("../assets/fonts/InterDisplay-Black.ttf");
+
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        HEAVY.to_owned(),
+        Arc::new(egui::FontData::from_static(INTER_BLACK)),
+    );
+    let mut family = vec![HEAVY.to_owned()];
+    family.extend(
+        fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    fonts.families.insert(heavy(), family);
+    ctx.set_fonts(fonts);
+}
+
 pub(crate) fn apply_theme(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut visuals = egui::Visuals::dark();
     visuals.dark_mode = true;
     visuals.panel_fill = PANEL;
