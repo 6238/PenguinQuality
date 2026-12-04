@@ -1164,6 +1164,8 @@ pub struct RuleResult {
     pub wiring: Option<Box<Diagnosis>>,
     /// When a Failure happened, as (start, end) unix seconds. Empty when it can't be placed.
     pub when_unix: Vec<(f64, f64)>,
+    /// The same, per field (e.g. per motor), named, when the Rule watches more than one.
+    pub lanes_unix: Vec<(String, Vec<(f64, f64)>)>,
 }
 
 #[derive(Debug)]
@@ -1219,7 +1221,15 @@ impl Report {
             .map(|s| [round_tenth(s[0]), round_tenth(s[1])])
             .collect();
         out.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        out
+        // Overlapping (or touching) stretches are one event, not several stacked ones.
+        let mut merged: Vec<[f64; 2]> = Vec::with_capacity(out.len());
+        for s in out {
+            match merged.last_mut() {
+                Some(last) if s[0] <= last[1] + 0.1 => last[1] = last[1].max(s[1]),
+                _ => merged.push(s),
+            }
+        }
+        merged
     }
     pub fn red(&self) -> bool {
         self.results.iter().any(|r| r.verdict == Verdict::Fail)
@@ -1275,8 +1285,18 @@ pub struct SavedFailure {
     /// This Failure came from the `wiring` Rule; its map is `SavedReport::wiring`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wiring: bool,
-    /// When it happened, as `[start, end]` seconds on the Report's `clock`.
+    /// When it happened, as `[start, end]` seconds on the Report's `clock`. Overlaps merged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<[f64; 2]>,
+    /// Which part failed when (e.g. each motor), for Rules that watch several fields.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<Lane>,
+}
+
+/// One named field of a Failure and when it was bad, on the Report's `clock`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lane {
+    pub name: String,
     pub when: Vec<[f64; 2]>,
 }
 
@@ -1360,6 +1380,15 @@ impl SavedReport {
                     note: f.note.clone(),
                     wiring: f.wiring.is_some(),
                     when: report.clock_spans(&f.when_unix),
+                    lanes: f
+                        .lanes_unix
+                        .iter()
+                        .map(|(name, spans)| Lane {
+                            name: name.clone(),
+                            when: report.clock_spans(spans),
+                        })
+                        .filter(|l| !l.when.is_empty())
+                        .collect(),
                 })
                 .collect(),
             silenced: Vec::new(),
@@ -1511,8 +1540,15 @@ fn evaluate_log_filtered(
             &mut cache,
         );
         if result.verdict == Verdict::Fail {
-            let spans = failure_spans(rule, ruleset, &log, &enabled, range, &utility_windows, &result);
-            result.when_unix = clock.spans(&spans);
+            let lanes = failure_spans(rule, ruleset, &log, &enabled, range, &utility_windows, &result);
+            result.when_unix = clock.spans(&lanes.iter().flat_map(|(_, s)| s.iter().copied()).collect::<Vec<_>>());
+            if lanes.len() > 1 {
+                result.lanes_unix = lanes
+                    .iter()
+                    .filter(|(_, s)| !s.is_empty())
+                    .map(|(field, s)| (names.field(field), clock.spans(s)))
+                    .collect();
+            }
         }
         results.push(result);
     }
@@ -1541,13 +1577,14 @@ fn failure_spans(
     range: Option<&[(u64, u64)]>,
     utility_windows: &[(u64, u64)],
     result: &RuleResult,
-) -> Vec<(u64, u64)> {
+) -> Vec<(String, Vec<(u64, u64)>)> {
     if let Some(d) = &result.wiring {
-        return d
+        let spans = d
             .events_ms
             .iter()
             .map(|&(a, b)| ((a.max(0) as u64) * 1000, (b.max(0) as u64) * 1000))
             .collect();
+        return vec![(String::new(), spans)];
     }
     let (mut windows, _) = rule_windows(rule, ruleset, enabled, range, utility_windows);
     if windows.is_empty() {
@@ -1556,28 +1593,27 @@ fn failure_spans(
     if windows.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut lanes = Vec::new();
     for field in rule.field_names() {
         let Some(series) = log.series.get(field) else {
             continue;
         };
-        match rule.check {
-            CheckKind::AlwaysTrue => out.extend(held_spans(series, &windows, |v| v == Some(false))),
-            CheckKind::NeverTrue => out.extend(held_spans(series, &windows, |v| v == Some(true))),
-            CheckKind::Min | CheckKind::Max => {
-                if let (Some(op), Some(threshold)) = (rule.op, rule.value) {
-                    let nums = series.as_numeric_cow();
-                    out.extend(numeric_spans(&nums, &windows, |v| !compare(v, op, threshold)));
+        let mut out = match rule.check {
+            CheckKind::AlwaysTrue => held_spans(series, &windows, |v| v == Some(false)),
+            CheckKind::NeverTrue => held_spans(series, &windows, |v| v == Some(true)),
+            CheckKind::Min | CheckKind::Max => match (rule.op, rule.value) {
+                (Some(op), Some(threshold)) => {
+                    numeric_spans(&series.as_numeric_cow(), &windows, |v| !compare(v, op, threshold))
                 }
-            }
-            CheckKind::Last | CheckKind::Delta => {
-                out.extend(increases(&series.as_numeric_cow(), &windows));
-            }
-            _ => {}
-        }
+                _ => Vec::new(),
+            },
+            CheckKind::Last | CheckKind::Delta => increases(&series.as_numeric_cow(), &windows),
+            _ => Vec::new(),
+        };
+        out.sort_unstable();
+        lanes.push((field.to_string(), out));
     }
-    out.sort_unstable();
-    out
+    lanes
 }
 
 /// Stretches inside `windows` where a held boolean sample is `bad`.
@@ -2307,6 +2343,7 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
             Some(prev) => {
                 let both_failed = prev.verdict == Verdict::Fail && result.verdict == Verdict::Fail;
                 let later_when = result.when_unix.clone();
+                let later_lanes = result.lanes_unix.clone();
                 let mut keep = match (prev.verdict, result.verdict) {
                     (Verdict::Fail, _) => prev.clone(),
                     (_, Verdict::Fail) => result,
@@ -2315,6 +2352,12 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
                 };
                 if both_failed {
                     keep.when_unix.extend(later_when);
+                    for (name, spans) in later_lanes {
+                        match keep.lanes_unix.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, have)) => have.extend(spans),
+                            None => keep.lanes_unix.push((name, spans)),
+                        }
+                    }
                 }
                 by_id.insert(keep.rule_id.clone(), keep);
             }
@@ -3671,6 +3714,7 @@ fn finish_rule_measured(
         measured,
         wiring: None,
         when_unix: Vec::new(),
+        lanes_unix: Vec::new(),
     }
 }
 

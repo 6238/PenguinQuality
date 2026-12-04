@@ -211,6 +211,7 @@ mod tests {
                     note: None,
                     wiring: false,
                     when: Vec::new(),
+                    lanes: Vec::new(),
                 })
                 .collect(),
             silenced: Vec::new(),

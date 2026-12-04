@@ -1301,8 +1301,21 @@ fn when_text(clock: &MatchClock, spans: &[[f64; 2]]) -> String {
 }
 
 fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str, action: &mut BodyAction) {
+    // Older Reports stored overlapping stretches separately; merge so each event draws once.
+    let failures: Vec<SavedFailure> = r
+        .failures
+        .iter()
+        .cloned()
+        .map(|mut f| {
+            f.when = merge_spans(&f.when);
+            for l in &mut f.lanes {
+                l.when = merge_spans(&l.when);
+            }
+            f
+        })
+        .collect();
     let clock = r.clock;
-    let timed = clock.is_some() && r.failures.iter().any(|f| !f.when.is_empty());
+    let timed = clock.is_some() && failures.iter().any(|f| !f.when.is_empty());
     ui.horizontal(|ui| {
         ui.label(RichText::new("Problems").color(TEXT).size(20.0).strong());
         if timed {
@@ -1316,10 +1329,16 @@ fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str
     let hover_id = egui::Id::new(("problem-hover", salt));
     let hovered: Option<usize> = ui.data(|d| d.get_temp(hover_id)).flatten();
     let mut hovered_now: Option<usize> = None;
-    let guides: Vec<[f64; 2]> = hovered
-        .and_then(|i| r.failures.get(i))
-        .map(|f| f.when.clone())
-        .unwrap_or_default();
+    // Hovering one part (a motor's lane) guides by that part's times, not the whole problem's.
+    let lane_id = egui::Id::new(("problem-hover-lane", salt));
+    let hovered_lane: Option<(String, Vec<[f64; 2]>)> = ui.data(|d| d.get_temp(lane_id)).flatten();
+    let mut hovered_lane_now: Option<(String, Vec<[f64; 2]>)> = None;
+    let guides: Vec<[f64; 2]> = hovered_lane.as_ref().map(|l| l.1.clone()).unwrap_or_else(|| {
+        hovered
+            .and_then(|i| failures.get(i))
+            .map(|f| f.when.clone())
+            .unwrap_or_default()
+    });
 
     card(CARD, LINE).inner_margin(Margin::ZERO).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1346,7 +1365,7 @@ fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str
         }
         p.hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, LINE));
 
-        for (i, f) in r.failures.iter().enumerate() {
+        for (i, f) in failures.iter().enumerate() {
             let open_id = egui::Id::new(("problem-open", salt, i));
             let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(i == 0);
             let dimmed = hovered.is_some_and(|h| h != i && !overlaps(&f.when, &guides));
@@ -1358,6 +1377,14 @@ fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str
                 ui.data_mut(|d| d.insert_temp(open_id, !open));
             }
             if open {
+                if let Some(c) = clock.as_ref().filter(|_| f.lanes.len() > 1) {
+                    for lane in &f.lanes {
+                        if lane_row(ui, lane, c).hovered() {
+                            hovered_now = Some(i);
+                            hovered_lane_now = Some((lane.name.clone(), lane.when.clone()));
+                        }
+                    }
+                }
                 let inner = Frame::NONE
                     .inner_margin(Margin { left: 46, right: 20, top: 2, bottom: 16 })
                     .show(ui, |ui| {
@@ -1411,20 +1438,23 @@ fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str
 
         // What overlapped the hovered row, in words.
         if let Some(h) = hovered.filter(|_| timed) {
-            if let Some(f) = r.failures.get(h) {
-                let others: Vec<&str> = r
-                    .failures
+            if let Some(f) = failures.get(h) {
+                let subject = match &hovered_lane {
+                    Some((name, _)) => format!("{} ({name})", f.title),
+                    None => f.title.clone(),
+                };
+                let others: Vec<&str> = failures
                     .iter()
                     .enumerate()
-                    .filter(|(j, g)| *j != h && overlaps(&g.when, &f.when))
+                    .filter(|(j, g)| *j != h && overlaps(&g.when, &guides))
                     .map(|(_, g)| g.title.as_str())
                     .collect();
-                let text = if f.when.is_empty() {
-                    format!("{} has no time recorded.", f.title)
+                let text = if guides.is_empty() {
+                    format!("{subject} has no time recorded.")
                 } else if others.is_empty() {
-                    format!("{} did not overlap any other problem.", f.title)
+                    format!("{subject} did not overlap any other problem.")
                 } else {
-                    format!("At the same time as {}: {}.", f.title, others.join(", "))
+                    format!("At the same time as {subject}: {}.", others.join(", "))
                 };
                 Frame::NONE.inner_margin(Margin::symmetric(20, 12)).show(ui, |ui| {
                     ui.label(RichText::new(text).color(Color32::from_rgb(255, 246, 184)).size(14.0));
@@ -1432,7 +1462,77 @@ fn problems_table(ui: &mut Ui, r: &SavedReport, silences: &[Silence], salt: &str
             }
         }
     });
-    ui.data_mut(|d| d.insert_temp(hover_id, hovered_now));
+    ui.data_mut(|d| {
+        d.insert_temp(hover_id, hovered_now);
+        d.insert_temp(lane_id, hovered_lane_now);
+    });
+}
+
+/// Merge overlapping or touching `[start, end]` stretches.
+fn merge_spans(spans: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut v = spans.to_vec();
+    v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(v.len());
+    for s in v {
+        match out.last_mut() {
+            Some(last) if s[0] <= last[1] + 0.1 => last[1] = last[1].max(s[1]),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
+/// Thin yellow lines where each guide stretch starts and ends, joined by an underline, so long
+/// stretches don't wash a row out and the row's own marks stay readable.
+fn draw_guides(p: &egui::Painter, strip: Rect, c: &MatchClock, guides: &[[f64; 2]]) {
+    let edge = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 239, 0, 150));
+    let under = Color32::from_rgba_unmultiplied(255, 239, 0, 200);
+    for g in guides {
+        let (a, b) = (x_at(strip, c, g[0]), x_at(strip, c, g[1]));
+        p.vline(a, strip.y_range(), edge);
+        if b - a >= 3.0 {
+            p.vline(b, strip.y_range(), edge);
+        }
+        let bar = Rect::from_min_max(Pos2::new(a, strip.bottom() - 2.0), Pos2::new(b.max(a + 1.0), strip.bottom()));
+        p.rect_filled(bar, 0.0, under);
+    }
+}
+
+/// One part of an open problem (a motor, a camera) on the same Match time axis as the rows.
+fn lane_row(ui: &mut Ui, lane: &report::Lane, c: &MatchClock) -> Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, Color32::from_rgb(23, 27, 33));
+    if resp.hovered() {
+        p.rect_filled(rect, 0.0, Color32::from_rgb(27, 32, 40));
+    }
+    p.text(
+        rect.left_center() + Vec2::new(46.0, 0.0),
+        Align2::LEFT_CENTER,
+        ellipsize(&lane.name, 26),
+        FontId::proportional(14.0),
+        MUTED,
+    );
+    let strip = strip_rect(rect).shrink2(Vec2::new(0.0, 8.0));
+    p.rect_filled(strip, 4.0, WELL);
+    if let Some(a) = c.auto_s {
+        p.vline(x_at(strip, c, a), strip.y_range(), Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 55)));
+    }
+    for s in &lane.when {
+        let (a, b) = (x_at(strip, c, s[0]), x_at(strip, c, s[1]));
+        let mark = Rect::from_min_max(Pos2::new(a, strip.top() + 3.0), Pos2::new(b.max(a + 3.0), strip.bottom() - 3.0));
+        p.rect_filled(mark, 2.0, Color32::from_rgb(230, 80, 85));
+    }
+    let total: f64 = lane.when.iter().map(|s| s[1] - s[0]).sum();
+    p.text(
+        rect.right_center() - Vec2::new(20.0, 0.0),
+        Align2::RIGHT_CENTER,
+        if total >= 1.0 { format!("{total:.0} s") } else { format!("{}×", lane.when.len()) },
+        FontId::proportional(13.0),
+        DIM,
+    );
+    resp.on_hover_text(format!("{}: {}", lane.name, when_text(c, &lane.when)))
 }
 
 fn problem_row(
@@ -1471,11 +1571,9 @@ fn problem_row(
                 let x = x_at(strip, c, a);
                 p.vline(x, strip.y_range(), Stroke::new(1.0_f32, Color32::from_rgb(42, 47, 55)));
             }
-            for g in guides {
-                let (a, b) = (x_at(strip, c, g[0]), x_at(strip, c, g[1]));
-                let band = Rect::from_min_max(Pos2::new(a, strip.top()), Pos2::new(b.max(a + 2.0), strip.bottom()));
-                p.rect_filled(band, 0.0, Color32::from_rgba_unmultiplied(255, 239, 0, 30));
-                p.vline(a, strip.y_range(), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 239, 0, 170)));
+            // Guides mark the hovered row's times on the other rows; the hovered row is outlined.
+            if !hovered {
+                draw_guides(p, strip, c, guides);
             }
             for s in &f.when {
                 let (a, b) = (x_at(strip, c, s[0]), x_at(strip, c, s[1]));
@@ -1486,7 +1584,7 @@ fn problem_row(
                 p.rect_filled(mark, 3.0, fade(RED));
             }
             if hovered {
-                p.rect_stroke(strip, 6.0, Stroke::new(2.0_f32, ICE), StrokeKind::Outside);
+                p.rect_stroke(strip.expand(3.0), 8.0, Stroke::new(1.5_f32, ICE), StrokeKind::Outside);
             }
             p.text(
                 rect.right_center() - Vec2::new(20.0, 0.0),
@@ -1551,7 +1649,15 @@ fn problem_details(
             if let Some(note) = &f.note {
                 ui.label(RichText::new(note).color(TEXT).size(16.0));
             }
-            let detail = plain_detail(&f.detail);
+            let mut detail = plain_detail(&f.detail);
+            if f.lanes.len() > 1 && clock.is_some() {
+                // The lanes above already show each part's times; keep only what they can't.
+                detail = detail
+                    .split(", ")
+                    .filter(|part| part.ends_with(" missing") || part.ends_with(" no samples"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            }
             if !detail.is_empty() {
                 ui.label(RichText::new(detail).color(if f.note.is_some() { DIM } else { TEXT }).size(14.0));
             }
@@ -1987,6 +2093,14 @@ mod tests {
             "1 reboot(s) (2 sessions)"
         );
         assert_eq!(plain_detail("Comms disables last=1 (need == 0)"), "Comms disables last=1");
+    }
+
+    #[test]
+    fn merge_spans_joins_overlaps() {
+        assert_eq!(
+            merge_spans(&[[5.0, 9.0], [0.0, 2.0], [1.0, 3.0], [9.05, 12.0]]),
+            vec![[0.0, 3.0], [5.0, 12.0]]
+        );
     }
 
     #[test]
