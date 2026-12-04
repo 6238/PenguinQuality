@@ -89,6 +89,9 @@ impl BusKind {
 pub struct Device {
     pub id: u32,
     pub kind: DeviceType,
+    /// The Names File gave `type:`. Without it `kind` is the TalonFX default, used only to
+    /// find the device in hoot logs; the map doesn't show it as fact.
+    pub typed: bool,
     pub name: String,
     pub pdh: Option<u32>,
     pub group: Option<String>,
@@ -224,6 +227,7 @@ impl Layout {
                 let device = Device {
                     id,
                     kind: device.kind.unwrap_or_default(),
+                    typed: device.kind.is_some(),
                     name: device.name.to_string(),
                     pdh: device.pdh,
                     group: device.group.map(str::to_string),
@@ -261,6 +265,7 @@ impl Layout {
             let device = Device {
                 id,
                 kind: d.kind.unwrap_or_default(),
+                typed: d.kind.is_some(),
                 name: d.name.to_string(),
                 pdh: d.pdh,
                 group: d.group.map(str::to_string),
@@ -474,6 +479,8 @@ impl DeviceState {
 pub struct DeviceView {
     pub id: u32,
     pub kind: DeviceType,
+    #[serde(default = "yes")]
+    pub typed: bool,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdh: Option<u32>,
@@ -702,6 +709,7 @@ fn device_view(
     DeviceView {
         id: device.id,
         kind: device.kind,
+        typed: device.typed,
         name: device.name.clone(),
         pdh: device.pdh,
         group: device.group.clone(),

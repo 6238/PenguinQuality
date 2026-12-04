@@ -386,6 +386,15 @@ pub fn status_chips(ui: &mut Ui, bus: &BusView) {
     });
 }
 
+/// The device type, or plain "Device" when the Names File doesn't give one.
+fn type_label(d: &DeviceView) -> &'static str {
+    if d.typed {
+        d.kind.key_name()
+    } else {
+        "Device"
+    }
+}
+
 fn controller_label(kind: BusKind) -> &'static str {
     kind.label()
 }
@@ -602,7 +611,7 @@ pub fn bus_map(ui: &mut Ui, bus: &BusView, context: &str) {
     for (i, device) in bus.devices.iter().enumerate() {
         let r = slots[i + 1];
         draw_device(&painter, r, device);
-        let mut hover = format!("{} · {} {}", device.name, device.kind.key_name(), device.id);
+        let mut hover = format!("{} · {} {}", device.name, type_label(device), device.id);
         if let Some(c) = device.pdh {
             hover.push_str(&format!(" · PDH ch {c}"));
         }
@@ -685,7 +694,7 @@ fn draw_device(painter: &egui::Painter, r: Rect, d: &DeviceView) {
         FontId::proportional(13.0),
         TEXT,
     );
-    let mut sub = format!("{} {}", d.kind.key_name(), d.id);
+    let mut sub = format!("{} {}", type_label(d), d.id);
     if let Some(c) = d.pdh {
         sub.push_str(&format!(" · ch{c}"));
     }
