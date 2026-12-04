@@ -165,6 +165,19 @@ impl Sandbox {
         Ok(n / 2)
     }
 
+    /// The robot's deploy differs from `from` (the Rules were edited since the last copy).
+    fn deploy_stale(&self, from: &Path) -> bool {
+        let Ok(read) = fs::read_dir(from) else { return false };
+        read.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_yaml(p))
+            .any(|p| {
+                let theirs = fs::read(&p).ok();
+                let ours = p.file_name().and_then(|n| fs::read(self.robot_deploy().join(n)).ok());
+                theirs != ours
+            })
+    }
+
     fn reset(&self) -> std::io::Result<()> {
         for d in [self.pq_home(), self.robot_logs(), self.ds(), self.photon()] {
             if d.exists() {
@@ -430,7 +443,20 @@ impl SimApp {
         if self.phase != Phase::Pit {
             return;
         }
-        let Some(entry) = self.entries.get(idx) else { return };
+        if self.entries.get(idx).is_none() {
+            return;
+        }
+        // Pick up Rules edited since the simulator started, like deploying new robot code.
+        if self
+            .cfg
+            .deploy
+            .as_deref()
+            .is_some_and(|d| self.sandbox.deploy_stale(d))
+        {
+            self.say("Rules changed since the last copy — redeploying to the fake robot");
+            self.apply_deploy();
+        }
+        let entry = &self.entries[idx];
         self.playing = Some(idx);
         self.selected = Some(idx);
         let label = entry.label.clone();
