@@ -1535,6 +1535,9 @@ impl WiringSource for LogEvidence<'_> {
 // Evidence from the live robot
 // ---------------------------------------------------------------------------
 
+/// How long the live view remembers a dropout after the device came back.
+const LIVE_FORGET_MS: i64 = 5_000;
+
 /// Live wiring state built from NetworkTables updates under [`LIVE_PREFIX`].
 ///
 /// Topics (relative to the prefix):
@@ -1544,7 +1547,8 @@ impl WiringSource for LogEvidence<'_> {
 #[derive(Debug, Clone, Default)]
 pub struct LiveWiring {
     devices: HashMap<String, LiveDevice>,
-    numbers: HashMap<String, (f64, f64)>,
+    /// Recent `(ms, value)` samples per counter, oldest first; always keeps the latest.
+    numbers: HashMap<String, Vec<(i64, f64)>>,
     now_ms: i64,
 }
 
@@ -1601,12 +1605,14 @@ impl LiveWiring {
         let Some(rest) = topic.strip_prefix(LIVE_PREFIX) else {
             return;
         };
-        let slot = self
-            .numbers
-            .entry(rest.to_string())
-            .or_insert((value, value));
-        slot.0 = slot.0.min(value);
-        slot.1 = slot.1.max(value);
+        let samples = self.numbers.entry(rest.to_string()).or_default();
+        samples.push((now_ms, value));
+        let keep_from = samples
+            .iter()
+            .position(|(t, _)| now_ms - t < LIVE_FORGET_MS)
+            .unwrap_or(samples.len() - 1);
+        // Keep one sample from before the window so a counter's rise across it still shows.
+        samples.drain(..keep_from.saturating_sub(1));
     }
 
     fn key(bus: &Bus, device: &Device) -> String {
@@ -1618,9 +1624,20 @@ impl WiringSource for LiveWiring {
     fn device(&self, bus: &Bus, device: &Device) -> Option<DeviceEvidence> {
         let live = self.devices.get(&Self::key(bus, device))?;
         let connected = live.connected?;
+        // Live shows the robot as it is now: a dropout that ended a while ago is forgotten,
+        // so a device plugged back in turns green. Recent ones stay, so a flicker reads Flaky.
+        let dropouts: Vec<Span> = live
+            .spans
+            .iter()
+            .filter(|s| {
+                s.end_ms
+                    .is_none_or(|end| self.now_ms - end < LIVE_FORGET_MS)
+            })
+            .copied()
+            .collect();
         Some(DeviceEvidence {
             seen: connected || !live.spans.is_empty(),
-            dropouts: live.spans.clone(),
+            dropouts,
             reboots: live.rebooted_at.into_iter().collect(),
         })
     }
@@ -1633,9 +1650,17 @@ impl WiringSource for LiveWiring {
 
     fn bus_status(&self, bus: &Bus) -> BusStatus {
         BusStatus::from_ranges(|leaf| {
-            self.numbers
-                .get(&format!("{}/Status/{leaf}", bus.name))
-                .copied()
+            let samples = self.numbers.get(&format!("{}/Status/{leaf}", bus.name))?;
+            // A counter that stopped changing reads as its latest value, not its old peak.
+            let recent: Vec<f64> = samples
+                .iter()
+                .filter(|(t, _)| self.now_ms - t < LIVE_FORGET_MS)
+                .map(|(_, v)| *v)
+                .collect();
+            let last = samples.last()?.1;
+            let lo = recent.iter().copied().fold(last, f64::min);
+            let hi = recent.iter().copied().fold(last, f64::max);
+            Some((lo, hi))
         })
     }
 
@@ -1984,6 +2009,32 @@ mod tests {
         assert!(live
             .device(&layout.buses[0], &layout.buses[0].chain[0])
             .is_none());
+    }
+
+    #[test]
+    fn live_forgets_a_dropout_once_the_device_is_back() {
+        let layout = layout();
+        let bus = &layout.buses[0];
+        let mut live = LiveWiring::default();
+        let t = format!("{LIVE_PREFIX}canivore/TalonFX-2/Connected");
+        live.set_bool(&t, true, 0);
+        live.set_bool(&t, false, 1_000);
+        live.set_bool(&t, true, 2_000);
+        let state = |live: &LiveWiring| diagnose(&layout, live).buses[0].devices[1].state;
+        assert_eq!(state(&live), DeviceState::Dropped, "just came back");
+        live.tick(2_000 + LIVE_FORGET_MS);
+        assert_eq!(
+            state(&live),
+            DeviceState::Connected,
+            "plugged back in a while ago"
+        );
+
+        // Bus errors that stopped read as the latest count, not the old peak.
+        let rx = format!("{LIVE_PREFIX}canivore/Status/ReceiveErrorCount");
+        live.set_number(&rx, 40.0, 3_000);
+        live.set_number(&rx, 0.0, 4_000);
+        live.tick(4_000 + LIVE_FORGET_MS);
+        assert_eq!(live.bus_status(bus).receive_errors_max, Some(0));
     }
 
     // --- hoot scan --------------------------------------------------------
