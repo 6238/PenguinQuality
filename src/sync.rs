@@ -32,7 +32,7 @@ const PHOTON_LOGS: &str = "/opt/photonvision/photonvision_config/logs";
 const CONNECT_TIMEOUT_SECS: u64 = 4;
 const POLL_SECS: u64 = 4;
 const IDLE_SECS: u64 = 12;
-const DEFAULT_CLOUD: &str = r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
+pub const DEFAULT_CLOUD: &str = r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
 
 #[derive(Debug, Clone)]
 pub struct LiveStatus {
@@ -50,6 +50,48 @@ pub struct LiveStatus {
     pub match_pending: bool,
     /// Why the last Match produced no Postmatch Report, if it didn't.
     pub postmatch_note: Option<String>,
+    pub cloud: CloudStatus,
+    /// Set by the app's "Back up now"; Sync clears it when it starts the backup.
+    pub backup_now: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloudState {
+    /// Not checked yet this run.
+    #[default]
+    Checking,
+    Off,
+    BackingUp,
+    UpToDate,
+    Offline,
+    DriveMissing,
+    Failed,
+}
+
+/// One Day in the Library and how much of it is still only on this computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudDay {
+    pub day: String,
+    pub files: usize,
+    pub waiting: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CloudStatus {
+    pub state: CloudState,
+    pub folder: Option<PathBuf>,
+    /// When the Drive folder last matched the Library.
+    pub last_ok: Option<SystemTime>,
+    /// Files copied by the last backup that copied anything, and when.
+    pub last_copied: Option<(usize, SystemTime)>,
+    pub days: Vec<CloudDay>,
+    pub error: Option<String>,
+}
+
+impl CloudStatus {
+    pub fn waiting(&self) -> usize {
+        self.days.iter().map(|d| d.waiting).sum()
+    }
 }
 
 impl Default for LiveStatus {
@@ -64,6 +106,8 @@ impl Default for LiveStatus {
             prematch_note: None,
             match_pending: false,
             postmatch_note: None,
+            cloud: CloudStatus::default(),
+            backup_now: false,
         }
     }
 }
@@ -177,6 +221,11 @@ struct SyncConfig {
     cloud: Option<PathBuf>,
     deploy: Option<PathBuf>,
     cli_deploy: Option<PathBuf>,
+    /// Set on the command line, so Settings changes don't replace them.
+    cli_robot: bool,
+    cli_ds: bool,
+    cli_out: bool,
+    cli_cloud: bool,
     dry_run: bool,
     once: bool,
     help: bool,
@@ -208,9 +257,13 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
         cli_photons: Vec::new(),
         ds: default_ds_dir(),
         out: default_out_dir(),
-        cloud: cloud_enabled().then(default_cloud_dir),
+        cloud: resolve_cloud(),
         deploy: None,
         cli_deploy: None,
+        cli_robot: false,
+        cli_ds: false,
+        cli_out: false,
+        cli_cloud: false,
         dry_run: false,
         once: false,
         help: false,
@@ -225,6 +278,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
             "--robot" => {
                 i += 1;
                 cfg.robot = args.get(i).ok_or("--robot needs a host")?.clone();
+                cfg.cli_robot = true;
             }
             "--robot-logs" => {
                 i += 1;
@@ -269,16 +323,22 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
             "--ds" => {
                 i += 1;
                 cfg.ds = PathBuf::from(args.get(i).ok_or("--ds needs a path")?);
+                cfg.cli_ds = true;
             }
             "--out" => {
                 i += 1;
                 cfg.out = PathBuf::from(args.get(i).ok_or("--out needs a path")?);
+                cfg.cli_out = true;
             }
             "--cloud" => {
                 i += 1;
                 cfg.cloud = Some(PathBuf::from(args.get(i).ok_or("--cloud needs a path")?));
+                cfg.cli_cloud = true;
             }
-            "--no-cloud" => cfg.cloud = None,
+            "--no-cloud" => {
+                cfg.cloud = None;
+                cfg.cli_cloud = true;
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag {flag}").into());
             }
@@ -369,19 +429,56 @@ pub fn library_dir() -> PathBuf {
     default_out_dir()
 }
 
+/// The Library folder from Settings, or `<app data>\\sessions`.
 fn default_out_dir() -> PathBuf {
+    settings::load()
+        .library_directory
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(builtin_library_dir)
+}
+
+/// The Library folder when Settings doesn't name one.
+pub fn builtin_library_dir() -> PathBuf {
     settings::app_data_dir().join("sessions")
 }
 
-/// `PENGUIN_QUALITY_CLOUD=off` (or `none`) turns the Cloud mirror off.
-fn cloud_enabled() -> bool {
-    !std::env::var("PENGUIN_QUALITY_CLOUD")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0"))
-        .unwrap_or(false)
+/// `PENGUIN_QUALITY_CLOUD`, when set, overrides Settings: a folder, or `off` / `none` / `0`.
+pub fn cloud_env() -> Option<String> {
+    std::env::var("PENGUIN_QUALITY_CLOUD")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
+/// Where the Library is backed up, or `None` when backup is off:
+/// `PENGUIN_QUALITY_CLOUD` > Settings > the team Drive folder.
+pub fn resolve_cloud() -> Option<PathBuf> {
+    if let Some(v) = cloud_env() {
+        let off = matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "0");
+        return (!off).then(|| PathBuf::from(v));
+    }
+    let saved = settings::load();
+    if saved.cloud_off {
+        return None;
+    }
+    Some(
+        saved
+            .cloud_directory
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CLOUD)),
+    )
+}
+
+/// The backup folder even when backup is switched off (for finding old Days).
 pub fn default_cloud_dir() -> PathBuf {
-    PathBuf::from(env_or("PENGUIN_QUALITY_CLOUD", DEFAULT_CLOUD))
+    match cloud_env() {
+        Some(v) if !matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "0") => {
+            PathBuf::from(v)
+        }
+        _ => settings::load()
+            .cloud_directory
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CLOUD)),
+    }
 }
 
 pub fn default_robot_host() -> String {
@@ -398,10 +495,21 @@ pub fn default_robot_host() -> String {
     "robot.local".into()
 }
 
-fn default_ds_dir() -> PathBuf {
+pub fn default_ds_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("PENGUIN_QUALITY_DS") {
         return PathBuf::from(p);
     }
+    if let Some(p) = settings::load()
+        .ds_directory
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return p;
+    }
+    builtin_ds_dir()
+}
+
+/// Where the FRC Driver Station writes its logs.
+pub fn builtin_ds_dir() -> PathBuf {
     #[cfg(windows)]
     {
         PathBuf::from(r"C:\Users\Public\Documents\FIRSTDriverStation\Logs")
@@ -451,7 +559,28 @@ struct DayPlan {
     files: Vec<IncomingFile>,
 }
 
-async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Result<()> {
+impl SyncConfig {
+    /// The config with Settings read again, except what the command line set.
+    fn refreshed(&self) -> SyncConfig {
+        let mut c = self.clone();
+        if !c.cli_robot {
+            c.robot = default_robot_host();
+        }
+        if !c.cli_ds {
+            c.ds = default_ds_dir();
+        }
+        if !c.cli_out {
+            c.out = default_out_dir();
+        }
+        if !c.cli_cloud {
+            c.cloud = resolve_cloud();
+        }
+        c
+    }
+}
+
+async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Result<()> {
+    let cfg = base;
     println!("Penguin Quality Sync");
     if let Some(cloud) = &cfg.cloud {
         println!("cloud → {}", cloud.display());
@@ -479,8 +608,15 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
     let mut cloud_offline = false;
     let mut last_cloud = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     loop {
-        if last_cloud.elapsed() >= Duration::from_secs(IDLE_SECS) {
-            report_cloud(push_cloud(cfg).await, &mut cloud_offline);
+        // Settings may have changed (Library, Drive folder, robot address, DS folder).
+        let fresh = base.refreshed();
+        let cfg = &fresh;
+        let backup_now = status
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .is_some_and(|mut st| std::mem::take(&mut st.backup_now));
+        if backup_now || last_cloud.elapsed() >= Duration::from_secs(IDLE_SECS) {
+            report_cloud(push_cloud(cfg, status.as_ref()).await, &mut cloud_offline);
             last_cloud = tokio::time::Instant::now();
         }
         let rio_up = if cfg.from.is_some() {
@@ -692,7 +828,10 @@ async fn watch(cfg: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Resu
             st.analyzing_utility_mode = None;
         });
         last_sync = tokio::time::Instant::now();
-        report_cloud(push_cloud(&live_cfg).await, &mut cloud_offline);
+        report_cloud(
+            push_cloud(&live_cfg, status.as_ref()).await,
+            &mut cloud_offline,
+        );
         last_cloud = tokio::time::Instant::now();
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -953,7 +1092,7 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         );
     }
     if cfg.once {
-        match push_cloud(cfg).await {
+        match push_cloud(cfg, status).await {
             Ok(CloudPush::Copied(n)) => {
                 if let Some(cloud) = &cfg.cloud {
                     println!("cloud synced {n} Log File(s) → {}", cloud.display());
@@ -1189,21 +1328,126 @@ fn cloud_root_ready(cloud: &Path) -> bool {
         .is_some_and(|parent| parent.is_dir() && fs::create_dir_all(cloud).is_ok())
 }
 
-async fn push_cloud(cfg: &SyncConfig) -> Result<CloudPush> {
+async fn push_cloud(
+    cfg: &SyncConfig,
+    status: Option<&Arc<Mutex<LiveStatus>>>,
+) -> Result<CloudPush> {
+    let set = |state: CloudState, f: &dyn Fn(&mut CloudStatus)| {
+        update_status(status, |st| {
+            st.cloud.state = state;
+            st.cloud.folder = cfg.cloud.clone();
+            f(&mut st.cloud);
+        });
+    };
     let Some(cloud) = &cfg.cloud else {
+        set(CloudState::Off, &|c| c.error = None);
         return Ok(CloudPush::Disabled);
     };
+    // Only the app shows what's waiting; skip the extra walk for the CLI.
+    let days = if status.is_some() {
+        mirror_backlog(&cfg.out, cloud)
+    } else {
+        Vec::new()
+    };
+    let waiting: usize = days.iter().map(|d| d.waiting).sum();
     if !cloud_root_ready(cloud) {
+        set(CloudState::DriveMissing, &|c| {
+            c.days = days.clone();
+            c.error = None;
+        });
         return Ok(CloudPush::Unavailable);
     }
     if !internet_up().await {
+        set(CloudState::Offline, &|c| {
+            c.days = days.clone();
+            c.error = None;
+        });
         return Ok(CloudPush::Unavailable);
     }
-    let copied = mirror_store(&cfg.out, cloud, cfg.dry_run)?;
-    if copied == 0 {
-        Ok(CloudPush::UpToDate)
-    } else {
-        Ok(CloudPush::Copied(copied))
+    if waiting > 0 {
+        set(CloudState::BackingUp, &|c| c.days = days.clone());
+    }
+    match mirror_store(&cfg.out, cloud, cfg.dry_run) {
+        Ok(copied) => {
+            let now = SystemTime::now();
+            set(CloudState::UpToDate, &|c| {
+                c.days = days
+                    .iter()
+                    .map(|d| CloudDay {
+                        waiting: 0,
+                        ..d.clone()
+                    })
+                    .collect();
+                c.last_ok = Some(now);
+                if copied > 0 {
+                    c.last_copied = Some((copied, now));
+                }
+                c.error = None;
+            });
+            Ok(if copied == 0 {
+                CloudPush::UpToDate
+            } else {
+                CloudPush::Copied(copied)
+            })
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            set(CloudState::Failed, &|c| {
+                c.days = mirror_backlog(&cfg.out, cloud);
+                c.error = Some(msg.clone());
+            });
+            Err(err)
+        }
+    }
+}
+
+/// Per Day: files the backup would copy, and how many of them the Drive folder lacks.
+fn mirror_backlog(from: &Path, to: &Path) -> Vec<CloudDay> {
+    let mut days = Vec::new();
+    let Ok(entries) = fs::read_dir(from) else {
+        return days;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let day = entry.file_name().to_string_lossy().into_owned();
+        let (mut files, mut waiting) = (0, 0);
+        backlog_walk(from, &path, to, &mut files, &mut waiting);
+        if files > 0 {
+            days.push(CloudDay {
+                day,
+                files,
+                waiting,
+            });
+        }
+    }
+    days.sort_by(|a, b| b.day.cmp(&a.day));
+    days
+}
+
+fn backlog_walk(root: &Path, dir: &Path, to: &Path, files: &mut usize, waiting: &mut usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            backlog_walk(root, &path, to, files, waiting);
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+        if size == 0 || !should_mirror(&name) {
+            continue;
+        }
+        *files += 1;
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let dest_dir = rel.parent().map(|p| to.join(p)).unwrap_or(to.to_path_buf());
+        if dest_for(&dest_dir, &name, size).is_some() {
+            *waiting += 1;
+        }
     }
 }
 
@@ -2127,6 +2371,40 @@ mod tests {
     }
 
     #[test]
+    fn mirror_backlog_counts_what_drive_lacks_per_day() {
+        let root = std::env::temp_dir().join("pq-backlog");
+        let from = root.join("from");
+        let to = root.join("to");
+        let _ = fs::remove_dir_all(&root);
+        let a = from.join("2026-11-05").join("16-08-09");
+        let b = from.join("2026-11-06").join("09-00-00");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("akit.wpilog"), b"abc").unwrap();
+        fs::write(b.join("akit.wpilog"), b"abc").unwrap();
+        fs::write(b.join("notes.txt"), b"skip").unwrap();
+        mirror_store(&from, &to, false).unwrap();
+        fs::write(b.join("akit2.wpilog"), b"new").unwrap();
+        let days = mirror_backlog(&from, &to);
+        assert_eq!(
+            days,
+            vec![
+                CloudDay {
+                    day: "2026-11-06".into(),
+                    files: 2,
+                    waiting: 1
+                },
+                CloudDay {
+                    day: "2026-11-05".into(),
+                    files: 1,
+                    waiting: 0
+                },
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn classify_first_ds() {
         assert_eq!(
             classify_name("FIRST_DS_20261105_152301.wpilog", false),
@@ -2250,6 +2528,10 @@ rules:
             cloud: None,
             deploy: None,
             cli_deploy: None,
+            cli_robot: true,
+            cli_ds: true,
+            cli_out: true,
+            cli_cloud: true,
             dry_run: false,
             once: true,
             help: false,

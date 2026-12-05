@@ -68,6 +68,10 @@ cargo run --release -- rebuild
 cargo run --release -- publish [--robot HOST] [--verdict green|red]
 ```
 
+### Settings
+
+The **Settings** tab sets the Library folder, the Google Drive backup (on/off, folder, Back up now, and which Days are still waiting), the Season folder, robot address, PhotonVision hosts, Driver Station log folder, and the Rules folder. They save to `settings.json` in the app data folder, and Sync uses them on its next pass. The header shows the backup state. The variables below win over Settings.
+
 ### Environment
 
 | Variable | Effect |

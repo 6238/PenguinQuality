@@ -19,6 +19,9 @@ use eframe::egui::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[path = "settings_page.rs"]
+mod settings_page;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const BG: Color32 = Color32::from_rgb(11, 13, 16);
@@ -64,6 +67,7 @@ enum View {
     Postmatch,
     Prematch,
     Wiring,
+    Settings,
 }
 
 pub fn run() -> eframe::Result {
@@ -122,6 +126,10 @@ struct App {
     /// fresher read, so "done loading" and the new result always appear in the same frame.
     shown: LiveStatus,
     logo: egui::TextureHandle,
+    /// Settings text boxes, saved when they lose focus.
+    robot_input: String,
+    photon_input: String,
+    settings_show_all_days: bool,
 }
 
 /// Finding recent Matches reads every Day in the Library (tens of ms). That runs on a
@@ -220,6 +228,8 @@ impl App {
         };
         let settings = settings::load();
         let library = sync::library_dir();
+        let robot_input = settings.robot_host.clone().unwrap_or_default();
+        let photon_input = settings.photon_hosts.join(", ");
         let mut app = Self {
             settings,
             library,
@@ -245,6 +255,9 @@ impl App {
             recent: RecentScan::new(),
             shown: LiveStatus::default(),
             logo,
+            robot_input,
+            photon_input,
+            settings_show_all_days: false,
         };
         app.refresh();
         app
@@ -616,6 +629,7 @@ impl eframe::App for App {
                         View::Postmatch => postmatch_view(ui, self),
                         View::Prematch => prematch_view(ui, self),
                         View::Wiring => wiring_view(ui, self),
+                        View::Settings => settings_page::settings_view(ui, self),
                     });
             });
     }
@@ -668,6 +682,7 @@ fn header(ui: &mut Ui, app: &mut App) {
                 (View::Postmatch, "Postmatch"),
                 (View::Prematch, "Prematch"),
                 (View::Wiring, "Wiring"),
+                (View::Settings, "Settings"),
             ] {
                 let active = app.view == v;
                 let mut text = label.to_string();
@@ -711,7 +726,10 @@ fn header(ui: &mut Ui, app: &mut App) {
                 ui.scope(window_buttons);
                 ui.add_space(16.0);
                 // Right to left: LEDs, logs, robot. Short on room: dots only, words on hover.
+                let cloud = app.live().cloud;
+                let (cloud_text, cloud_color) = settings_page::cloud_summary(&cloud);
                 let needed: f32 = [
+                    cloud_text.as_str(),
                     "Robot not connected",
                     "Logs up to date",
                     "Robot LEDs: couldn't send",
@@ -725,7 +743,7 @@ fn header(ui: &mut Ui, app: &mut App) {
                     })
                 })
                 .sum::<f32>()
-                    + 110.0;
+                    + 140.0;
                 let compact = ui.available_width() < needed;
                 let status_item = |ui: &mut Ui, s: Status, t: &str| status_item(ui, s, t, compact);
                 let (led_text, led_color) = match live.last_led.as_deref() {
@@ -736,6 +754,13 @@ fn header(ui: &mut Ui, app: &mut App) {
                     None => ("Robot LEDs: waiting".to_string(), DIM),
                 };
                 status_item(ui, Status::Square(led_color), &led_text);
+                ui.add_space(14.0);
+
+                if cloud.state == sync::CloudState::BackingUp {
+                    status_item(ui, Status::Spin, &cloud_text);
+                } else {
+                    status_item(ui, Status::Dot(cloud_color), &cloud_text);
+                }
                 ui.add_space(14.0);
 
                 let robot_up = live.phase != "Waiting for robot";

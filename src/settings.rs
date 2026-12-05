@@ -23,6 +23,18 @@ pub struct Settings {
     pub robot_host: Option<String>,
     #[serde(default)]
     pub local_robot_logs: Option<PathBuf>,
+    /// Where synced Days are kept. `None` = `<app data>\sessions`.
+    #[serde(default)]
+    pub library_directory: Option<PathBuf>,
+    /// The Drive folder the Library is backed up to. `None` = the team's default folder.
+    #[serde(default)]
+    pub cloud_directory: Option<PathBuf>,
+    /// Cloud backup switched off in Settings.
+    #[serde(default)]
+    pub cloud_off: bool,
+    /// Driver Station log folder. `None` = the FRC Driver Station default.
+    #[serde(default)]
+    pub ds_directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

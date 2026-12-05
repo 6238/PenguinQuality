@@ -1,0 +1,481 @@
+//! Settings: where things are saved, the Drive backup and what has reached it, and where Sync
+//! looks for the robot. Saved to `settings.json`; Sync reads them again on its next pass.
+//! Environment variables (the Match Simulator sandbox uses them) still win, and say so.
+
+use super::{ago, card, secondary, App, AMBER, CARD, DIM, GREEN, ICE, LINE, MUTED, RED, TEXT};
+use crate::settings;
+use crate::sync::{self, CloudState, CloudStatus};
+use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How many Days the backup list shows before "Show all".
+const DAYS_SHOWN: usize = 10;
+
+pub(super) fn settings_view(ui: &mut Ui, app: &mut App) {
+    let cloud = app.live().cloud;
+    cloud_card(ui, app, &cloud);
+    ui.add_space(18.0);
+    locations_card(ui, app);
+    ui.add_space(18.0);
+    robot_card(ui, app);
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Saved in {}", settings::settings_path().display()))
+                .color(DIM)
+                .size(12.5),
+        );
+        if ui
+            .link(RichText::new("Open").color(MUTED).size(12.5))
+            .clicked()
+        {
+            open_folder(&settings::app_data_dir());
+        }
+    });
+}
+
+/// The short header text and its color for the backup state.
+pub(super) fn cloud_summary(c: &CloudStatus) -> (String, Color32) {
+    let waiting = c.waiting();
+    let files = |n: usize| {
+        if n == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{n} files")
+        }
+    };
+    match c.state {
+        CloudState::Checking => ("Backup: checking".into(), DIM),
+        CloudState::Off => ("Backup off".into(), DIM),
+        CloudState::BackingUp => (format!("Backing up {}", files(waiting)), ICE),
+        CloudState::UpToDate => match c.last_ok {
+            Some(t) => (format!("Backed up · {}", ago(unix(t))), GREEN),
+            None => ("Backed up".into(), GREEN),
+        },
+        CloudState::Offline if waiting > 0 => {
+            (format!("Offline · {} waiting", files(waiting)), AMBER)
+        }
+        CloudState::Offline => ("Offline · nothing waiting".into(), DIM),
+        CloudState::DriveMissing => ("Drive folder not found".into(), AMBER),
+        CloudState::Failed => ("Backup failed".into(), RED),
+    }
+}
+
+fn unix(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn title(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).color(TEXT).size(19.0).strong());
+    ui.add_space(10.0);
+}
+
+fn label_w(ui: &mut Ui, text: &str) {
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(190.0, 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(190.0);
+            ui.label(RichText::new(text).color(MUTED).size(14.0));
+        },
+    );
+}
+
+fn path_text(ui: &mut Ui, path: &Path, is_default: bool) {
+    let mut text = RichText::new(path.display().to_string())
+        .color(TEXT)
+        .size(14.0);
+    if is_default {
+        text = RichText::new(format!("{}  (default)", path.display()))
+            .color(MUTED)
+            .size(14.0);
+    }
+    ui.add(egui::Label::new(text).truncate())
+        .on_hover_text(path.display().to_string());
+}
+
+fn env_note(ui: &mut Ui, var: &str) {
+    ui.label(
+        RichText::new(format!(
+            "Set by {var}, so changes here wait until it's unset."
+        ))
+        .color(AMBER)
+        .size(12.5),
+    );
+}
+
+fn env_set(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|v| !v.is_empty())
+}
+
+fn pick(title: &str, start: Option<&Path>) -> Option<PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title(title);
+    if let Some(s) = start.filter(|s| s.is_dir()) {
+        d = d.set_directory(s);
+    }
+    d.pick_folder()
+}
+
+pub(super) fn open_folder(path: &Path) {
+    let _ = Command::new(if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    })
+    .arg(path)
+    .spawn();
+}
+
+fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Cloud backup").color(TEXT).size(19.0).strong());
+            ui.add_space(10.0);
+            let (text, color) = cloud_summary(c);
+            ui.label(RichText::new(text).color(color).size(14.0));
+            if c.state == CloudState::BackingUp {
+                ui.add(egui::Spinner::new().size(14.0).color(ICE));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can = c.folder.is_some() && c.state != CloudState::BackingUp;
+                let resp = ui.add_enabled(can, egui::Button::new(
+                    RichText::new("Back up now").color(TEXT).size(14.0),
+                ).min_size(egui::Vec2::new(0.0, 32.0)));
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if let Ok(mut st) = app.live.lock() {
+                        st.backup_now = true;
+                        st.cloud.state = CloudState::Checking;
+                    }
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        let env_locked = sync::cloud_env().is_some();
+        ui.horizontal(|ui| {
+            label_w(ui, "Back up to Google Drive");
+            let mut on = !app.settings.cloud_off;
+            let resp = ui.add_enabled(!env_locked, egui::Checkbox::without_text(&mut on));
+            if resp.changed() {
+                app.settings.cloud_off = !on;
+                save_and_nudge(app);
+            }
+        });
+        ui.horizontal(|ui| {
+            label_w(ui, "Drive folder");
+            let shown = sync::default_cloud_dir();
+            let is_default = !env_locked && app.settings.cloud_directory.is_none();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !env_locked {
+                    if app.settings.cloud_directory.is_some()
+                        && ui.link(RichText::new("Use team folder").color(MUTED).size(13.0)).clicked()
+                    {
+                        app.settings.cloud_directory = None;
+                        save_and_nudge(app);
+                    }
+                    if secondary(ui, "Choose…").clicked() {
+                        if let Some(p) = pick("Back up the Library to this Drive folder", Some(&shown)) {
+                            app.settings.cloud_directory = Some(p);
+                            save_and_nudge(app);
+                        }
+                    }
+                }
+                if shown.is_dir() && secondary(ui, "Open").clicked() {
+                    open_folder(&shown);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    path_text(ui, &shown, is_default);
+                });
+            });
+        });
+        if env_locked {
+            env_note(ui, "PENGUIN_QUALITY_CLOUD");
+        }
+        if let Some(err) = &c.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).color(RED).size(13.0));
+        }
+        if c.state == CloudState::DriveMissing {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Google Drive for desktop has to be running and signed in, with the shared drive available.")
+                    .color(AMBER)
+                    .size(13.0),
+            );
+        }
+        if let Some((n, t)) = c.last_copied {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Last copied {} file{} · {}",
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    ago(unix(t))
+                ))
+                .color(DIM)
+                .size(13.0),
+            );
+        }
+
+        if !c.days.is_empty() {
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(6.0);
+            let show_all = app.settings_show_all_days;
+            let n = if show_all { c.days.len() } else { c.days.len().min(DAYS_SHOWN) };
+            egui::Grid::new("cloud-days")
+                .num_columns(3)
+                .spacing([28.0, 6.0])
+                .show(ui, |ui| {
+                    for h in ["Day", "Files", "In Drive"] {
+                        ui.label(RichText::new(h).color(DIM).size(12.5));
+                    }
+                    ui.end_row();
+                    for d in &c.days[..n] {
+                        ui.label(RichText::new(&d.day).color(TEXT).size(14.0));
+                        ui.label(RichText::new(d.files.to_string()).color(MUTED).size(14.0));
+                        let (t, col) = if d.waiting == 0 {
+                            ("All backed up".to_string(), GREEN)
+                        } else if d.waiting == d.files {
+                            ("Not yet".to_string(), AMBER)
+                        } else {
+                            (format!("{} waiting", d.waiting), AMBER)
+                        };
+                        ui.label(RichText::new(t).color(col).size(14.0));
+                        ui.end_row();
+                    }
+                });
+            if c.days.len() > DAYS_SHOWN {
+                let t = if show_all {
+                    "Show fewer".to_string()
+                } else {
+                    format!("Show all {} Days", c.days.len())
+                };
+                if ui.link(RichText::new(t).color(MUTED).size(13.0)).clicked() {
+                    app.settings_show_all_days = !show_all;
+                }
+            }
+        }
+    });
+}
+
+fn locations_card(ui: &mut Ui, app: &mut App) {
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        title(ui, "Save locations");
+
+        ui.horizontal(|ui| {
+            label_w(ui, "Library");
+            let shown = app.library.clone();
+            let is_default = app.settings.library_directory.is_none();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !is_default
+                    && ui.link(RichText::new("Use default").color(MUTED).size(13.0)).clicked()
+                {
+                    app.settings.library_directory = None;
+                    library_changed(app);
+                }
+                if secondary(ui, "Choose…").clicked() {
+                    if let Some(p) = pick("Keep synced Days in this folder", Some(&shown)) {
+                        app.settings.library_directory = Some(p);
+                        library_changed(app);
+                    }
+                }
+                if secondary(ui, "Open").clicked() {
+                    let _ = std::fs::create_dir_all(&shown);
+                    open_folder(&shown);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    path_text(ui, &shown, is_default);
+                });
+            });
+        });
+        ui.horizontal(|ui| {
+            label_w(ui, "");
+            ui.label(
+                RichText::new("Days already synced stay where they are. Move them yourself if you change this.")
+                    .color(DIM)
+                    .size(12.5),
+            );
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            label_w(ui, "Season folder");
+            let season = app.settings.season_directory.clone();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if season.is_some()
+                    && ui.link(RichText::new("Clear").color(MUTED).size(13.0)).clicked()
+                {
+                    app.settings.season_directory = None;
+                    settings::save(&app.settings);
+                }
+                if secondary(ui, "Choose…").clicked() {
+                    if let Some(p) = pick("Season folder (where Open… starts)", season.as_deref()) {
+                        app.settings.season_directory = Some(p);
+                        settings::save(&app.settings);
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &season {
+                    Some(p) => path_text(ui, p, false),
+                    None => {
+                        ui.label(RichText::new("Not set").color(DIM).size(14.0));
+                    }
+                });
+            });
+        });
+    });
+}
+
+fn robot_card(ui: &mut Ui, app: &mut App) {
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        title(ui, "Robot and sources");
+
+        ui.horizontal(|ui| {
+            label_w(ui, "Robot address");
+            if env_set("PENGUIN_QUALITY_ROBOT") {
+                ui.label(
+                    RichText::new(sync::default_robot_host())
+                        .color(TEXT)
+                        .size(14.0),
+                );
+                return;
+            }
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.robot_input)
+                    .hint_text(RichText::new("robot.local").color(DIM))
+                    .desired_width(260.0),
+            );
+            if resp.lost_focus() {
+                let v = app.robot_input.trim().to_string();
+                let new = (!v.is_empty()).then_some(v);
+                if new != app.settings.robot_host {
+                    app.settings.robot_host = new;
+                    settings::save(&app.settings);
+                }
+            }
+        });
+        if env_set("PENGUIN_QUALITY_ROBOT") {
+            env_note(ui, "PENGUIN_QUALITY_ROBOT");
+        }
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            label_w(ui, "PhotonVision hosts");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.photon_input)
+                    .hint_text(RichText::new("photonvision.local").color(DIM))
+                    .desired_width(260.0),
+            );
+            if resp.lost_focus() {
+                let hosts: Vec<String> = app
+                    .photon_input
+                    .split(',')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect();
+                if hosts != app.settings.photon_hosts {
+                    app.settings.photon_hosts = hosts;
+                    settings::save(&app.settings);
+                }
+            }
+            ui.label(
+                RichText::new("Comma-separated. photon: in rules.yaml wins.")
+                    .color(DIM)
+                    .size(12.5),
+            );
+        });
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            label_w(ui, "Driver Station logs");
+            let shown = sync::default_ds_dir();
+            let locked = env_set("PENGUIN_QUALITY_DS");
+            let is_default = !locked && app.settings.ds_directory.is_none();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !locked {
+                    if app.settings.ds_directory.is_some()
+                        && ui
+                            .link(RichText::new("Use default").color(MUTED).size(13.0))
+                            .clicked()
+                    {
+                        app.settings.ds_directory = None;
+                        settings::save(&app.settings);
+                    }
+                    if secondary(ui, "Choose…").clicked() {
+                        if let Some(p) = pick("Driver Station log folder", Some(&shown)) {
+                            app.settings.ds_directory = Some(p);
+                            settings::save(&app.settings);
+                        }
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    path_text(ui, &shown, is_default);
+                });
+            });
+        });
+        if env_set("PENGUIN_QUALITY_DS") {
+            env_note(ui, "PENGUIN_QUALITY_DS");
+        }
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            label_w(ui, "Rules");
+            let active = app.active_deploy();
+            let is_override = app.settings.deploy_directory.is_some();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if is_override
+                    && ui
+                        .link(RichText::new("Use the robot's").color(MUTED).size(13.0))
+                        .clicked()
+                {
+                    app.use_robot_deploy();
+                }
+                if secondary(ui, "Choose…").clicked() {
+                    app.pick_deploy();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| match &active {
+                    Some((p, settings::DeploySource::RobotCache)) => {
+                        ui.label(RichText::new("From the robot").color(TEXT).size(14.0))
+                            .on_hover_text(p.display().to_string());
+                    }
+                    Some((p, settings::DeploySource::Override)) => path_text(ui, p, false),
+                    None => {
+                        ui.label(
+                            RichText::new("Waiting for the robot's deploy")
+                                .color(DIM)
+                                .size(14.0),
+                        );
+                    }
+                });
+            });
+        });
+    });
+}
+
+fn save_and_nudge(app: &mut App) {
+    settings::save(&app.settings);
+    if let Ok(mut st) = app.live.lock() {
+        st.backup_now = true;
+        st.cloud.state = CloudState::Checking;
+        st.cloud.days.clear();
+    }
+}
+
+fn library_changed(app: &mut App) {
+    if let Some(p) = &app.settings.library_directory {
+        let _ = std::fs::create_dir_all(p);
+    }
+    save_and_nudge(app);
+    app.library = sync::library_dir();
+    app.postmatch_session = None;
+    app.prematch_session = None;
+    app.picked = None;
+    app.refresh();
+}
