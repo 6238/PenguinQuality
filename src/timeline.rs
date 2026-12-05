@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 
 pub const TIMELINE_FILE: &str = "timeline.json";
 
+/// Bumped when file start/end math changes, so `rebuild` re-reads every Log File.
+/// 1: wpilog times come from the robot clock (`SystemStats/EpochTimeMicros`), not the filename,
+///    and robot filenames (hoot, unanchored akit) are shifted by the zone the akit logs reveal.
+const CLOCK_VERSION: u32 = 1;
+
+/// Filename zone offsets are whole quarter hours.
+const ZONE_STEP_S: i64 = 15 * 60;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -17,6 +25,9 @@ pub struct Timeline {
     pub files: Vec<TimelineFile>,
     #[serde(default)]
     pub reports: Vec<TimelineReport>,
+    /// `CLOCK_VERSION` the file times were computed with.
+    #[serde(default)]
+    pub clock: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +38,13 @@ pub struct TimelineFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<i64>,
     pub size: u64,
+    /// akit with a robot clock: how far its filename (read as Pacific) is from the real time.
+    /// The robot names files in its own zone (SystemCore: UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_zone_s: Option<i64>,
+    /// Robot-named file without a clock: the zone shift already subtracted from start/end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shifted_s: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +240,7 @@ pub fn scan_dir_readonly(dir: &Path) -> Timeline {
         day,
         files: scan_log_files(dir, &prev),
         reports: Vec::new(),
+        clock: CLOCK_VERSION,
     }
 }
 
@@ -290,16 +309,22 @@ pub fn rebuild(day_dir: &Path) -> Result<Timeline> {
         .to_string();
     let mut timeline = Timeline::load(day_dir).unwrap_or(Timeline {
         day: day.clone(),
-        files: Vec::new(),
-        reports: Vec::new(),
+        ..Default::default()
     });
     timeline.day = day;
-    let prev: std::collections::HashMap<(String, u64), TimelineFile> = timeline
-        .files
-        .iter()
-        .cloned()
-        .map(|f| ((f.name.clone(), f.size), f))
-        .collect();
+    // Times from an older clock version are recomputed, not reused.
+    let prev: std::collections::HashMap<(String, u64), TimelineFile> =
+        if timeline.clock < CLOCK_VERSION {
+            Default::default()
+        } else {
+            timeline
+                .files
+                .iter()
+                .cloned()
+                .map(|f| ((f.name.clone(), f.size), f))
+                .collect()
+        };
+    timeline.clock = CLOCK_VERSION;
     timeline.files = scan_log_files(day_dir, &prev);
     let on_disk: std::collections::HashSet<String> = fs::read_dir(day_dir)
         .map(|entries| {
@@ -353,25 +378,64 @@ fn scan_log_files(
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0)
         });
-        let (start, end) = file_coverage(&path, &name, fallback_start, stamped.is_some());
+        let cov = file_coverage(&path, &name, fallback_start, stamped.is_some());
+        let robot_named = stamped.is_some() && matches!(kind, "akit" | "hoot");
         files.push(TimelineFile {
             name,
             kind: kind.into(),
-            start,
-            end,
+            start: cov.start,
+            end: cov.end,
             size,
+            name_zone_s: cov.name_zone_s,
+            // Unshifted for now; `apply_name_zone` sets it.
+            shifted_s: (robot_named && cov.name_zone_s.is_none() && !cov.anchored).then_some(0),
         });
     }
+    apply_name_zone(&mut files);
     files.sort_by_key(|f| (f.start, f.name.clone()));
     files
 }
 
-fn file_coverage(
-    path: &Path,
-    name: &str,
-    fallback_start: i64,
-    stamped: bool,
-) -> (i64, Option<i64>) {
+/// Shift robot-named files without a clock by the filename zone the Day's akit logs show
+/// (the most common one), so hoot files line up with clock-anchored akit logs.
+fn apply_name_zone(files: &mut [TimelineFile]) {
+    let mut counts: std::collections::HashMap<i64, usize> = Default::default();
+    for z in files.iter().filter_map(|f| f.name_zone_s) {
+        *counts.entry(z).or_default() += 1;
+    }
+    let zone = counts
+        .into_iter()
+        .max_by_key(|&(z, n)| (n, -z.abs()))
+        .map(|(z, _)| z)
+        .unwrap_or(0);
+    for f in files.iter_mut() {
+        let Some(done) = f.shifted_s else {
+            continue;
+        };
+        let delta = zone - done;
+        if delta != 0 {
+            f.start -= delta;
+            f.end = f.end.map(|e| e - delta);
+            f.shifted_s = Some(zone);
+        }
+    }
+}
+
+struct Coverage {
+    start: i64,
+    end: Option<i64>,
+    /// Times came from a clock inside the file, not the filename.
+    anchored: bool,
+    name_zone_s: Option<i64>,
+}
+
+fn file_coverage(path: &Path, name: &str, fallback_start: i64, stamped: bool) -> Coverage {
+    let plain = |start, end| Coverage {
+        start,
+        end,
+        anchored: false,
+        name_zone_s: None,
+    };
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".log") && lower.contains("photon") {
         if let Some((first, last)) = photon_log_times(path) {
@@ -381,37 +445,47 @@ fn file_coverage(
             } else {
                 last
             };
-            return (start, Some(end));
+            return plain(start, Some(end));
         }
-        return (fallback_start, None);
+        return plain(fallback_start, None);
     }
     let wpilog = if lower.ends_with(".wpilog") {
         path.to_path_buf()
     } else if lower.ends_with(".hoot") {
         match hoot_cache_wpilog(path) {
             Some(p) => p,
-            None => return (fallback_start, None),
+            None => return plain(fallback_start, None),
         }
     } else {
-        return (fallback_start, None);
+        return plain(fallback_start, None);
     };
-    match wpilog_times(&wpilog) {
-        Some(times) => {
-            let start = if stamped {
-                fallback_start
-            } else {
-                times.epoch_start.unwrap_or(fallback_start)
-            };
-            let end = if stamped {
-                Some(end_from_timestamps(start, times.min_ts, times.max_ts))
-            } else {
-                times
-                    .epoch_end
-                    .or_else(|| Some(end_from_timestamps(start, times.min_ts, times.max_ts)))
-            };
-            (start, end)
+    let Some(times) = wpilog_times(&wpilog) else {
+        return plain(fallback_start, None);
+    };
+    // The robot clock beats the filename: AdvantageKit names the file when the clock is
+    // first set (often a minute after boot), not when logging starts.
+    match (times.unix_at(times.min_ts), times.anchor) {
+        (Some(start), Some((_, anchor_us))) => {
+            // The file is named at about the anchor moment; the gap is the filename's zone.
+            let zone = (stamped && lower.contains("akit")).then(|| {
+                let diff = fallback_start - anchor_us.div_euclid(1_000_000);
+                (diff as f64 / ZONE_STEP_S as f64).round() as i64 * ZONE_STEP_S
+            });
+            Coverage {
+                start,
+                end: times.unix_at(times.max_ts),
+                anchored: true,
+                name_zone_s: zone,
+            }
         }
-        None => (fallback_start, None),
+        _ => plain(
+            fallback_start,
+            Some(end_from_timestamps(
+                fallback_start,
+                times.min_ts,
+                times.max_ts,
+            )),
+        ),
     }
 }
 
@@ -504,8 +578,23 @@ fn hoot_cache_wpilog(hoot: &Path) -> Option<PathBuf> {
 struct WpilogTimes {
     min_ts: u64,
     max_ts: u64,
-    epoch_start: Option<i64>,
-    epoch_end: Option<i64>,
+    /// First trusted robot-clock sample: (log timestamp µs, unix µs).
+    anchor: Option<(u64, i64)>,
+}
+
+impl WpilogTimes {
+    /// Unix seconds at log timestamp `ts`, from the robot clock anchor.
+    fn unix_at(&self, ts: u64) -> Option<i64> {
+        let (at, unix_us) = self.anchor?;
+        let us = unix_us + (ts as i64 - at as i64);
+        Some(us.div_euclid(1_000_000))
+    }
+}
+
+/// Start time (unix seconds) of a wpilog's first record from the robot clock, if it logged one.
+pub fn wpilog_clock_start(path: &Path) -> Option<i64> {
+    let t = wpilog_times(path)?;
+    t.unix_at(t.min_ts)
 }
 
 fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
@@ -525,9 +614,18 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
     let mut min_ts = u64::MAX;
     let mut max_ts = 0u64;
     let mut any = false;
-    let mut epoch_ids = std::collections::HashSet::new();
-    let mut epoch_start = None;
-    let mut epoch_end = None;
+    // Robot clock: `EpochTime` (double) or AdvantageKit's `EpochTimeMicros` (int64). Samples
+    // before `SystemTimeValid` turns true are a stale clock (e.g. last year's date) and skipped.
+    let mut epoch_ids: std::collections::HashMap<u32, bool> = Default::default();
+    let mut valid_ids = std::collections::HashSet::new();
+    let mut time_valid: Option<bool> = None;
+    // First sample after `SystemTimeValid` said true, and first plausible sample at all
+    // (used only when the log has no validity flag).
+    let mut anchor_valid = None;
+    let mut anchor_any = None;
+    // AdvantageKit's startup sample is stamped at logger start but read after robotInit
+    // (~11-14 s later on CANCMP Q17), so it never anchors.
+    let mut startup_sample = true;
     while pos < bytes.len() {
         let Some((entry_id, ts, payload, next)) = read_record(&bytes, pos) else {
             break;
@@ -535,8 +633,12 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
         pos = next;
         if entry_id == 0 {
             if let Some((id, name)) = control_start_name(payload) {
-                if name == "/SystemStats/EpochTime" || name.ends_with("/SystemStats/EpochTime") {
-                    epoch_ids.insert(id);
+                if name.ends_with("/SystemStats/EpochTime") {
+                    epoch_ids.insert(id, false);
+                } else if name.ends_with("/SystemStats/EpochTimeMicros") {
+                    epoch_ids.insert(id, true);
+                } else if name.ends_with("/SystemStats/SystemTimeValid") {
+                    valid_ids.insert(id);
                 }
             }
             continue;
@@ -550,20 +652,42 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
         any = true;
         min_ts = min_ts.min(ts);
         max_ts = max_ts.max(ts);
-        if epoch_ids.contains(&entry_id) {
-            if let Some(unix) = epoch_unix(payload) {
-                if epoch_start.is_none() {
-                    epoch_start = Some(unix);
+        if valid_ids.contains(&entry_id) {
+            time_valid = payload.first().map(|&b| b != 0);
+        } else if anchor_valid.is_none() {
+            if let Some(&micros) = epoch_ids.get(&entry_id) {
+                if std::mem::take(&mut startup_sample) {
+                    continue;
                 }
-                epoch_end = Some(unix);
+                let unix_us = if micros {
+                    payload
+                        .get(0..8)
+                        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+                } else {
+                    epoch_unix_us(payload)
+                };
+                // Before 2020 is an unset clock even when nothing says so.
+                if let Some(us) = unix_us.filter(|&us| us >= 1_577_836_800_000_000) {
+                    if time_valid == Some(true) {
+                        anchor_valid = Some((ts, us));
+                    } else if anchor_any.is_none() && time_valid.is_none() {
+                        anchor_any = Some((ts, us));
+                    }
+                }
             }
         }
     }
+    // A logged validity flag (even one declared after the first clock sample) means only
+    // samples it vouched for count.
+    let anchor = if valid_ids.is_empty() {
+        anchor_any
+    } else {
+        anchor_valid
+    };
     any.then_some(WpilogTimes {
         min_ts,
         max_ts,
-        epoch_start,
-        epoch_end,
+        anchor,
     })
 }
 
@@ -582,12 +706,11 @@ fn control_start_name(payload: &[u8]) -> Option<(u32, String)> {
     Some((id, name))
 }
 
-fn epoch_unix(payload: &[u8]) -> Option<i64> {
-    if payload.len() < 8 {
-        return None;
-    }
-    let v = f64::from_le_bytes(payload[0..8].try_into().ok()?);
-    unix_from_epoch_double(v)
+/// A double `EpochTime` sample (seconds or microseconds) as unix microseconds.
+fn epoch_unix_us(payload: &[u8]) -> Option<i64> {
+    let v = f64::from_le_bytes(payload.get(0..8)?.try_into().ok()?);
+    unix_from_epoch_double(v)?;
+    Some(if v > 1e14 { v as i64 } else { (v * 1e6) as i64 })
 }
 
 fn unix_from_epoch_double(v: f64) -> Option<i64> {
@@ -945,6 +1068,98 @@ mod tests {
         rec
     }
 
+    fn start_record(id: u32, name: &str, ty: &str) -> Vec<u8> {
+        let mut p = vec![0u8];
+        p.extend_from_slice(&id.to_le_bytes());
+        for s in [name, ty, ""] {
+            p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            p.extend_from_slice(s.as_bytes());
+        }
+        encode_record(0, 0, &p)
+    }
+
+    /// CANCMP Q17 shape: the log starts on a stale clock, the DS sets it a minute in, and the
+    /// filename is stamped then. Start/end must come from the robot clock, not the filename.
+    #[test]
+    fn robot_clock_anchors_wpilog_and_skips_stale_samples() {
+        let real: i64 = 1_775_858_279_046_000; // 2026-04-10 14:57:59.046 PDT
+        let stale: i64 = 1_734_534_528_187_000; // 2024-12-18, clock not set yet
+        let mut b = wpilog_header();
+        b.extend(start_record(2, "/SystemStats/EpochTimeMicros", "int64"));
+        b.extend(start_record(3, "/SystemStats/SystemTimeValid", "boolean"));
+        // The clock sample comes before the validity flag in the same loop.
+        b.extend(encode_record(2, 2_550_000, &stale.to_le_bytes()));
+        b.extend(encode_record(3, 2_550_000, &[0]));
+        b.extend(encode_record(3, 65_450_000, &[1]));
+        b.extend(encode_record(2, 65_450_000, &real.to_le_bytes()));
+        b.extend(encode_record(1, 206_740_000, &[]));
+        let dir = std::env::temp_dir().join("pq-timeline-clock");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let name = "akit_26-04-10_21-58-05_cancmp_q17.wpilog";
+        fs::write(dir.join(name), &b).unwrap();
+        let stamped = parse_stamp(name).unwrap();
+        let cov = file_coverage(&dir.join(name), name, stamped, true);
+        // 62.9 s of log before the anchor; 141.29 s after it.
+        assert_eq!(cov.start, (real - 62_900_000).div_euclid(1_000_000));
+        assert_eq!(cov.end, Some((real + 141_290_000).div_euclid(1_000_000)));
+        // The filename is UTC but read as Pacific: 7 h off.
+        assert_eq!(cov.name_zone_s, Some(7 * 3600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CANCMP Q17 log 2: the clock is valid from the start, but the startup sample (1.47 s)
+    /// was read ~11 s after its stamp. The steady sample after robotInit anchors.
+    #[test]
+    fn startup_clock_sample_does_not_anchor() {
+        let at_13s: i64 = 1_775_858_438_429_531; // 15:00:38.43 PDT at 13.02 s
+        let mut b = wpilog_header();
+        b.extend(start_record(2, "/SystemStats/EpochTimeMicros", "int64"));
+        b.extend(start_record(3, "/SystemStats/SystemTimeValid", "boolean"));
+        b.extend(encode_record(3, 1_469_231, &[1]));
+        b.extend(encode_record(
+            2,
+            1_469_231,
+            &(at_13s - 690_881).to_le_bytes(),
+        ));
+        b.extend(encode_record(2, 13_023_488, &at_13s.to_le_bytes()));
+        let dir = std::env::temp_dir().join("pq-timeline-startup");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("akit_26-04-10_22-00-43_cancmp_q17.wpilog");
+        fs::write(&path, &b).unwrap();
+        // Program start = 13.02 s sample minus 11.55 s: 15:00:26.
+        assert_eq!(
+            wpilog_clock_start(&path),
+            Some((at_13s - (13_023_488 - 1_469_231)).div_euclid(1_000_000))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hoot_files_shift_by_the_akit_filename_zone() {
+        let file = |name: &str, kind: &str, start, zone, shifted| TimelineFile {
+            name: name.into(),
+            kind: kind.into(),
+            start,
+            end: Some(start + 100),
+            size: 1,
+            name_zone_s: zone,
+            shifted_s: shifted,
+        };
+        let mut files = vec![
+            file("akit_a.wpilog", "akit", 1_000, Some(25_200), None),
+            file("rio.hoot", "hoot", 26_200, None, Some(0)),
+            file("ds.wpilog", "ds", 900, None, None),
+        ];
+        apply_name_zone(&mut files);
+        assert_eq!((files[1].start, files[1].shifted_s), (1_000, Some(25_200)));
+        assert_eq!(files[2].start, 900, "DS names are already UTC");
+        // A rebuild with the same zone leaves the shifted hoot alone.
+        apply_name_zone(&mut files);
+        assert_eq!(files[1].start, 1_000);
+    }
+
     #[test]
     fn epoch_double_accepts_unix_seconds_or_micros() {
         assert_eq!(unix_from_epoch_double(1_791_312_127.0), Some(1_791_312_127));
@@ -1047,6 +1262,7 @@ mod tests {
     #[test]
     fn source_coverage_measures_gaps_and_reboots() {
         let tl = Timeline {
+            clock: CLOCK_VERSION,
             day: "2026-11-05".into(),
             files: vec![
                 TimelineFile {
@@ -1055,6 +1271,8 @@ mod tests {
                     start: 1000,
                     end: Some(1050),
                     size: 10,
+                    name_zone_s: None,
+                    shifted_s: None,
                 },
                 TimelineFile {
                     name: "akit_2.wpilog".into(),
@@ -1062,6 +1280,8 @@ mod tests {
                     start: 1065,
                     end: Some(1150),
                     size: 10,
+                    name_zone_s: None,
+                    shifted_s: None,
                 },
                 TimelineFile {
                     name: "FIRST_DS_1.wpilog".into(),
@@ -1069,6 +1289,8 @@ mod tests {
                     start: 995,
                     end: Some(1160),
                     size: 10,
+                    name_zone_s: None,
+                    shifted_s: None,
                 },
             ],
             reports: vec![],

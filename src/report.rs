@@ -1331,6 +1331,7 @@ impl LogClock {
         let min_ts = timeline::wpilog_bounds(path).map(|b| b.0).unwrap_or(0);
         let file_start = timeline
             .and_then(|t| t.file_start(path))
+            .or_else(|| timeline::wpilog_clock_start(path))
             .or_else(|| {
                 path.file_name()
                     .and_then(|n| n.to_str())
@@ -1926,7 +1927,7 @@ pub(crate) fn discover_dir_matches(
         let Ok(log) = read_wpilog(wpilog, &wanted) else {
             continue;
         };
-        for span in match_spans(&log, ruleset) {
+        for span in match_spans_in(&log, ruleset, wpilog) {
             if let Some(existing) = matches
                 .iter_mut()
                 .find(|m| m.match_number == span.match_number && m.event == span.event)
@@ -2067,7 +2068,7 @@ pub fn log_spans(wpilog: &Path, ruleset: &Ruleset) -> Result<Vec<LogSpan>> {
         wanted.insert(f.to_string());
     }
     let log = read_wpilog(wpilog, &wanted)?;
-    let mut out: Vec<LogSpan> = match_spans(&log, ruleset)
+    let mut out: Vec<LogSpan> = match_spans_in(&log, ruleset, wpilog)
         .into_iter()
         .map(|m| LogSpan {
             event: m.event,
@@ -2163,7 +2164,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             wanted.insert(f.clone());
         }
         let log = read_wpilog(wpilog, &wanted)?;
-        for span in match_spans(&log, &ruleset) {
+        for span in match_spans_in(&log, &ruleset, wpilog) {
             if let Some(existing) = matches
                 .iter_mut()
                 .find(|m| m.match_number == span.match_number && m.event == span.event)
@@ -2380,6 +2381,8 @@ struct MatchSpan {
     match_number: String,
     start_us: u64,
     end_us: u64,
+    /// Still FMS-attached when the log's last FMS / number / event change came.
+    open: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2474,6 +2477,18 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
         a.enabled_s = Some(x + y);
     }
     a
+}
+
+/// `match_spans` for a whole log file: a Match still open at the last FMS change runs to the
+/// log's last record, so a reboot gap is measured from when the log really stopped.
+fn match_spans_in(log: &LogData, ruleset: &Ruleset, wpilog: &Path) -> Vec<MatchSpan> {
+    let mut spans = match_spans(log, ruleset);
+    if let Some((_, last)) = timeline::wpilog_bounds(wpilog) {
+        for span in spans.iter_mut().filter(|s| s.open) {
+            span.end_us = span.end_us.max(last);
+        }
+    }
+    spans
 }
 
 fn match_spans(log: &LogData, ruleset: &Ruleset) -> Vec<MatchSpan> {
@@ -2615,6 +2630,7 @@ fn spans_from_held(
                     match_number: num_held.clone(),
                     start_us: ts,
                     end_us: ts,
+                    open: false,
                 });
             }
             (Some(span), true) if span.match_number != num_held || span.event != event => {
@@ -2625,6 +2641,7 @@ fn spans_from_held(
                     match_number: num_held.clone(),
                     start_us: ts,
                     end_us: ts,
+                    open: false,
                 });
             }
             (Some(span), true) => span.end_us = ts,
@@ -2637,6 +2654,7 @@ fn spans_from_held(
         }
     }
     if let Some(mut span) = cur {
+        span.open = true;
         if let Some(last) = stamps.last() {
             span.end_us = span.end_us.max(*last);
         }
@@ -5030,6 +5048,7 @@ rules:
 "#;
         let ruleset = parse_ruleset(yaml).unwrap();
         let tl = Timeline {
+            clock: 1,
             day: "2026-11-05".into(),
             files: vec![
                 timeline::TimelineFile {
@@ -5038,6 +5057,8 @@ rules:
                     start: 1000,
                     end: Some(1040),
                     size: 10,
+                    name_zone_s: None,
+                    shifted_s: None,
                 },
                 timeline::TimelineFile {
                     name: "akit_2.wpilog".into(),
@@ -5045,6 +5066,8 @@ rules:
                     start: 1055,
                     end: Some(1150),
                     size: 10,
+                    name_zone_s: None,
+                    shifted_s: None,
                 },
                 timeline::TimelineFile {
                     name: "FIRST_DS_1.wpilog".into(),
@@ -5052,6 +5075,8 @@ rules:
                     start: 990,
                     end: Some(1160),
                     size: 10,
+                    name_zone_s: None,
+                    shifted_s: None,
                 },
             ],
             reports: vec![],
