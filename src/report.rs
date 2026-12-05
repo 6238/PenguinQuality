@@ -2791,7 +2791,7 @@ pub fn scan_library(library: &Path) -> Vec<SessionEntry> {
     out
 }
 
-fn is_day_folder(dir: &Path) -> bool {
+pub fn is_day_folder(dir: &Path) -> bool {
     Timeline::path(dir).is_file()
         || dir
             .file_name()
@@ -2799,7 +2799,8 @@ fn is_day_folder(dir: &Path) -> bool {
             .is_some_and(timeline::is_day_name)
 }
 
-fn scan_day(day: &Path) -> Vec<SessionEntry> {
+/// Every Report in a Day, newest first.
+pub fn scan_day(day: &Path) -> Vec<SessionEntry> {
     let mut out = Vec::new();
     if let Some(tl) = Timeline::load(day) {
         for report in tl.reports.iter().rev() {

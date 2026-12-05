@@ -161,6 +161,12 @@ struct App {
     /// A Match picked from Recent Matches; shown instead of the auto-loaded one.
     picked: Option<SessionEntry>,
     recent_list: Vec<SessionEntry>,
+    /// Matches in the opened Day folder, oldest first; replaces Recent Matches while open.
+    day_list: Vec<SessionEntry>,
+    /// The Day folder `day_list` was read from.
+    day_loaded: Option<PathBuf>,
+    /// Last title sent to the window (taskbar / Alt+Tab).
+    window_title: String,
     checklist_cfg: Option<ChecklistConfig>,
     checklist_match_input: String,
     checklist_state: Option<(PathBuf, MatchChecklist)>,
@@ -266,6 +272,8 @@ struct BodyAction {
     silence: Option<(String, String, u32)>,
     unsilence: Option<String>,
     open: Option<SessionEntry>,
+    /// A Match picked from the opened Day's list; keeps the Day open.
+    open_in_day: Option<SessionEntry>,
     pick_folder: bool,
     close_folder: bool,
 }
@@ -294,6 +302,9 @@ impl App {
             prematch_session: None,
             picked: None,
             recent_list: Vec::new(),
+            day_list: Vec::new(),
+            day_loaded: None,
+            window_title: String::new(),
             checklist_cfg: None,
             checklist_match_input: String::new(),
             checklist_state: None,
@@ -362,18 +373,29 @@ impl App {
         self.active_deploy().map(|(p, _)| p)
     }
 
-    fn load_folder(&mut self, path: &Path) -> Option<SessionEntry> {
-        let deploy = self.deploy();
-        match report::session_with_reports(path, deploy.as_deref()) {
-            Ok(entry) => {
-                self.error_banner = None;
-                Some(entry)
-            }
-            Err(err) => {
+    /// Read the opened Day's Matches (oldest first), writing missing Reports when Rules exist.
+    /// A saved folder that is not a Day (an old Match folder) is closed instead.
+    fn load_day(&mut self, day: &Path) {
+        self.day_loaded = Some(day.to_path_buf());
+        self.day_list.clear();
+        if !report::is_day_folder(day) {
+            self.error_banner = Some(format!("{} is not a Day folder.", day.display()));
+            self.settings.opened_folder = None;
+            settings::save(&self.settings);
+            return;
+        }
+        self.error_banner = None;
+        if let Some(deploy) = self.deploy().filter(|d| d.is_dir()) {
+            if let Err(err) = report::maybe_write_day_reports(day, &deploy) {
                 self.error_banner = Some(format!("evaluate: {err}"));
-                Some(SessionEntry::from_dir(path))
             }
         }
+        let mut list: Vec<SessionEntry> = report::scan_day(day)
+            .into_iter()
+            .filter(|e| e.postmatch.is_some())
+            .collect();
+        list.reverse();
+        self.day_list = list;
     }
 
     fn today_dir(&self) -> PathBuf {
@@ -470,15 +492,13 @@ impl App {
         let recent = self.recent.poll(&self.library);
         self.recent_list = recent.matches;
 
-        // Postmatch source: an opened folder, a picked Match, or a Match that ended < 15 min ago.
+        // Postmatch source: a Match in the opened Day (picked, else its last), a picked Match,
+        // or a Match that ended < 15 min ago.
         if let Some(path) = self.settings.opened_folder.clone() {
-            let already_loaded = self
-                .postmatch_session
-                .as_ref()
-                .is_some_and(|s| s.path == path && s.latest_report().is_some());
-            if !already_loaded {
-                self.postmatch_session = self.load_folder(&path);
+            if self.day_loaded.as_ref() != Some(&path) {
+                self.load_day(&path);
             }
+            self.postmatch_session = self.picked.clone().or_else(|| self.day_list.last().cloned());
         } else if let Some(p) = &self.picked {
             self.postmatch_session = Some(p.clone());
         } else {
@@ -559,17 +579,29 @@ impl App {
         self.refresh();
     }
 
-    fn pick_match_folder(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open a Match or Day folder");
-        if let Some(open) = &self.settings.opened_folder {
-            dialog = dialog.set_directory(open);
-        } else if let Some(season) = &self.settings.season_directory {
-            if season.is_dir() {
-                dialog = dialog.set_directory(season);
-            }
+    fn pick_day_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("Open a Day folder");
+        // Start beside the open Day so its siblings are one click away.
+        let start = self
+            .settings
+            .opened_folder
+            .as_ref()
+            .and_then(|d| d.parent().map(Path::to_path_buf))
+            .or_else(|| self.settings.season_directory.clone())
+            .filter(|d| d.is_dir());
+        if let Some(dir) = start {
+            dialog = dialog.set_directory(dir);
         }
         if let Some(path) = dialog.pick_folder() {
+            if !report::is_day_folder(&path) {
+                self.error_banner = Some(format!(
+                    "{} is not a Day folder (pick a dated folder like 2026-04-10).",
+                    path.display()
+                ));
+                return;
+            }
             self.settings.opened_folder = Some(path);
+            self.day_loaded = None;
             self.picked = None;
             self.view = View::Postmatch;
             self.postmatch_session = None;
@@ -598,22 +630,51 @@ impl App {
         }
         if let Some(entry) = action.open {
             // A new Match ending (or starting) clears this and goes back to following live.
-            self.picked = Some(entry);
             if self.settings.opened_folder.is_some() {
                 self.close_opened_folder();
             }
+            self.picked = Some(entry);
+            self.refresh();
+        }
+        if let Some(entry) = action.open_in_day {
+            self.picked = Some(entry);
             self.refresh();
         }
         if action.pick_folder {
-            self.pick_match_folder();
+            self.pick_day_folder();
         }
         if action.close_folder {
             self.close_opened_folder();
         }
     }
 
+    /// Name the shown Match in the taskbar / Alt+Tab title while on Postmatch.
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let base = if settings::is_sandboxed() {
+            "Penguin Quality — Match Simulator sandbox"
+        } else {
+            "Penguin Quality"
+        };
+        let shown = self
+            .postmatch_session
+            .as_ref()
+            .and_then(|s| s.postmatch.as_ref())
+            .filter(|_| self.view == View::Postmatch);
+        let title = match shown {
+            Some(r) => format!("{} — {base}", match_name(r)),
+            None => base.to_string(),
+        };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+
     fn close_opened_folder(&mut self) {
         self.settings.opened_folder = None;
+        self.picked = None;
+        self.day_loaded = None;
+        self.day_list.clear();
         self.postmatch_session = None;
         settings::save(&self.settings);
         self.refresh();
@@ -652,6 +713,7 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_millis(300));
         resize_edges(ctx);
+        self.sync_window_title(ctx);
 
         egui::TopBottomPanel::top("top")
             .frame(
@@ -1391,45 +1453,65 @@ fn verdict_card(
     });
 }
 
+/// Recent Matches, or the opened Day's Matches (oldest first) while a Day folder is open.
 fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
+    let day = app.settings.opened_folder.as_ref();
+    let (title, list, empty) = match day {
+        Some(d) => (
+            d.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Day".into()),
+            &app.day_list,
+            if app.deploy().is_some() {
+                "No FMS Matches in this Day."
+            } else {
+                "No Reports in this Day (no Rules to write them)."
+            },
+        ),
+        None => (
+            "Recent Matches".to_string(),
+            &app.recent_list,
+            "No Matches in the Library yet.",
+        ),
+    };
     card(CARD, LINE)
         .inner_margin(Margin::symmetric(10, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Recent Matches")
-                        .color(TEXT)
-                        .size(15.0)
-                        .strong(),
-                );
+                ui.label(RichText::new(title).color(TEXT).size(15.0).strong());
             });
             ui.add_space(6.0);
-            if app.recent_list.is_empty() {
+            if list.is_empty() {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("No Matches in the Library yet.")
-                            .color(DIM)
-                            .size(14.0),
-                    );
+                    ui.label(RichText::new(empty).color(DIM).size(14.0));
                 });
             }
             let current = app.postmatch_session.as_ref();
-            for entry in &app.recent_list {
+            for entry in list {
                 let selected = current.is_some_and(|c| same_entry(c, entry));
                 if recent_row(ui, entry, selected).clicked() {
-                    action.open = Some(entry.clone());
+                    if day.is_some() {
+                        action.open_in_day = Some(entry.clone());
+                    } else {
+                        action.open = Some(entry.clone());
+                    }
                 }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                if secondary(ui, "Open another Match folder…").clicked() {
+                let open = if day.is_some() {
+                    "Open another Day…"
+                } else {
+                    "Open Day folder…"
+                };
+                if secondary(ui, open).clicked() {
                     action.pick_folder = true;
                 }
-                if app.settings.opened_folder.is_some() && secondary(ui, "Close folder").clicked() {
+                if day.is_some() && secondary(ui, "Back to Recent").clicked() {
                     action.close_folder = true;
                 }
             });
