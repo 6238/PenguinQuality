@@ -181,6 +181,22 @@ impl Timeline {
         }
     }
 
+    /// Robot-down stretches between consecutive akit logs inside `[start, end]`:
+    /// (one log's end, the next log's start). Overlapping logs give a zero-length gap.
+    pub fn akit_gaps(&self, start: i64, end: i64) -> Vec<(i64, i64)> {
+        let mut logs: Vec<(i64, i64)> = self
+            .files
+            .iter()
+            .filter(|f| f.kind == "akit")
+            .filter_map(|f| Some((f.start, f.end?)))
+            .filter(|&(a, b)| b >= start && a <= end)
+            .collect();
+        logs.sort_unstable();
+        logs.windows(2)
+            .map(|w| (w[0].1, w[1].0.max(w[0].1)))
+            .collect()
+    }
+
     /// Measure robot sessions, reboots, and akit Gaps across `[start, end]` (unix seconds).
     pub fn reboot_stats(&self, match_pieces: usize, start: i64, end: i64) -> RebootStats {
         let cov = self.source_coverage("akit", start, end);

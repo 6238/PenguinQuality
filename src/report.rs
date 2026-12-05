@@ -362,6 +362,9 @@ const VAR_WINDOW_S: u32 = 1 << 25;
 const VAR_FILES: u32 = 1 << 26;
 const VAR_MISSING: u32 = 1 << 27;
 const VAR_SOURCE: u32 = 1 << 28;
+const VAR_PLAY_REBOOTS: u32 = 1 << 29;
+const VAR_PLAY_MAX_GAP_S: u32 = 1 << 30;
+const VAR_EARLY_REBOOTS: u32 = 1 << 31;
 
 #[derive(Debug)]
 struct CompiledExpr {
@@ -404,6 +407,9 @@ impl CompiledExpr {
                 "files" => VAR_FILES,
                 "missing" => VAR_MISSING,
                 "source" => VAR_SOURCE,
+                "play_reboots" => VAR_PLAY_REBOOTS,
+                "play_max_gap_s" => VAR_PLAY_MAX_GAP_S,
+                "early_reboots" => VAR_EARLY_REBOOTS,
                 _ => 0,
             };
         }
@@ -1146,7 +1152,13 @@ struct TimelineEvalCtx<'a> {
     start: i64,
     end: i64,
     match_pieces: usize,
+    /// First enable in the Match (unix seconds): Auto, or the first moment the robot could play.
+    play_start: Option<i64>,
 }
+
+/// A robot back this long before its first enable rebooted before Auto: it sat disabled
+/// waiting for the field. Back mid-Match, the field enables it within seconds of robotInit.
+const EARLY_REBOOT_MARGIN_S: i64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct RuleResult {
@@ -1438,6 +1450,7 @@ pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Rep
             start,
             end,
             match_pieces: 1,
+            play_start: None,
         }),
         _ => None,
     };
@@ -1880,6 +1893,7 @@ pub fn maybe_write_session_reports(
         start,
         end,
         match_pieces: 1,
+        play_start: None,
     });
     let pre_spans = prematch_spans(&probe_log, &ruleset);
     let pre_range: Vec<(u64, u64)> = pre_spans.iter().map(|s| (s.start_us, s.end_us)).collect();
@@ -1977,6 +1991,30 @@ fn discover_wpilogs_flat(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Read-only evaluation of one Match across all its pieces (used by both Postmatch and Backtest).
+/// When the robot was first enabled inside the Match pieces (unix seconds).
+fn first_enable_unix(
+    pieces: &[(PathBuf, u64, u64)],
+    timeline: &Timeline,
+    ruleset: &Ruleset,
+) -> Option<i64> {
+    let field = ruleset.enabled_field.as_deref()?;
+    let wanted: HashSet<String> = [field.to_string()].into();
+    pieces
+        .iter()
+        .filter_map(|(p, lo, hi)| {
+            let log = read_wpilog(p, &wanted).ok()?;
+            let series = log.series.get(field)?;
+            let ts = (0..series.len())
+                .find(|&i| {
+                    let t = series.ts_at(i);
+                    t >= *lo && t <= *hi && series.bool_at(i) == Some(true)
+                })
+                .map(|i| series.ts_at(i))?;
+            Some(LogClock::of(p, Some(timeline)).unix(ts) as i64)
+        })
+        .min()
+}
+
 pub(crate) fn evaluate_match_pieces(
     found: &FoundMatch,
     timeline: &Timeline,
@@ -1984,10 +2022,12 @@ pub(crate) fn evaluate_match_pieces(
     names: &Names,
 ) -> Result<(Report, i64, Option<i64>)> {
     let (unix_start, unix_end) = report_unix_range(timeline, &found.pieces);
+    let play_start = first_enable_unix(&found.pieces, timeline, ruleset);
     let tl_ctx = unix_end.map(|end| TimelineEvalCtx {
         timeline,
         start: unix_start,
         end,
+        play_start,
         // Robot logs, not FMS windows: FMS can drop and reattach inside one log without a reboot.
         match_pieces: found
             .pieces
@@ -2258,6 +2298,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             start: unix_start,
             end,
             match_pieces: 1,
+            play_start: None,
         });
         let range = [(found.start_us, found.end_us)];
         let report = evaluate_log_filtered(
@@ -3517,6 +3558,28 @@ fn eval_reboot(
         .reboot
         .get_or_insert_with(|| tl.timeline.reboot_stats(tl.match_pieces, tl.start, tl.end))
         .clone();
+    // Reboots the robot recovered from well before its first enable (before Auto) don't
+    // cost play; `play_*` leaves them out.
+    let gaps = tl.timeline.akit_gaps(tl.start, tl.end);
+    let early: Vec<(i64, i64)> = match tl.play_start {
+        Some(play) => gaps
+            .iter()
+            .copied()
+            .filter(|&(_, back)| back + EARLY_REBOOT_MARGIN_S <= play)
+            .collect(),
+        None => Vec::new(),
+    };
+    let early_reboots = early.len().min(stats.reboots);
+    let play_reboots = stats.reboots - early_reboots;
+    let play_max_gap_s = if early.is_empty() {
+        stats.max_gap_s
+    } else {
+        gaps.iter()
+            .filter(|g| !early.contains(g))
+            .map(|&(a, b)| (b - a).max(0) as f64)
+            .fold(0.0, f64::max)
+    };
+    let early_gap_s: f64 = early.iter().map(|&(a, b)| (b - a).max(0) as f64).sum();
 
     let ok = if rule.expr.is_some() {
         match eval_cel_with(rule, |ctx, vars| {
@@ -3538,6 +3601,15 @@ fn eval_reboot(
             if vars & VAR_OK != 0 {
                 ctx.add_variable_from_value("ok", stats.reboots == 0 && stats.gap_s == 0.0);
             }
+            if vars & VAR_PLAY_REBOOTS != 0 {
+                ctx.add_variable_from_value("play_reboots", play_reboots as i64);
+            }
+            if vars & VAR_PLAY_MAX_GAP_S != 0 {
+                ctx.add_variable_from_value("play_max_gap_s", play_max_gap_s);
+            }
+            if vars & VAR_EARLY_REBOOTS != 0 {
+                ctx.add_variable_from_value("early_reboots", early_reboots as i64);
+            }
         }) {
             Ok(b) => b,
             Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
@@ -3549,13 +3621,18 @@ fn eval_reboot(
     };
 
     let measured_vals = vec![("reboots".into(), stats.reboots as f64)];
-    if ok {
-        finish_rule_measured(
-            rule,
-            Verdict::Pass,
-            format!("{} session(s), no reboot", stats.sessions),
-            measured_vals,
+    let early_note = (early_reboots > 0).then(|| {
+        format!(
+            "{early_reboots} reboot(s) before Auto ({early_gap_s:.1}s down), robot back before the Match started"
         )
+    });
+    if ok {
+        let detail = match &early_note {
+            Some(note) if play_reboots == 0 => format!("No reboot during play; {note}"),
+            _ if stats.reboots == 0 => format!("{} session(s), no reboot", stats.sessions),
+            _ => format!("{} reboot(s), allowed by expr", stats.reboots),
+        };
+        finish_rule_measured(rule, Verdict::Pass, detail, measured_vals)
     } else {
         let mut detail = if stats.reboots > 0 {
             if stats.gap_s > 0.0 {
@@ -5086,6 +5163,7 @@ rules:
             start: 1000,
             end: 1150,
             match_pieces: 2,
+            play_start: None,
         };
         let log = LogData {
             leftover: 0,
@@ -5126,6 +5204,70 @@ rules:
         assert!(gap.detail.contains("photon missing"));
         assert!(!gap.detail.contains("rio missing"));
         assert!(!gap.detail.contains("ds missing"));
+    }
+
+    /// CANCMP Q17: down 1040→1055, robot first enabled at 1190 (Auto). Before Auto, so the
+    /// play rule passes and says so; back only at 1170 (20 s before enable) it would count.
+    #[test]
+    fn reboot_before_auto_does_not_fail_play_rule() {
+        let yaml = r#"
+name: test
+rules:
+  - id: reboot_during_match
+    title: Reboot during Match
+    check: reboot
+    expr: "play_reboots == 0 && play_max_gap_s <= 5.0"
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let akit = |name: &str, start, end| timeline::TimelineFile {
+            name: name.into(),
+            kind: "akit".into(),
+            start,
+            end: Some(end),
+            size: 10,
+            name_zone_s: None,
+            shifted_s: None,
+        };
+        let eval = |second_start: i64| {
+            let tl = Timeline {
+                clock: 1,
+                day: "2026-04-10".into(),
+                files: vec![akit("a", 1000, 1040), akit("b", second_start, 1400)],
+                reports: vec![],
+            };
+            let ctx = TimelineEvalCtx {
+                timeline: &tl,
+                start: 1000,
+                end: 1400,
+                match_pieces: 2,
+                play_start: Some(1190),
+            };
+            let log = LogData {
+                leftover: 0,
+                series: BTreeMap::new(),
+            };
+            eval_rule(
+                &ruleset.rules[0],
+                &ruleset,
+                &log,
+                &[],
+                None,
+                &[],
+                &Names::default(),
+                Path::new("dummy.wpilog"),
+                Some(&ctx),
+                &mut EvalCache::default(),
+            )
+        };
+        let early = eval(1055);
+        assert_eq!(early.verdict, Verdict::Pass, "detail={}", early.detail);
+        assert!(
+            early.detail.contains("before Auto (15.0s down)"),
+            "{}",
+            early.detail
+        );
+        let late = eval(1170);
+        assert_eq!(late.verdict, Verdict::Fail, "detail={}", late.detail);
     }
 
     #[test]

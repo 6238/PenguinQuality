@@ -21,7 +21,9 @@ rules:
   - id: reboot_during_match
     title: Reboot during Match
     check: reboot
-    expr: "reboots == 0 && max_gap_s <= 5.0"
+    # play_*: a reboot the robot was back from 30 s+ before its first enable (before Auto)
+    # is listed but doesn't fail. Use reboots / max_gap_s to count every reboot.
+    expr: "play_reboots == 0 && play_max_gap_s <= 5.0"
     when: postmatch
     note: Robot restarted or dropped off the Timeline during the Match. Check power, battery, and crash logs.
 
