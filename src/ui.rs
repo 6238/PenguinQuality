@@ -126,6 +126,7 @@ pub(crate) fn run_native_any<A: eframe::App + 'static>(
         ..Default::default()
     };
     let first = Box::new(move |cc: &eframe::CreationContext<'_>| {
+        crate::dpi_drag::install(cc);
         if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
             eprintln!(
@@ -138,7 +139,14 @@ pub(crate) fn run_native_any<A: eframe::App + 'static>(
     match eframe::run_native(name, options, first) {
         Err(eframe::Error::Wgpu(e)) => {
             eprintln!("wgpu couldn't start ({e}); falling back to OpenGL");
-            eframe::run_native(name, fallback, Box::new(move |cc| Ok(Box::new(make(cc)))))
+            eframe::run_native(
+                name,
+                fallback,
+                Box::new(move |cc| {
+                    crate::dpi_drag::install(cc);
+                    Ok(Box::new(make(cc)))
+                }),
+            )
         }
         other => other,
     }

@@ -3,6 +3,7 @@
 
 pub mod backtest;
 pub mod checklist;
+pub mod dpi_drag;
 pub mod icon;
 pub mod matchsim;
 pub mod migrate;

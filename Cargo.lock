@@ -3186,6 +3186,7 @@ dependencies = [
  "chrono-tz",
  "eframe",
  "futures-util",
+ "raw-window-handle",
  "rfd",
  "rmpv",
  "russh",
@@ -3196,6 +3197,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "wgpu",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
