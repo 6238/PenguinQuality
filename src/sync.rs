@@ -610,6 +610,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
     let mut last_sync = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     let mut cloud_offline = false;
     let mut last_cloud = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
+    let mut clock_synced_at: Option<tokio::time::Instant> = None;
     loop {
         // Settings may have changed (Library, Drive folder, robot address, DS folder).
         let fresh = base.refreshed();
@@ -637,6 +638,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             }
         }
         if !rio_up && !any_photon_up {
+            clock_synced_at = None;
             if seen {
                 println!("robot/coprocessor disconnected, waiting …");
                 seen = false;
@@ -745,6 +747,16 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                 }
                 (None, None) => {}
             }
+        }
+
+        if rio_up
+            && !live_cfg.photons.is_empty()
+            && clock_synced_at.map_or(true, |t| t.elapsed() >= CLOCK_RESYNC)
+        {
+            if let Err(err) = sync_photon_clocks(&cfg.robot, &live_cfg.photons).await {
+                println!("PhotonVision clocks not set: {err}");
+            }
+            clock_synced_at = Some(tokio::time::Instant::now());
         }
 
         if !immediate_sync && last_sync.elapsed() < Duration::from_secs(IDLE_SECS) {
@@ -1790,6 +1802,23 @@ async fn connect_sftp(
     host: &str,
     creds: &[(String, String)],
 ) -> Result<(Handle<AcceptAll>, SftpSession)> {
+    let handle = connect_ssh(host, creds).await?;
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("ssh channel: {e}"))?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|e| format!("sftp subsystem: {e}"))?;
+    let sftp = SftpSession::new(channel.into_stream())
+        .await
+        .map_err(|e| format!("sftp session: {e}"))?;
+    Ok((handle, sftp))
+}
+
+/// Log in with the first of `creds` that works.
+async fn connect_ssh(host: &str, creds: &[(String, String)]) -> Result<Handle<AcceptAll>> {
     let mut last_err: Option<String> = None;
     for (user, pass) in creds {
         let config = client::Config::default();
@@ -1812,22 +1841,126 @@ async fn connect_sftp(
             last_err = Some(format!("password auth failed for {user}@{host}"));
             continue;
         }
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("ssh channel: {e}"))?;
-        channel
-            .request_subsystem(true, "sftp")
-            .await
-            .map_err(|e| format!("sftp subsystem: {e}"))?;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| format!("sftp session: {e}"))?;
-        return Ok((handle, sftp));
+        return Ok(handle);
     }
     Err(last_err
         .unwrap_or_else(|| format!("no credentials for {host}"))
         .into())
+}
+
+/// Run `cmd` over SSH; its stdout, or an error if it exits non-zero.
+async fn ssh_exec(handle: &Handle<AcceptAll>, cmd: &str) -> Result<String> {
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("ssh channel: {e}"))?;
+    channel
+        .exec(true, cmd)
+        .await
+        .map_err(|e| format!("ssh exec: {e}"))?;
+    let mut out = Vec::new();
+    let mut status = None;
+    let read = async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), read)
+        .await
+        .map_err(|_| format!("`{cmd}` timed out"))?;
+    let out = String::from_utf8_lossy(&out).trim().to_string();
+    match status {
+        Some(0) | None => Ok(out),
+        Some(code) => Err(format!("`{cmd}` exited {code}").into()),
+    }
+}
+
+/// Robot clocks before this are unset (2025-01-01 UTC).
+const SANE_CLOCK_UNIX: f64 = 1_735_689_600.0;
+/// Coprocessor clocks closer than this to SystemCore are left alone.
+const CLOCK_TOLERANCE_S: f64 = 2.0;
+/// How often to re-check coprocessor clocks while connected.
+const CLOCK_RESYNC: Duration = Duration::from_secs(10 * 60);
+
+/// Set each PhotonVision coprocessor's clock to SystemCore's. Coprocessors have no clock
+/// battery and no time server on the robot network, so they boot at whatever time they last
+/// saved (2024 on ours) and their Log Files land in the wrong Day. SystemCore gets the real
+/// time from the Driver Station, and its clock is what the robot logs use.
+async fn sync_photon_clocks(robot: &str, photons: &[PhotonTarget]) -> Result<()> {
+    let user = env_or("PENGUIN_QUALITY_ROBOT_USER", ROBOT_USER);
+    let pass = env_or("PENGUIN_QUALITY_ROBOT_PASSWORD", ROBOT_PASS);
+    let rio = connect_ssh(robot, &[(user, pass)]).await?;
+    let read_at = tokio::time::Instant::now();
+    let rio_now = parse_date_output(&ssh_exec(&rio, "date +%s.%N").await?)
+        .ok_or("SystemCore clock: unreadable `date` output")?;
+    if rio_now < SANE_CLOCK_UNIX {
+        return Err("SystemCore's clock isn't set yet (connect the Driver Station)".into());
+    }
+    for target in photons {
+        let result: Result<Option<f64>> = async {
+            let pv = connect_ssh(&target.host, &target.creds()).await?;
+            let pv_now = parse_date_output(&ssh_exec(&pv, "date +%s.%N").await?)
+                .ok_or("unreadable `date` output")?;
+            let truth = rio_now + read_at.elapsed().as_secs_f64();
+            let off = pv_now - truth;
+            if off.abs() < CLOCK_TOLERANCE_S {
+                return Ok(None);
+            }
+            let truth = rio_now + read_at.elapsed().as_secs_f64();
+            // Also save it, so the next boot starts from here instead of the old time.
+            ssh_exec(
+                &pv,
+                &format!(
+                    "sudo -n date -u -s @{truth:.3} >/dev/null && \
+                     (sudo -n touch /var/lib/systemd/timesync/clock 2>/dev/null; true)"
+                ),
+            )
+            .await?;
+            Ok(Some(off))
+        }
+        .await;
+        match result {
+            Ok(None) => {}
+            Ok(Some(off)) => println!(
+                "set PhotonVision ({}) clock from SystemCore (was {})",
+                target.host,
+                describe_offset(off)
+            ),
+            Err(err) => println!("PhotonVision ({}) clock not set: {err}", target.host),
+        }
+    }
+    Ok(())
+}
+
+/// Unix time from `date +%s.%N`. BusyBox `date` (SystemCore) has no `%N` and prints
+/// `1796510686.%N`; then it's whole seconds, taken as the middle of that second.
+fn parse_date_output(out: &str) -> Option<f64> {
+    let out = out.trim();
+    if let Ok(t) = out.parse::<f64>() {
+        return Some(t);
+    }
+    let secs = out.split('.').next()?.parse::<u64>().ok()?;
+    Some(secs as f64 + 0.5)
+}
+
+/// "3 days 4 h behind", "12 s ahead".
+fn describe_offset(off_s: f64) -> String {
+    let dir = if off_s < 0.0 { "behind" } else { "ahead" };
+    let s = off_s.abs().round() as u64;
+    let text = if s >= 86_400 {
+        format!("{} days {} h", s / 86_400, s % 86_400 / 3600)
+    } else if s >= 3600 {
+        format!("{} h {} min", s / 3600, s % 3600 / 60)
+    } else if s >= 60 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    };
+    format!("{text} {dir}")
 }
 
 async fn connect_robot(host: &str) -> Result<(Handle<AcceptAll>, SftpSession)> {
@@ -2310,6 +2443,29 @@ fn apply_mtimes_walk(dir: &Path, by_name: &HashMap<String, i64>) -> usize {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parses_gnu_and_busybox_date_output() {
+        assert_eq!(
+            parse_date_output(
+                "1796510686.250000000
+"
+            ),
+            Some(1796510686.25)
+        );
+        assert_eq!(parse_date_output("1796510686.%N"), Some(1796510686.5));
+        assert_eq!(parse_date_output("garbage"), None);
+    }
+
+    #[test]
+    fn describe_offset_reads_like_a_person_would_say_it() {
+        assert_eq!(describe_offset(-3.4), "3 s behind");
+        assert_eq!(
+            describe_offset(-((773 * 86_400 + 5 * 3600) as f64)),
+            "773 days 5 h behind"
+        );
+        assert_eq!(describe_offset(7200.0 + 120.0), "2 h 2 min ahead");
+    }
     use super::*;
 
     fn file(name: &str, kind: FileKind, start: i64) -> IncomingFile {
