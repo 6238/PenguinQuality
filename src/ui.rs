@@ -498,7 +498,10 @@ impl App {
             if self.day_loaded.as_ref() != Some(&path) {
                 self.load_day(&path);
             }
-            self.postmatch_session = self.picked.clone().or_else(|| self.day_list.last().cloned());
+            self.postmatch_session = self
+                .picked
+                .clone()
+                .or_else(|| self.day_list.last().cloned());
         } else if let Some(p) = &self.picked {
             self.postmatch_session = Some(p.clone());
         } else {
