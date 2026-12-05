@@ -61,7 +61,8 @@ cargo run --release -- install [--sim] [--no-copy]
 # (dry run unless --apply; copies unless --move; non-log files kept in _legacy/)
 cargo run --release -- migrate <OLD_FOLDER> <NEW_SEASON_FOLDER> [--apply] [--move] [--reports [--deploy DIR]]
 
-# Rebuild every Day timeline.json in the Library
+# Rebuild every Day timeline.json in the Library, moving robot logs into the Day their
+# robot clock says (robot filenames may be UTC, so evening Matches carry tomorrow's date)
 cargo run --release -- rebuild
 
 # Publish a Verdict to robot NT4 (/PenguinQuality/Verdict*) for bench testing

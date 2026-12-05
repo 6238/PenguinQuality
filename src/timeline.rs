@@ -310,7 +310,8 @@ pub fn rebuild_library(library: &Path) -> Result<Vec<String>> {
         if !is_day_name(name) {
             continue;
         }
-        rebuild(&path)?;
+        // Also moves robot logs into the Day their robot clock says.
+        settle_day(&path)?;
         days.push(name.to_string());
     }
     days.sort();
@@ -354,6 +355,70 @@ pub fn rebuild(day_dir: &Path) -> Result<Timeline> {
     timeline.reports.retain(|r| on_disk.contains(&r.file));
     timeline.save(day_dir)?;
     Ok(timeline)
+}
+
+/// Move robot logs (akit, hoot) whose robot-clock time falls on another Pacific Day into that
+/// Day, then rebuild every Timeline involved. Filenames can't pick the Day: the robot may name
+/// files in UTC, so an evening Match carries tomorrow's date. Returns the other Days touched.
+pub fn settle_day(day_dir: &Path) -> Result<Vec<PathBuf>> {
+    let tl = rebuild(day_dir)?;
+    let (Some(parent), Some(name)) = (
+        day_dir.parent(),
+        day_dir.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mut touched: Vec<PathBuf> = Vec::new();
+    for f in &tl.files {
+        if !matches!(f.kind.as_str(), "akit" | "hoot") {
+            continue;
+        }
+        let want = pacific_day(f.start);
+        if want == name || !is_day_name(&want) {
+            continue;
+        }
+        let src = day_dir.join(&f.name);
+        // Only a time from the name or the robot clock says where a file belongs, never a
+        // copy's modified time.
+        if parse_stamp(&f.name).is_none() && wpilog_clock_start(&src).is_none() {
+            continue;
+        }
+        let dest_dir = parent.join(&want);
+        let dest = dest_dir.join(&f.name);
+        if dest.exists() {
+            continue;
+        }
+        fs::create_dir_all(&dest_dir)?;
+        fs::rename(&src, &dest).map_err(|e| format!("moving {} to {want}: {e}", f.name))?;
+        println!("  {} → {want} (robot clock)", f.name);
+        if !touched.contains(&dest_dir) {
+            touched.push(dest_dir);
+        }
+    }
+    if !touched.is_empty() {
+        rebuild(day_dir)?;
+        for d in &touched {
+            rebuild(d)?;
+        }
+    }
+    Ok(touched)
+}
+
+/// The Day folders either side of `day_dir` (a robot clock can move a file one Day at most).
+pub fn neighbor_days(day_dir: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(noon)) = (
+        day_dir.parent(),
+        day_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(day_noon),
+    ) else {
+        return Vec::new();
+    };
+    [-86_400, 86_400]
+        .iter()
+        .map(|d| parent.join(pacific_day(noon + d)))
+        .collect()
 }
 
 fn scan_log_files(
@@ -1165,6 +1230,37 @@ mod tests {
             Some((at_13s - (13_023_488 - 1_469_231)).div_euclid(1_000_000))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settle_moves_evening_utc_named_logs_to_their_pacific_day() {
+        let root = std::env::temp_dir().join("pq-timeline-settle");
+        let _ = fs::remove_dir_all(&root);
+        let wrong = root.join("2026-04-11");
+        fs::create_dir_all(&wrong).unwrap();
+        // 00:14 UTC on Apr 11 = 17:14 Pacific on Apr 10; read as Pacific it says Apr 11.
+        let hoot = "CANCMP_Q32_rio_2026-04-11_00-14-55.hoot";
+        fs::write(wrong.join(hoot), b"x").unwrap();
+        // A same-Day akit with a robot clock teaches the 7 h filename zone.
+        let real: i64 = 1_775_866_500_000_000; // 2026-04-11 00:15:00 UTC
+        let mut b = wpilog_header();
+        b.extend(start_record(2, "/SystemStats/EpochTimeMicros", "int64"));
+        b.extend(encode_record(2, 1_000_000, &real.to_le_bytes()));
+        b.extend(encode_record(
+            2,
+            2_000_000,
+            &(real + 1_000_000).to_le_bytes(),
+        ));
+        let akit = "akit_26-04-11_00-15-09_cancmp_q32.wpilog";
+        fs::write(wrong.join(akit), &b).unwrap();
+        let moved = settle_day(&wrong).unwrap();
+        let right = root.join("2026-04-10");
+        assert_eq!(moved, vec![right.clone()]);
+        assert!(right.join(akit).is_file() && right.join(hoot).is_file());
+        assert!(Timeline::load(&wrong).unwrap().files.is_empty());
+        assert_eq!(Timeline::load(&right).unwrap().files.len(), 2);
+        assert!(neighbor_days(&wrong).contains(&right));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

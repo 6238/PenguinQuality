@@ -327,12 +327,30 @@ fn apply(a: &Args, plan: &[Planned]) -> Result<()> {
     } else {
         None
     };
+    // Days come from filenames above; the robot clock has the last word.
+    let mut i = 0;
+    touched.sort();
+    while i < touched.len() {
+        if let Ok(more) = timeline::settle_day(&a.dest.join(&touched[i])) {
+            for d in more {
+                let name = d
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if !touched.contains(&name) {
+                    touched.push(name);
+                }
+            }
+        }
+        i += 1;
+    }
     touched.sort();
     for day in &touched {
         let dir = a.dest.join(day);
-        match timeline::rebuild(&dir) {
-            Ok(tl) => println!("timeline {day}: {} Log File(s)", tl.files.len()),
-            Err(e) => println!("timeline {day}: {e}"),
+        match timeline::Timeline::load(&dir) {
+            Some(tl) => println!("timeline {day}: {} Log File(s)", tl.files.len()),
+            None => println!("timeline {day}: not built"),
         }
         if let Some(deploy) = &deploy {
             match report::maybe_write_day_reports(&dir, deploy) {

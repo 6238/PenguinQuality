@@ -991,7 +991,7 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         for file in &day.files {
             match &file.source {
                 FileSource::Local(src) => {
-                    if dest_for(&dest, &file.name, file.size).is_some() {
+                    if needs_copy(&dest, &file.name, file.size).is_some() {
                         if cfg.dry_run {
                             println!("    {}", file.name);
                         } else {
@@ -1001,7 +1001,7 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
                     }
                 }
                 FileSource::RobotRemote(_) | FileSource::PhotonRemote { .. } => {
-                    if dest_for(&dest, &file.name, file.size).is_some() {
+                    if needs_copy(&dest, &file.name, file.size).is_some() {
                         if cfg.dry_run {
                             println!("    {}", file.name);
                             copied += 1;
@@ -1037,17 +1037,31 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         let active_deploy =
             settings::resolve_deploy_dir(cfg.cli_deploy.as_deref()).or_else(|| cfg.deploy.clone());
         let mut newest_report: Option<(PathBuf, SavedReport)> = None;
-        for day in &days {
-            let day_dir = cfg.out.join(&day.day);
-            if let Err(err) = crate::timeline::rebuild(&day_dir) {
-                println!("timeline {}: {err}", day.day);
+        // Rebuild each Day, moving robot logs into the Day their robot clock says; Days that
+        // gained files get Reports too.
+        let mut day_dirs: Vec<PathBuf> = days.iter().map(|d| cfg.out.join(&d.day)).collect();
+        let mut i = 0;
+        while i < day_dirs.len() {
+            match crate::timeline::settle_day(&day_dirs[i]) {
+                Ok(more) => {
+                    for d in more {
+                        if !day_dirs.contains(&d) {
+                            day_dirs.push(d);
+                        }
+                    }
+                }
+                Err(err) => println!("timeline {}: {err}", day_dirs[i].display()),
             }
+            i += 1;
+        }
+        day_dirs.sort();
+        for day_dir in &day_dirs {
             if let Some(deploy) = &active_deploy {
                 if deploy.is_dir() {
-                    match report::maybe_write_day_reports(&day_dir, deploy) {
+                    match report::maybe_write_day_reports(day_dir, deploy) {
                         Ok(Some(saved)) => newest_report = Some((day_dir.clone(), saved)),
                         Ok(None) => {}
-                        Err(err) => println!("report {}: {err}", day.day),
+                        Err(err) => println!("report {}: {err}", day_dir.display()),
                     }
                 }
             }
@@ -1284,6 +1298,20 @@ fn start_from_path(path: &Path, root: &Path, mtime: SystemTime) -> (i64, bool) {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     (start, false)
+}
+
+/// Like `dest_for`, but a file already settled into the Day before or after (by its robot
+/// clock) also counts as stored, so Sync doesn't pull it into its filename Day again.
+fn needs_copy(day_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
+    let settled = crate::timeline::neighbor_days(day_dir).iter().any(|d| {
+        d.join(name)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() == size)
+    });
+    if settled {
+        return None;
+    }
+    dest_for(day_dir, name, size)
 }
 
 fn dest_for(dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
@@ -2125,7 +2153,7 @@ async fn pull_robot_remote_files(host: &str, out: &Path, days: &[DayPlan]) -> Re
         .iter()
         .flat_map(|d| {
             d.files.iter().filter_map(|f| match &f.source {
-                FileSource::RobotRemote(remote) => dest_for(&out.join(&d.day), &f.name, f.size)
+                FileSource::RobotRemote(remote) => needs_copy(&out.join(&d.day), &f.name, f.size)
                     .map(|dest| (remote.clone(), dest, f.size, f.start)),
                 _ => None,
             })
@@ -2152,7 +2180,7 @@ async fn pull_photon_remote_files(
                 FileSource::PhotonRemote {
                     target_idx: idx,
                     path: remote,
-                } if *idx == target_idx => dest_for(&out.join(&d.day), &f.name, f.size)
+                } if *idx == target_idx => needs_copy(&out.join(&d.day), &f.name, f.size)
                     .map(|dest| (remote.clone(), dest, f.size, f.start)),
                 _ => None,
             })
