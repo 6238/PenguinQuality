@@ -93,3 +93,19 @@ rules:
     window_ms: 200
     when: prematch
     note: High wiring resistance. Check PDH breakers, Andersons, and crimps.
+
+  # Friction from a Controlled Actuation test that holds mechanisms at fixed voltages (open loop).
+  # Fits stator current vs speed on each settled level: i_static_a (current at zero speed),
+  # viscous (extra current per speed), ripple_a (swing at steady speed), asym_a, r2, temp_c,
+  # levels. `prefix` reads {prefix}Velocity / StatorCurrent / AppliedVoltage / TempCelsius.
+  # - id: friction
+  #   title: Mechanism friction
+  #   check: friction
+  #   motors:
+  #     - name: Hopper indexer
+  #       prefix: /Hopper/Indexer
+  #   expr: "i_static_a < 4.0 && ripple_a < 3.0"
+  #   settle_ms: 400
+  #   min_level_ms: 1000
+  #   when: prematch
+  #   on_missing: skip

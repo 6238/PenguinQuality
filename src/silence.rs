@@ -218,6 +218,7 @@ mod tests {
             eval_ms: None,
             wiring: None,
             clock: None,
+            measurements: Vec::new(),
         }
     }
 

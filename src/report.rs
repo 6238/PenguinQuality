@@ -333,49 +333,56 @@ pub struct Ruleset {
     rules: Vec<Rule>,
 }
 
-const VAR_VALUE: u32 = 1 << 0;
-const VAR_MIN: u32 = 1 << 1;
-const VAR_MAX: u32 = 1 << 2;
-const VAR_LAST: u32 = 1 << 3;
-const VAR_FIRST: u32 = 1 << 4;
-const VAR_DELTA: u32 = 1 << 5;
-const VAR_COUNT: u32 = 1 << 6;
-const VAR_FIELD: u32 = 1 << 7;
-const VAR_NAME: u32 = 1 << 8;
-const VAR_BAD_S: u32 = 1 << 9;
-const VAR_TRUE_S: u32 = 1 << 10;
-const VAR_FALSE_S: u32 = 1 << 11;
-const VAR_OK: u32 = 1 << 12;
-const VAR_OHMS: u32 = 1 << 13;
-const VAR_MOHMS: u32 = 1 << 14;
-const VAR_WINDOWS: u32 = 1 << 15;
-const VAR_DEVICE: u32 = 1 << 16;
-const VAR_CAN: u32 = 1 << 17;
-const VAR_BUS: u32 = 1 << 18;
-const VAR_REBOOTS: u32 = 1 << 19;
-const VAR_SESSIONS: u32 = 1 << 20;
-const VAR_GAP_S: u32 = 1 << 21;
-const VAR_MAX_GAP_S: u32 = 1 << 22;
-const VAR_GAP_COUNT: u32 = 1 << 23;
-const VAR_COVERED_S: u32 = 1 << 24;
-const VAR_WINDOW_S: u32 = 1 << 25;
-const VAR_FILES: u32 = 1 << 26;
-const VAR_MISSING: u32 = 1 << 27;
-const VAR_SOURCE: u32 = 1 << 28;
-const VAR_PLAY_REBOOTS: u32 = 1 << 29;
-const VAR_PLAY_MAX_GAP_S: u32 = 1 << 30;
-const VAR_EARLY_REBOOTS: u32 = 1 << 31;
+const VAR_VALUE: u64 = 1 << 0;
+const VAR_MIN: u64 = 1 << 1;
+const VAR_MAX: u64 = 1 << 2;
+const VAR_LAST: u64 = 1 << 3;
+const VAR_FIRST: u64 = 1 << 4;
+const VAR_DELTA: u64 = 1 << 5;
+const VAR_COUNT: u64 = 1 << 6;
+const VAR_FIELD: u64 = 1 << 7;
+const VAR_NAME: u64 = 1 << 8;
+const VAR_BAD_S: u64 = 1 << 9;
+const VAR_TRUE_S: u64 = 1 << 10;
+const VAR_FALSE_S: u64 = 1 << 11;
+const VAR_OK: u64 = 1 << 12;
+const VAR_OHMS: u64 = 1 << 13;
+const VAR_MOHMS: u64 = 1 << 14;
+const VAR_WINDOWS: u64 = 1 << 15;
+const VAR_DEVICE: u64 = 1 << 16;
+const VAR_CAN: u64 = 1 << 17;
+const VAR_BUS: u64 = 1 << 18;
+const VAR_REBOOTS: u64 = 1 << 19;
+const VAR_SESSIONS: u64 = 1 << 20;
+const VAR_GAP_S: u64 = 1 << 21;
+const VAR_MAX_GAP_S: u64 = 1 << 22;
+const VAR_GAP_COUNT: u64 = 1 << 23;
+const VAR_COVERED_S: u64 = 1 << 24;
+const VAR_WINDOW_S: u64 = 1 << 25;
+const VAR_FILES: u64 = 1 << 26;
+const VAR_MISSING: u64 = 1 << 27;
+const VAR_SOURCE: u64 = 1 << 28;
+const VAR_PLAY_REBOOTS: u64 = 1 << 29;
+const VAR_PLAY_MAX_GAP_S: u64 = 1 << 30;
+const VAR_EARLY_REBOOTS: u64 = 1 << 31;
+const VAR_I_STATIC_A: u64 = 1 << 32;
+const VAR_VISCOUS: u64 = 1 << 33;
+const VAR_RIPPLE_A: u64 = 1 << 34;
+const VAR_R2: u64 = 1 << 35;
+const VAR_TEMP_C: u64 = 1 << 36;
+const VAR_LEVELS: u64 = 1 << 37;
+const VAR_ASYM_A: u64 = 1 << 38;
 
 #[derive(Debug)]
 struct CompiledExpr {
     program: cel::Program,
-    vars: u32,
+    vars: u64,
 }
 
 impl CompiledExpr {
     fn compile(src: &str) -> std::result::Result<Self, String> {
         let program = cel::Program::compile(src).map_err(|e| e.to_string())?;
-        let mut vars = 0u32;
+        let mut vars = 0u64;
         for v in program.references().variables() {
             vars |= match v {
                 "value" => VAR_VALUE,
@@ -410,6 +417,13 @@ impl CompiledExpr {
                 "play_reboots" => VAR_PLAY_REBOOTS,
                 "play_max_gap_s" => VAR_PLAY_MAX_GAP_S,
                 "early_reboots" => VAR_EARLY_REBOOTS,
+                "i_static_a" => VAR_I_STATIC_A,
+                "viscous" => VAR_VISCOUS,
+                "ripple_a" => VAR_RIPPLE_A,
+                "r2" => VAR_R2,
+                "temp_c" => VAR_TEMP_C,
+                "levels" => VAR_LEVELS,
+                "asym_a" => VAR_ASYM_A,
                 _ => 0,
             };
         }
@@ -421,6 +435,15 @@ impl Ruleset {
     fn compile_rules(&mut self) -> Result<()> {
         let mut dedup: HashMap<String, Arc<CompiledExpr>> = HashMap::new();
         for rule in &mut self.rules {
+            if rule.check == CheckKind::Friction {
+                if rule.motors.is_empty() {
+                    return Err(format!("rule '{}': friction needs motors", rule.id).into());
+                }
+                for m in &mut rule.motors {
+                    m.resolve()
+                        .map_err(|e| format!("rule '{}': {e}", rule.id))?;
+                }
+            }
             if let Some(expr) = &rule.expr {
                 if rule.op.is_some() || rule.value.is_some() {
                     return Err(format!(
@@ -533,6 +556,54 @@ pub struct Rule {
     min_dropout_ms: Option<u64>,
     /// `wiring`: ignore silences this soon after a hoot log starts (boot).
     startup_grace_ms: Option<u64>,
+    /// `friction`: the motors to fit.
+    #[serde(default)]
+    motors: Vec<FrictionMotor>,
+    /// `friction`: ignore the start of each voltage level while the motor settles.
+    settle_ms: Option<u64>,
+    /// `friction`: a voltage level shorter than this (settle included) is not used.
+    min_level_ms: Option<u64>,
+    /// `friction`: levels below this many volts are ignored (the motor may not turn).
+    min_volts: Option<f64>,
+}
+
+/// One motor for the `friction` check. `prefix` fills in AdvantageKit-style fields
+/// (`{prefix}Velocity`, `{prefix}StatorCurrent`, `{prefix}AppliedVoltage`, `{prefix}TempCelsius`);
+/// any field given explicitly wins.
+#[derive(Debug, Clone, Deserialize)]
+struct FrictionMotor {
+    name: String,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    velocity: Option<String>,
+    #[serde(default)]
+    current: Option<String>,
+    #[serde(default)]
+    voltage: Option<String>,
+    #[serde(default)]
+    temp: Option<String>,
+}
+
+impl FrictionMotor {
+    /// Fill missing fields from `prefix`. Temperature stays optional.
+    fn resolve(&mut self) -> std::result::Result<(), String> {
+        if let Some(p) = self.prefix.clone() {
+            self.velocity.get_or_insert_with(|| format!("{p}Velocity"));
+            self.current
+                .get_or_insert_with(|| format!("{p}StatorCurrent"));
+            self.voltage
+                .get_or_insert_with(|| format!("{p}AppliedVoltage"));
+            self.temp.get_or_insert_with(|| format!("{p}TempCelsius"));
+        }
+        if self.velocity.is_none() || self.current.is_none() || self.voltage.is_none() {
+            return Err(format!(
+                "friction motor '{}' needs prefix or velocity/current/voltage fields",
+                self.name
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Rule {
@@ -543,6 +614,14 @@ impl Rule {
         }
         for f in &self.fields {
             names.push(f.as_str());
+        }
+        for m in &self.motors {
+            for f in [&m.velocity, &m.current, &m.voltage, &m.temp]
+                .into_iter()
+                .flatten()
+            {
+                names.push(f.as_str());
+            }
         }
         names
     }
@@ -627,6 +706,7 @@ enum CheckKind {
     Reboot,
     SourceGap,
     Wiring,
+    Friction,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1271,6 +1351,17 @@ pub struct SavedReport {
     /// The enabled span the Failure times are measured on. Missing on older Reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<MatchClock>,
+    /// Every number a Rule measured (passing or not), kept so later Reports can compare.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<SavedMeasurement>,
+}
+
+/// One measured number from one Rule, e.g. `friction` / "Hopper indexer i_static_a".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedMeasurement {
+    pub rule_id: String,
+    pub name: String,
+    pub value: f64,
 }
 
 /// The time axis of a Report: second 0 is the first enable.
@@ -1415,6 +1506,18 @@ impl SavedReport {
                 .iter()
                 .find_map(|r| r.wiring.as_deref().cloned()),
             clock: report.clock(),
+            measurements: report
+                .results
+                .iter()
+                .flat_map(|r| {
+                    r.measured.iter().map(|(name, value)| SavedMeasurement {
+                        rule_id: r.rule_id.clone(),
+                        name: name.clone(),
+                        value: *value,
+                    })
+                })
+                .filter(|m| m.value.is_finite())
+                .collect(),
         }
     }
 
@@ -3009,6 +3112,311 @@ fn load_hoots_cached<'a>(
     }
 }
 
+/// One steady voltage level from the `friction` check, after the settle time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrictionLevel {
+    volts: f64,
+    speed: f64,
+    amps: f64,
+    /// Current swing at steady speed (95th - 5th percentile), the sign of a tight spot.
+    ripple_a: f64,
+}
+
+/// What `friction` measured for one motor.
+#[derive(Debug, Clone, PartialEq)]
+struct FrictionFit {
+    /// Current at zero speed (Coulomb friction), in amps.
+    i_static_a: f64,
+    /// Extra current per unit of speed (viscous friction), in amps per logged speed unit.
+    viscous: f64,
+    /// Worst current ripple over the levels.
+    ripple_a: f64,
+    r2: f64,
+    /// |forward static - reverse static| when both directions have two levels, else 0.
+    asym_a: f64,
+    levels: Vec<FrictionLevel>,
+}
+
+struct FrictionParams {
+    settle_us: u64,
+    min_level_us: u64,
+    min_volts: f64,
+    /// Samples within this many volts of a level's first sample belong to it.
+    level_tol: f64,
+}
+
+fn in_windows(ts: u64, windows: &[(u64, u64)]) -> bool {
+    windows.is_empty() || windows.iter().any(|&(a, b)| ts >= a && ts <= b)
+}
+
+/// Settled spans where applied voltage held one level: (start, end, mean volts).
+fn voltage_levels(volts: &[(u64, f64)], p: &FrictionParams) -> Vec<(u64, u64, f64)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < volts.len() {
+        let (t0, v0) = volts[i];
+        let mut j = i + 1;
+        while j < volts.len() && (volts[j].1 - v0).abs() <= p.level_tol {
+            j += 1;
+        }
+        let t_end = volts[j - 1].0;
+        if v0.abs() >= p.min_volts && t_end.saturating_sub(t0) >= p.min_level_us {
+            let start = t0 + p.settle_us;
+            let vs: Vec<f64> = volts[i..j]
+                .iter()
+                .filter(|(t, _)| *t >= start)
+                .map(|(_, v)| *v)
+                .collect();
+            if !vs.is_empty() {
+                out.push((start, t_end, vs.iter().sum::<f64>() / vs.len() as f64));
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Least squares `I = a + b·ω` (or `I = a·sign(ω) + b·ω` when `signed`).
+fn fit_line(levels: &[FrictionLevel], signed: bool) -> Option<(f64, f64, f64)> {
+    if levels.len() < 2 {
+        return None;
+    }
+    let x1 = |l: &FrictionLevel| if signed { l.speed.signum() } else { 1.0 };
+    let (mut s11, mut s12, mut s22, mut s1y, mut s2y) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for l in levels {
+        let (a, b, y) = (x1(l), l.speed, l.amps);
+        s11 += a * a;
+        s12 += a * b;
+        s22 += b * b;
+        s1y += a * y;
+        s2y += b * y;
+    }
+    let det = s11 * s22 - s12 * s12;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let a = (s1y * s22 - s2y * s12) / det;
+    let b = (s11 * s2y - s12 * s1y) / det;
+    let mean = levels.iter().map(|l| l.amps).sum::<f64>() / levels.len() as f64;
+    let (mut ss_res, mut ss_tot) = (0.0, 0.0);
+    for l in levels {
+        let pred = a * x1(l) + b * l.speed;
+        ss_res += (l.amps - pred).powi(2);
+        ss_tot += (l.amps - mean).powi(2);
+    }
+    let r2 = if ss_tot > 1e-12 {
+        1.0 - ss_res / ss_tot
+    } else {
+        1.0
+    };
+    Some((a, b, r2))
+}
+
+/// Find the steady voltage levels a Controlled Actuation test held, and fit friction to them.
+fn friction_fit(
+    velocity: &[(u64, f64)],
+    current: &[(u64, f64)],
+    volts: &[(u64, f64)],
+    windows: &[(u64, u64)],
+    p: &FrictionParams,
+) -> Option<FrictionFit> {
+    let volts: Vec<(u64, f64)> = volts
+        .iter()
+        .copied()
+        .filter(|(t, _)| in_windows(*t, windows))
+        .collect();
+    let mut levels = Vec::new();
+    for (a, b, v) in voltage_levels(&volts, p) {
+        let speeds: Vec<f64> = velocity
+            .iter()
+            .filter(|(t, _)| *t >= a && *t <= b)
+            .map(|(_, x)| *x)
+            .collect();
+        let mut amps: Vec<f64> = current
+            .iter()
+            .filter(|(t, _)| *t >= a && *t <= b)
+            .map(|(_, x)| *x)
+            .collect();
+        if speeds.len() < 3 || amps.len() < 3 {
+            continue;
+        }
+        let speed = speeds.iter().sum::<f64>() / speeds.len() as f64;
+        if speed.abs() < 1e-6 {
+            // Stalled at this voltage: no friction line through it.
+            continue;
+        }
+        // Sign by the applied voltage, so a motor whose logged velocity or current has the
+        // opposite sign convention (inverted followers, unsigned current) still fits.
+        let dir = v.signum();
+        let speed = dir * speed.abs();
+        let mean_a = dir * (amps.iter().sum::<f64>() / amps.len() as f64).abs();
+        amps.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        levels.push(FrictionLevel {
+            volts: v,
+            speed,
+            amps: mean_a,
+            ripple_a: percentile(&amps, 0.95) - percentile(&amps, 0.05),
+        });
+    }
+    let (i_static_a, viscous, r2) = fit_line(&levels, true)?;
+    let fwd: Vec<FrictionLevel> = levels.iter().copied().filter(|l| l.speed > 0.0).collect();
+    let rev: Vec<FrictionLevel> = levels.iter().copied().filter(|l| l.speed < 0.0).collect();
+    let asym_a = match (fit_line(&fwd, false), fit_line(&rev, false)) {
+        // Reverse current is negative: its static part is -a.
+        (Some((af, _, _)), Some((ar, _, _))) => (af - (-ar)).abs(),
+        _ => 0.0,
+    };
+    let ripple_a = levels.iter().map(|l| l.ripple_a).fold(0.0, f64::max);
+    Some(FrictionFit {
+        i_static_a,
+        viscous,
+        ripple_a,
+        r2,
+        asym_a,
+        levels,
+    })
+}
+
+fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleResult {
+    let params = FrictionParams {
+        settle_us: rule.settle_ms.unwrap_or(400).saturating_mul(1000),
+        min_level_us: rule.min_level_ms.unwrap_or(700).saturating_mul(1000),
+        min_volts: rule.min_volts.unwrap_or(1.0),
+        level_tol: 0.3,
+    };
+    let numeric = |f: &Option<String>| {
+        f.as_deref()
+            .and_then(|f| akit.series.get(f))
+            .map(Series::as_numeric_cow)
+    };
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut measured: Vec<(String, f64)> = Vec::new();
+    for m in &rule.motors {
+        let (Some(vel), Some(cur), Some(volt)) = (
+            numeric(&m.velocity),
+            numeric(&m.current),
+            numeric(&m.voltage),
+        ) else {
+            if rule.on_missing == OnMissing::Fail {
+                failed.push(format!("{} missing velocity/current/voltage", m.name));
+            } else {
+                skipped.push(format!("{} not logged", m.name));
+            }
+            continue;
+        };
+        let Some(fit) = friction_fit(&vel, &cur, &volt, windows, &params) else {
+            skipped.push(format!("{} no steady voltage levels", m.name));
+            continue;
+        };
+        let temp_c = numeric(&m.temp)
+            .map(|t| {
+                t.iter()
+                    .filter(|(ts, _)| in_windows(*ts, windows))
+                    .map(|(_, v)| *v)
+                    .fold(f64::NAN, f64::max)
+            })
+            .unwrap_or(f64::NAN);
+        measured.push((format!("{} i_static_a", m.name), fit.i_static_a));
+        measured.push((format!("{} viscous", m.name), fit.viscous));
+        measured.push((format!("{} ripple_a", m.name), fit.ripple_a));
+        measured.push((format!("{} r2", m.name), fit.r2));
+        measured.push((format!("{} asym_a", m.name), fit.asym_a));
+        if temp_c.is_finite() {
+            measured.push((format!("{} temp_c", m.name), temp_c));
+        }
+        let ok = if rule.expr.is_some() {
+            match eval_cel_with(rule, |ctx, vars| {
+                if vars & VAR_VALUE != 0 {
+                    ctx.add_variable_from_value("value", fit.i_static_a);
+                }
+                if vars & VAR_I_STATIC_A != 0 {
+                    ctx.add_variable_from_value("i_static_a", fit.i_static_a);
+                }
+                if vars & VAR_VISCOUS != 0 {
+                    ctx.add_variable_from_value("viscous", fit.viscous);
+                }
+                if vars & VAR_RIPPLE_A != 0 {
+                    ctx.add_variable_from_value("ripple_a", fit.ripple_a);
+                }
+                if vars & VAR_R2 != 0 {
+                    ctx.add_variable_from_value("r2", fit.r2);
+                }
+                if vars & VAR_ASYM_A != 0 {
+                    ctx.add_variable_from_value("asym_a", fit.asym_a);
+                }
+                if vars & VAR_TEMP_C != 0 {
+                    ctx.add_variable_from_value("temp_c", temp_c);
+                }
+                if vars & VAR_LEVELS != 0 {
+                    ctx.add_variable_from_value("levels", fit.levels.len() as i64);
+                }
+                if vars & VAR_NAME != 0 {
+                    ctx.add_variable_from_value("name", m.name.clone());
+                }
+            }) {
+                Ok(b) => b,
+                Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+            }
+        } else {
+            compare(
+                fit.i_static_a,
+                rule.op.unwrap_or(Op::Lte),
+                rule.value.unwrap_or(f64::INFINITY),
+            )
+        };
+        let temp = if temp_c.is_finite() {
+            format!(", {temp_c:.0}°C")
+        } else {
+            String::new()
+        };
+        let line = format!(
+            "{} static {:.2} A, ripple {:.2} A, asym {:.2} A, r² {:.2} ({} levels{temp})",
+            m.name,
+            fit.i_static_a,
+            fit.ripple_a,
+            fit.asym_a,
+            fit.r2,
+            fit.levels.len()
+        );
+        if ok {
+            passed.push(line);
+        } else {
+            failed.push(line);
+        }
+    }
+    if !failed.is_empty() {
+        let mut detail = failed.join("; ");
+        if let Some(expr) = &rule.expr {
+            detail.push_str(&format!(" (expr: {expr})"));
+        }
+        return finish_rule_measured(rule, Verdict::Fail, detail, measured);
+    }
+    if passed.is_empty() {
+        let why = if skipped.is_empty() {
+            "no motors".to_string()
+        } else {
+            skipped.join(", ")
+        };
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            format!("{why} (run Controlled Actuation)"),
+        );
+    }
+    let mut detail = passed.join("; ");
+    if !skipped.is_empty() {
+        detail.push_str(&format!("; skipped: {}", skipped.join(", ")));
+    }
+    finish_rule_measured(rule, Verdict::Pass, detail, measured)
+}
+
 fn eval_path_resistance(
     rule: &Rule,
     names: &Names,
@@ -3514,7 +3922,7 @@ thread_local! {
 
 fn eval_cel_with<F>(rule: &Rule, bind: F) -> Result<bool>
 where
-    F: FnOnce(&mut cel::Context<'_, '_>, u32),
+    F: FnOnce(&mut cel::Context<'_, '_>, u64),
 {
     let compiled_tmp;
     let compiled = match &rule.compiled_expr {
@@ -3780,6 +4188,9 @@ fn eval_rule(
     }
     if rule.check == CheckKind::Wiring {
         return eval_wiring(rule, names, log, enabled, &windows, wpilog, cache);
+    }
+    if rule.check == CheckKind::Friction {
+        return eval_friction(rule, log, &windows);
     }
     let fields = rule.field_names();
     if fields.is_empty() {
@@ -4230,7 +4641,8 @@ fn check_field_cached(
         CheckKind::PathResistance
         | CheckKind::Reboot
         | CheckKind::SourceGap
-        | CheckKind::Wiring => {
+        | CheckKind::Wiring
+        | CheckKind::Friction => {
             unreachable!("not a per-field check")
         }
     }
@@ -4374,7 +4786,8 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
         CheckKind::PathResistance
         | CheckKind::Reboot
         | CheckKind::SourceGap
-        | CheckKind::Wiring => {
+        | CheckKind::Wiring
+        | CheckKind::Friction => {
             unreachable!("not a per-field check")
         }
     }
@@ -4402,7 +4815,8 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::PathResistance
         | CheckKind::Reboot
         | CheckKind::SourceGap
-        | CheckKind::Wiring => "",
+        | CheckKind::Wiring
+        | CheckKind::Friction => "",
     }
 }
 
@@ -4759,6 +5173,10 @@ mod tests {
             window_ms: None,
             min_dropout_ms: None,
             startup_grace_ms: None,
+            motors: Vec::new(),
+            settle_ms: None,
+            min_level_ms: None,
+            min_volts: None,
         };
         let out =
             eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
@@ -4791,10 +5209,127 @@ mod tests {
             window_ms: None,
             min_dropout_ms: None,
             startup_grace_ms: None,
+            motors: Vec::new(),
+            settle_ms: None,
+            min_level_ms: None,
+            min_volts: None,
         };
         let series = Series::Number(vec![(0, 11.0), (10, 8.0)]);
         let out = check_samples(&rule, "/SystemStats/BatteryVoltage", &series).unwrap();
         assert!(!out.ok);
+    }
+
+    /// A Controlled Actuation log: ±2/±4/±6 V levels, 1.2 s each with 0.3 s off between, at 50 Hz.
+    /// Motor: I = static·sign(ω) + 0.02·ω, ω = 10·V - 5·sign(V), plus a once-per-loop wobble.
+    fn friction_log(
+        static_a: f64,
+        wobble_a: f64,
+    ) -> (Vec<(u64, f64)>, Vec<(u64, f64)>, Vec<(u64, f64)>) {
+        let (mut vel, mut cur, mut volt) = (Vec::new(), Vec::new(), Vec::new());
+        let mut t: u64 = 0;
+        for v in [2.0, 4.0, 6.0, -2.0, -4.0, -6.0_f64] {
+            for k in 0..60 {
+                let w = 10.0 * v - 5.0 * v.signum();
+                let wobble = wobble_a * (k as f64 * 0.9).sin();
+                vel.push((t, w));
+                cur.push((t, static_a * w.signum() + 0.02 * w + wobble));
+                volt.push((t, v));
+                t += 20_000;
+            }
+            for _ in 0..15 {
+                vel.push((t, 0.0));
+                cur.push((t, 0.0));
+                volt.push((t, 0.0));
+                t += 20_000;
+            }
+        }
+        (vel, cur, volt)
+    }
+
+    fn friction_params() -> FrictionParams {
+        FrictionParams {
+            settle_us: 400_000,
+            min_level_us: 700_000,
+            min_volts: 1.0,
+            level_tol: 0.3,
+        }
+    }
+
+    #[test]
+    fn friction_fit_recovers_static_and_viscous() {
+        let (vel, cur, volt) = friction_log(1.2, 0.0);
+        let fit = friction_fit(&vel, &cur, &volt, &[], &friction_params()).unwrap();
+        assert_eq!(fit.levels.len(), 6);
+        assert!((fit.i_static_a - 1.2).abs() < 1e-6, "{fit:?}");
+        assert!((fit.viscous - 0.02).abs() < 1e-6, "{fit:?}");
+        assert!(fit.r2 > 0.999);
+        assert!(fit.asym_a < 1e-6);
+        assert!(fit.ripple_a < 1e-9);
+    }
+
+    #[test]
+    fn friction_ripple_shows_a_tight_spot() {
+        let (vel, cur, volt) = friction_log(1.2, 0.5);
+        let fit = friction_fit(&vel, &cur, &volt, &[], &friction_params()).unwrap();
+        assert!(fit.ripple_a > 0.8 && fit.ripple_a <= 1.0, "{fit:?}");
+        assert!((fit.i_static_a - 1.2).abs() < 0.1, "{fit:?}");
+    }
+
+    #[test]
+    fn friction_rule_fails_on_high_static_current() {
+        let yaml = r#"
+name: t
+rules:
+  - id: friction
+    title: Mechanism friction
+    check: friction
+    motors:
+      - name: Hopper indexer
+        prefix: /Hopper/Indexer
+    expr: "i_static_a < 1.5 && ripple_a < 0.5"
+    on_missing: skip
+"#;
+        let mut rs: Ruleset = serde_yaml::from_str(yaml).unwrap();
+        rs.compile_rules().unwrap();
+        let rule = &rs.rules[0];
+        assert_eq!(
+            rule.motors[0].current.as_deref(),
+            Some("/Hopper/IndexerStatorCurrent")
+        );
+        let log_for = |static_a: f64| {
+            let (vel, cur, volt) = friction_log(static_a, 0.0);
+            let mut series = BTreeMap::new();
+            series.insert("/Hopper/IndexerVelocity".to_string(), Series::Number(vel));
+            series.insert(
+                "/Hopper/IndexerStatorCurrent".to_string(),
+                Series::Number(cur),
+            );
+            series.insert(
+                "/Hopper/IndexerAppliedVoltage".to_string(),
+                Series::Number(volt),
+            );
+            LogData {
+                leftover: 0,
+                series,
+            }
+        };
+        let good = eval_friction(rule, &log_for(1.0), &[]);
+        assert_eq!(good.verdict, Verdict::Pass, "{}", good.detail);
+        assert!(good
+            .measured
+            .iter()
+            .any(|(n, v)| n == "Hopper indexer i_static_a" && (v - 1.0).abs() < 1e-6));
+        let bad = eval_friction(rule, &log_for(2.0), &[]);
+        assert_eq!(bad.verdict, Verdict::Fail, "{}", bad.detail);
+        let none = eval_friction(
+            rule,
+            &LogData {
+                leftover: 0,
+                series: BTreeMap::new(),
+            },
+            &[],
+        );
+        assert_eq!(none.verdict, Verdict::Skip);
     }
 
     #[test]
