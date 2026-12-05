@@ -2,12 +2,13 @@
 //! Penguin Quality shortcut on the Desktop (and optionally one for the Match Simulator).
 //!
 //! The copy means a later `cargo build` never fights a running pit-laptop app for the exe.
-//! Re-run `install` after building to update the installed copy.
+//! Re-run `install` after building to update the installed copy; it closes a running installed
+//! copy for the copy and reopens it afterwards.
 
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use crate::icon::{self, Variant};
 use crate::settings;
@@ -56,8 +57,10 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
     let bin = settings::install_dir();
     fs::create_dir_all(&bin)?;
 
+    // Installed copies that were open get closed for the copy and reopened after it.
+    let mut reopen: Vec<PathBuf> = Vec::new();
     let app_target = if copy {
-        copy_exe(&exe, &bin)?
+        copy_exe(&exe, &bin, &mut reopen)?
     } else {
         exe.clone()
     };
@@ -84,7 +87,7 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
             .into());
         }
         let sim_target = if copy {
-            copy_exe(&sim_src, &bin)?
+            copy_exe(&sim_src, &bin, &mut reopen)?
         } else {
             sim_src
         };
@@ -101,23 +104,87 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
             .map(|lnk| ("PQ Match Simulator".to_string(), lnk)),
         );
     }
+    for exe in reopen {
+        // Start-Process, not Command::spawn: a spawned child inherits this process's handles
+        // and would hold a piped stdout open until it exits.
+        let script = format!(
+            "Start-Process -FilePath {} -WorkingDirectory {}",
+            ps_quote(&exe.display().to_string()),
+            ps_quote(&bin.display().to_string()),
+        );
+        let ok = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if ok {
+            println!("reopened {}", exe.display());
+        } else {
+            eprintln!("couldn't reopen {}", exe.display());
+        }
+    }
     Ok(made)
 }
 
-fn copy_exe(src: &Path, bin: &Path) -> Result<PathBuf> {
+/// Copy `src` into `bin`. If the installed copy is running, close it first (Windows locks a
+/// running exe) and add it to `reopen`.
+fn copy_exe(src: &Path, bin: &Path, reopen: &mut Vec<PathBuf>) -> Result<PathBuf> {
     let name = src.file_name().ok_or("exe has no name")?;
     let dest = bin.join(name);
     if same_file(src, &dest) {
         return Ok(dest);
     }
-    fs::copy(src, &dest).map_err(|e| {
-        format!(
-            "copying {} → {}: {e} (close the installed Penguin Quality and try again)",
-            src.display(),
-            dest.display()
-        )
-    })?;
-    Ok(dest)
+    if dest.is_file() && close_running(&dest) {
+        println!("closed running {}", dest.display());
+        reopen.push(dest.clone());
+    }
+    // The lock can outlive the process by a moment.
+    let mut tries = 0;
+    loop {
+        match fs::copy(src, &dest) {
+            Ok(_) => return Ok(dest),
+            Err(_) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "copying {} → {}: {e} (close it and try again)",
+                    src.display(),
+                    dest.display()
+                )
+                .into())
+            }
+        }
+    }
+}
+
+/// Close every process running `exe`: ask its window to close, then force it after 5 s.
+/// Returns whether any was running.
+fn close_running(exe: &Path) -> bool {
+    let script = format!(
+        "$p = @(Get-Process | Where-Object {{ $_.Path -eq {exe} }})
+         if ($p.Count -eq 0) {{ exit 0 }}
+         $p | ForEach-Object {{ [void]$_.CloseMainWindow() }}
+         $p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+         $p | Where-Object {{ -not $_.HasExited }} | Stop-Process -Force
+         $p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+         Write-Output stopped
+",
+        exe = ps_quote(&exe.display().to_string()),
+    );
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("stopped"))
+        .unwrap_or(false)
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
