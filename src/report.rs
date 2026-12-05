@@ -5125,7 +5125,7 @@ rules:
 "#;
         let ruleset = parse_ruleset(yaml).unwrap();
         let tl = Timeline {
-            clock: 1,
+            clock: 2,
             day: "2026-11-05".into(),
             files: vec![
                 timeline::TimelineFile {
@@ -5230,7 +5230,7 @@ rules:
         };
         let eval = |second_start: i64| {
             let tl = Timeline {
-                clock: 1,
+                clock: 2,
                 day: "2026-04-10".into(),
                 files: vec![akit("a", 1000, 1040), akit("b", second_start, 1400)],
                 reports: vec![],

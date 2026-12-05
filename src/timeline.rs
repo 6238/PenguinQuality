@@ -11,7 +11,8 @@ pub const TIMELINE_FILE: &str = "timeline.json";
 /// Bumped when file start/end math changes, so `rebuild` re-reads every Log File.
 /// 1: wpilog times come from the robot clock (`SystemStats/EpochTimeMicros`), not the filename,
 ///    and robot filenames (hoot, unanchored akit) are shifted by the zone the akit logs reveal.
-const CLOCK_VERSION: u32 = 1;
+/// 2: `SystemStats/EpochTimeValid` also gates the clock; a clock 14 h+ off its filename is ignored.
+const CLOCK_VERSION: u32 = 2;
 
 /// Filename zone offsets are whole quarter hours.
 const ZONE_STEP_S: i64 = 15 * 60;
@@ -487,6 +488,18 @@ fn file_coverage(path: &Path, name: &str, fallback_start: i64, stamped: bool) ->
                 let diff = fallback_start - anchor_us.div_euclid(1_000_000);
                 (diff as f64 / ZONE_STEP_S as f64).round() as i64 * ZONE_STEP_S
             });
+            // No time zone is more than 14 h off: a clock that far from its own filename
+            // was never really set, so the filename wins.
+            if zone.is_some_and(|z| z.abs() > 14 * 3600) {
+                return plain(
+                    fallback_start,
+                    Some(end_from_timestamps(
+                        fallback_start,
+                        times.min_ts,
+                        times.max_ts,
+                    )),
+                );
+            }
             Coverage {
                 start,
                 end: times.unix_at(times.max_ts),
@@ -653,7 +666,9 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
                     epoch_ids.insert(id, false);
                 } else if name.ends_with("/SystemStats/EpochTimeMicros") {
                     epoch_ids.insert(id, true);
-                } else if name.ends_with("/SystemStats/SystemTimeValid") {
+                } else if name.ends_with("/SystemStats/SystemTimeValid")
+                    || name.ends_with("/SystemStats/EpochTimeValid")
+                {
                     valid_ids.insert(id);
                 }
             }
