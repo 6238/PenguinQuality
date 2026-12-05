@@ -39,6 +39,8 @@ pub struct LiveStatus {
     pub phase: String,
     pub active_utility_mode: Option<String>,
     pub analyzing_utility_mode: Option<String>,
+    /// A Game Piece Utility Mode is waiting for the crew to load this.
+    pub game_piece_prompt: Option<String>,
     pub last_led: Option<String>,
     pub last_report: Option<(PathBuf, SavedReport)>,
     /// Bumped every time a Report is written, so two Reports for the same Day, Utility Mode, or
@@ -100,6 +102,7 @@ impl Default for LiveStatus {
             phase: "Waiting for robot".into(),
             active_utility_mode: None,
             analyzing_utility_mode: None,
+            game_piece_prompt: None,
             last_led: None,
             last_report: None,
             report_seq: 0,
@@ -643,6 +646,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             update_status(status.as_ref(), |st| {
                 st.phase = "Waiting for robot".into();
                 st.active_utility_mode = None;
+                st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
             tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
@@ -686,6 +690,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                     update_status(status.as_ref(), |st| {
                         st.phase = "In Match (FMS)".into();
                         st.active_utility_mode = None;
+                        st.game_piece_prompt = None;
                         st.match_pending = true;
                         st.postmatch_note = None;
                     });
@@ -714,6 +719,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                     update_status(status.as_ref(), |st| {
                         st.phase = format!("Running {mode}");
                         st.active_utility_mode = Some(mode.clone());
+                        st.game_piece_prompt = state.game_piece_prompt.clone();
                         st.analyzing_utility_mode = None;
                         st.prematch_note = None;
                     });
@@ -725,6 +731,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                     update_status(status.as_ref(), |st| {
                         st.phase = format!("Running {mode}");
                         st.active_utility_mode = Some(mode.clone());
+                        st.game_piece_prompt = state.game_piece_prompt.clone();
                     });
                     active_utility = Some(mode);
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -744,6 +751,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             update_status(status.as_ref(), |st| {
                 st.phase = "Watching".into();
                 st.active_utility_mode = None;
+                st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -757,6 +765,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                 "Syncing…".into()
             };
             st.active_utility_mode = None;
+            st.game_piece_prompt = None;
             st.analyzing_utility_mode = ended_utility.clone();
         });
 

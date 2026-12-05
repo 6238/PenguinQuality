@@ -68,12 +68,20 @@ _Avoid_: checklist, postmatch, TestMode
 A Driver Station-selected routine for Prematch. The team builds it: ordered Steps, how hard they load the robot, Game Pieces. A team may have more than one. It is logged so Penguin Quality can see it on Sync.
 _Avoid_: TestMode, test command, autonomous
 
+**Controlled Actuation test**:
+A Utility Mode with no Game Piece: fixed Steps (drive, mechanisms, spin-ups) whose responses Rules measure, such as steady current and wiring resistance. The kind meant to catch a problem with no one watching.
+_Avoid_: pit test (as a product term), friction test
+
+**Game Piece test**:
+A Utility Mode that runs a loaded Game Piece through the robot and shoots it slowly. The robot asks for the Game Piece; Penguin Quality shows "Game Piece loaded?" and the crew presses a button to start it. It is judged by the normal Rules plus the crew watching it run.
+_Avoid_: shot test, cycle test
+
 **Step**:
 One actuation in a Utility Mode — apply a stimulus and log the response. Not a Rule and not a Verdict.
 _Avoid_: Rule, test, command
 
 **Game Piece**:
-An input a Prematch test may require a subsystem to have. Not a year-specific object.
+An input a Prematch test may require a subsystem to have. Not a year-specific object. The robot asks for one by publishing what to load on `/PenguinQuality/GamePiecePrompt`; Penguin Quality answers `true` on `/PenguinQuality/GamePieceLoaded`.
 _Avoid_: load, cargo
 
 **Postmatch**:

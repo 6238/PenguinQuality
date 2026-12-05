@@ -36,7 +36,15 @@ pub enum FmsState {
 pub struct RobotNtState {
     pub fms: FmsState,
     pub utility_mode: Option<String>,
+    /// What a Game Piece Utility Mode wants loaded; set while the robot waits for the crew.
+    pub game_piece_prompt: Option<String>,
 }
+
+/// The robot asks the crew to load a Game Piece by publishing what to load here (empty = not asking).
+pub const GAME_PIECE_PROMPT_FIELD: &str = "/PenguinQuality/GamePiecePrompt";
+/// Penguin Quality answers `true` here when the crew presses "Game Piece loaded". The robot
+/// resets it to `false` each time it asks.
+pub const GAME_PIECE_LOADED_FIELD: &str = "/PenguinQuality/GamePieceLoaded";
 
 #[derive(Debug, Clone)]
 pub struct VerdictPayload {
@@ -145,6 +153,7 @@ pub async fn read_robot_state(host: &str, utility_field: &str) -> RobotNtState {
         _ => RobotNtState {
             fms: FmsState::Unknown,
             utility_mode: None,
+            game_piece_prompt: None,
         },
     }
 }
@@ -154,7 +163,12 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
     let sub = serde_json::json!([{
         "method": "subscribe",
         "params": {
-            "topics": ["/FMSInfo/FMSControlData", "/DriverStation/FMSAttached", utility_field],
+            "topics": [
+                "/FMSInfo/FMSControlData",
+                "/DriverStation/FMSAttached",
+                utility_field,
+                GAME_PIECE_PROMPT_FIELD
+            ],
             "subuid": 1,
             "options": { "periodic": 0.05 }
         }
@@ -167,10 +181,13 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
     let mut fms = FmsState::Unknown;
     let mut utility_mode: Option<String> = None;
     let mut saw_utility = false;
+    let mut game_piece_prompt: Option<String> = None;
+    let mut saw_prompt = false;
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
     while tokio::time::Instant::now() < deadline {
-        if fms != FmsState::Unknown && saw_utility {
+        // The prompt only matters while a Utility Mode runs; don't wait for it otherwise.
+        if fms != FmsState::Unknown && saw_utility && (utility_mode.is_none() || saw_prompt) {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -208,6 +225,10 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
                                 };
                             }
                         }
+                        (Some(GAME_PIECE_PROMPT_FIELD), NT4_TYPE_STRING) => {
+                            saw_prompt = true;
+                            game_piece_prompt = clean_utility_mode(val.as_str());
+                        }
                         (Some(t), NT4_TYPE_STRING) if t == utility_field => {
                             saw_utility = true;
                             utility_mode = clean_utility_mode(val.as_str());
@@ -225,7 +246,11 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
         }
     }
     let _ = ws.close(None).await;
-    Ok(RobotNtState { fms, utility_mode })
+    Ok(RobotNtState {
+        fms,
+        utility_mode,
+        game_piece_prompt,
+    })
 }
 
 fn clean_utility_mode(raw: Option<&str>) -> Option<String> {
@@ -345,6 +370,45 @@ pub async fn publish_verdict(host: &str, payload: &VerdictPayload) -> Result<()>
     tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = ws.close(None).await;
     Ok(())
+}
+
+/// Tell the robot the crew loaded the Game Piece it asked for.
+pub async fn publish_game_piece_loaded(host: &str) -> Result<()> {
+    let mut ws = connect_nt4(host, "PenguinQualityGamePiece").await?;
+    let decl = serde_json::json!([{
+        "method": "publish",
+        "params": {
+            "name": GAME_PIECE_LOADED_FIELD,
+            "pubuid": 1,
+            "type": "boolean",
+            "properties": { "retained": true }
+        }
+    }]);
+    ws.send(Message::Text(decl.to_string()))
+        .await
+        .map_err(|e| format!("nt4 publish declare: {e}"))?;
+    let mut buf = Vec::with_capacity(16);
+    let frame = MpValue::Array(vec![
+        MpValue::from(1i64),
+        MpValue::from(0i64),
+        MpValue::from(NT4_TYPE_BOOLEAN),
+        MpValue::from(true),
+    ]);
+    rmpv::encode::write_value(&mut buf, &frame)?;
+    ws.send(Message::Binary(buf))
+        .await
+        .map_err(|e| format!("nt4 publish data: {e}"))?;
+    ws.flush().await.map_err(|e| format!("nt4 flush: {e}"))?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = ws.close(None).await;
+    Ok(())
+}
+
+pub fn publish_game_piece_loaded_blocking(host: &str) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(publish_game_piece_loaded(host))
 }
 
 pub fn publish_saved_blocking(host: &str, saved: &SavedReport) -> Result<()> {
@@ -623,6 +687,42 @@ mod tests {
             split_host_port("localhost:5811"),
             ("localhost".to_string(), 5811)
         );
+    }
+
+    #[test]
+    fn game_piece_prompt_is_read_and_answered() {
+        use crate::matchsim::nt_server::{NtServer, Val};
+        let server = NtServer::start(5817);
+        server.set("/FMSInfo/FMSControlData", Val::Int(0));
+        server.set(UTILITY_MODE_FIELD, Val::Str("GamePiece".into()));
+        server.set(GAME_PIECE_PROMPT_FIELD, Val::Str("Load 1 Fuel".into()));
+        server.set(GAME_PIECE_LOADED_FIELD, Val::Bool(false));
+        let host = "127.0.0.1:5817";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut state = rt.block_on(read_robot_state(host, UTILITY_MODE_FIELD));
+        for _ in 0..20 {
+            if state.fms != FmsState::Unknown {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            state = rt.block_on(read_robot_state(host, UTILITY_MODE_FIELD));
+        }
+        assert_eq!(state.utility_mode.as_deref(), Some("GamePiece"));
+        assert_eq!(state.game_piece_prompt.as_deref(), Some("Load 1 Fuel"));
+
+        assert_eq!(server.client_value(GAME_PIECE_LOADED_FIELD), None);
+        publish_game_piece_loaded_blocking(host).unwrap();
+        assert_eq!(
+            server.client_value(GAME_PIECE_LOADED_FIELD).as_deref(),
+            Some("true")
+        );
+
+        server.set(GAME_PIECE_PROMPT_FIELD, Val::Str(String::new()));
+        let state = rt.block_on(read_robot_state(host, UTILITY_MODE_FIELD));
+        assert_eq!(state.game_piece_prompt, None);
     }
 
     #[test]

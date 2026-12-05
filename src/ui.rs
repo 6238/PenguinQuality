@@ -174,6 +174,8 @@ struct App {
     last_seen_utility: Option<String>,
     /// When the running Utility Mode was first seen, for its timer.
     utility_started: Option<Instant>,
+    /// "Game Piece loaded" was sent for the prompt now showing; cleared when the prompt goes.
+    game_piece_sent: bool,
     /// The last Report Sync handed over, so a new Postmatch switches to the Postmatch tab once.
     last_live_report_key: Option<String>,
     last_published_key: Option<String>,
@@ -276,6 +278,8 @@ struct BodyAction {
     open_in_day: Option<SessionEntry>,
     pick_folder: bool,
     close_folder: bool,
+    /// The crew pressed "Game Piece loaded".
+    game_piece_loaded: bool,
 }
 
 /// Choices offered for "Silence for N Matches".
@@ -311,6 +315,7 @@ impl App {
             live: Arc::new(Mutex::new(LiveStatus::default())),
             last_seen_utility: None,
             utility_started: None,
+            game_piece_sent: false,
             last_live_report_key: None,
             last_published_key: None,
             last_match_pending: false,
@@ -344,6 +349,7 @@ impl App {
             || st.match_pending != a.match_pending
             || st.active_utility_mode != a.active_utility_mode
             || st.analyzing_utility_mode != a.analyzing_utility_mode
+            || st.game_piece_prompt != a.game_piece_prompt
             || st.phase != a.phase
             || st.prematch_note != a.prematch_note
             || st.postmatch_note != a.postmatch_note
@@ -468,6 +474,9 @@ impl App {
             self.utility_started = None;
         }
         self.last_seen_utility = live.active_utility_mode.clone();
+        if live.game_piece_prompt.is_none() {
+            self.game_piece_sent = false;
+        }
 
         // A Match started: Postmatch shows it running, then loading, never the previous Match.
         if live.match_pending && !self.last_match_pending {
@@ -648,6 +657,19 @@ impl App {
         }
         if action.close_folder {
             self.close_opened_folder();
+        }
+        if action.game_piece_loaded {
+            self.game_piece_sent = true;
+            let host = sync::default_robot_host();
+            let live = Arc::clone(&self.live);
+            std::thread::spawn(move || {
+                if let Err(err) = nt::publish_game_piece_loaded_blocking(&host) {
+                    eprintln!("game piece: {err}");
+                    if let Ok(mut st) = live.lock() {
+                        st.phase = format!("Couldn't tell the robot: {err}");
+                    }
+                }
+            });
         }
     }
 
@@ -2367,7 +2389,10 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
             checklist_card(ui, app);
             return;
         }
-        if let Some(mode) = &live.active_utility_mode {
+        if let (Some(mode), Some(prompt)) = (&live.active_utility_mode, &live.game_piece_prompt) {
+            game_piece_card(ui, mode, prompt, app.game_piece_sent, &mut action);
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        } else if let Some(mode) = &live.active_utility_mode {
             card(CARD, YELLOW_EDGE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -2445,6 +2470,65 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
         }
     });
     app.handle(action);
+}
+
+/// A Game Piece Utility Mode is waiting: the crew loads what the robot asked for, then says so.
+fn game_piece_card(ui: &mut Ui, mode: &str, prompt: &str, sent: bool, action: &mut BodyAction) {
+    card(CARD, YELLOW_EDGE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            dot(ui, AMBER, 6.0, true);
+            ui.label(
+                RichText::new(format!("{mode} is waiting for a Game Piece"))
+                    .color(Color32::from_rgb(255, 246, 184))
+                    .size(15.0)
+                    .strong(),
+            );
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Game Piece loaded?")
+                .color(TEXT)
+                .size(36.0)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        ui.label(RichText::new(prompt).color(MUTED).size(16.0));
+        ui.add_space(14.0);
+        if sent {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(18.0).color(ICE));
+                ui.label(
+                    RichText::new("Sent. Waiting for the robot to start…")
+                        .color(MUTED)
+                        .size(15.0),
+                );
+            });
+        } else {
+            let clicked = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Game Piece loaded")
+                            .color(Color32::BLACK)
+                            .size(18.0)
+                            .strong(),
+                    )
+                    .fill(GREEN)
+                    .corner_radius(10)
+                    .min_size(Vec2::new(240.0, 48.0)),
+                )
+                .clicked();
+            if clicked {
+                action.game_piece_loaded = true;
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Hands clear before you press it: the robot runs right away.")
+                    .color(MUTED)
+                    .size(13.0),
+            );
+        }
+    });
 }
 
 fn checklist_card(ui: &mut Ui, app: &mut App) {

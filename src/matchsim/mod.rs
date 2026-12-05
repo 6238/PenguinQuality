@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 
+use crate::nt;
 use crate::report;
 use crate::settings;
 use crate::ui::{AMBER, BG, CARD, GREEN, ICE, LINE, MUTED, PANEL, RED, TEXT};
@@ -288,6 +289,10 @@ struct SimApp {
     manual_mode: String,
     /// The test Prematch log passes every Rule (else one field is flipped to fail).
     prematch_healthy: bool,
+    /// The manual Utility Mode is a Game Piece test: it asks Penguin Quality for a Game Piece first.
+    game_piece: bool,
+    /// Waiting for Penguin Quality's "Game Piece loaded" before the Utility Mode timer starts.
+    waiting_piece: bool,
     /// A normal (not sandboxed) Penguin Quality is connected; warned about once.
     warned_outside: bool,
     /// Last time a normal Penguin Quality was connected. It polls with short connections, so
@@ -340,6 +345,8 @@ impl SimApp {
             utility_field: report::UTILITY_MODE_FIELD.to_string(),
             manual_mode: "PitCheck".into(),
             prematch_healthy: true,
+            game_piece: false,
+            waiting_piece: false,
             warned_outside: false,
             outside_seen: None,
             wiring: wiring_sim::WiringSim::new(),
@@ -469,6 +476,13 @@ impl SimApp {
         self.nt.set("/DriverStation/FMSAttached", Val::Bool(fms));
         self.nt.set("/DriverStation/Enabled", Val::Bool(enabled));
         self.nt.set(&self.utility_field, Val::Str(mode));
+        let prompt = if self.phase == Phase::Utility && self.waiting_piece {
+            "Load 1 Game Piece into the intake (Match Simulator)"
+        } else {
+            ""
+        };
+        self.nt
+            .set(nt::GAME_PIECE_PROMPT_FIELD, Val::Str(prompt.to_string()));
         self.nt.set(
             "/PenguinQuality/Sim/Phase",
             Val::Str(self.phase.label().into()),
@@ -697,6 +711,13 @@ impl SimApp {
             Phase::Teleop if now >= self.phase_until => {
                 self.say("Match over — disabled, FMS still attached");
                 self.enter(Phase::PostMatch, self.cfg.post_s);
+            }
+            Phase::Utility if self.waiting_piece => {
+                if self.nt.client_value(nt::GAME_PIECE_LOADED_FIELD).as_deref() == Some("true") {
+                    self.waiting_piece = false;
+                    self.say("Game Piece loaded — Utility Mode runs");
+                    self.enter(Phase::Utility, self.cfg.utility_s);
+                }
             }
             Phase::PostMatch | Phase::Utility if now >= self.phase_until => {
                 if self.playing.is_some() {
@@ -1115,12 +1136,20 @@ impl SimApp {
                 ui.add(egui::TextEdit::singleline(&mut self.manual_mode).desired_width(120.0));
                 ui.checkbox(&mut self.prematch_healthy, "healthy")
                     .on_hover_text("Ticked: the Prematch log passes every Rule it can. Unticked: one Rule's field fails, so Prematch comes out Red.");
+                ui.checkbox(&mut self.game_piece, "Game Piece")
+                    .on_hover_text("Ticked: the Utility Mode first asks Penguin Quality for a Game Piece and waits for \"Game Piece loaded\".");
                 if button(ui, "Run Utility Mode", false, in_pit && !self.manual_mode.trim().is_empty()) {
                     if self.cfg.deploy.as_deref().is_some_and(|d| self.sandbox.deploy_stale(d)) {
                         self.apply_deploy();
                     }
                     self.playing = None;
                     self.say(format!("Utility Mode '{}' started", self.manual_mode.trim()));
+                    self.waiting_piece = self.game_piece;
+                    if self.game_piece {
+                        // Like the robot: reset the answer, then ask.
+                        self.nt.set(nt::GAME_PIECE_LOADED_FIELD, Val::Bool(false));
+                        self.say("Waiting for Penguin Quality: Game Piece loaded?");
+                    }
                     self.enter(Phase::Utility, self.cfg.utility_s);
                 }
             });
