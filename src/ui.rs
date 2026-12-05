@@ -53,6 +53,27 @@ const ORANGE_EDGE: Color32 = Color32::from_rgb(92, 63, 23);
 /// the other GPU's monitor makes every frame a slow cross-adapter copy.
 pub(crate) const RENDERER: eframe::Renderer = eframe::Renderer::Wgpu;
 
+/// Render on the power-saving adapter through Direct3D 12. wgpu's default is
+/// the high-performance GPU, but on the pit laptop every screen, the external one included, is
+/// driven by the AMD iGPU, so drawing on the NVIDIA GPU copied each frame across adapters and
+/// made dragging the window between monitors stutter. Power-saving also means no discrete GPU
+/// is needed: Direct3D 12 runs on an iGPU or Windows' software renderer (WARP).
+/// `WGPU_POWER_PREF` / `WGPU_BACKEND` still win.
+pub(crate) fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+    let mut create = WgpuSetupCreateNew::default();
+    create.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    if cfg!(windows) && wgpu::Backends::from_env().is_none() {
+        create.instance_descriptor.backends = wgpu::Backends::DX12;
+    }
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(create),
+        ..Default::default()
+    }
+}
+
 /// Auto-load a Match on Postmatch only if it ended less than 15 minutes ago.
 const RECENT_MATCH_WINDOW_SECS: i64 = 15 * 60;
 /// Auto-show a Prematch Report from the last 60 minutes.
@@ -87,13 +108,40 @@ pub fn run() -> eframe::Result {
                 crate::icon::Variant::App,
             ))),
         renderer: crate::ui::RENDERER,
+        wgpu_options: crate::ui::wgpu_options(),
         ..Default::default()
     };
-    eframe::run_native(
-        "Penguin Quality",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
-    )
+    run_native_any("Penguin Quality", options, |cc| App::new(cc))
+}
+
+/// `eframe::run_native` with wgpu, falling back to OpenGL if wgpu can't start on this machine.
+pub(crate) fn run_native_any<A: eframe::App + 'static>(
+    name: &str,
+    options: eframe::NativeOptions,
+    make: fn(&eframe::CreationContext<'_>) -> A,
+) -> eframe::Result {
+    let fallback = eframe::NativeOptions {
+        viewport: options.viewport.clone(),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let first = Box::new(move |cc: &eframe::CreationContext<'_>| {
+        if let Some(rs) = &cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            eprintln!(
+                "drawing on {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            );
+        }
+        Ok(Box::new(make(cc)) as Box<dyn eframe::App>)
+    });
+    match eframe::run_native(name, options, first) {
+        Err(eframe::Error::Wgpu(e)) => {
+            eprintln!("wgpu couldn't start ({e}); falling back to OpenGL");
+            eframe::run_native(name, fallback, Box::new(move |cc| Ok(Box::new(make(cc)))))
+        }
+        other => other,
+    }
 }
 
 struct App {

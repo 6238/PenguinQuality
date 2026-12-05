@@ -9,6 +9,8 @@ cel = "0.16"
 chrono = "0.4"
 chrono-tz = "0.10"
 eframe = { version = "0.31", features = ["wgpu"] }
+# Direct3D 12 backend for wgpu on Windows (eframe only brings Vulkan there).
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rfd = "0.15"
 rmpv = "1"

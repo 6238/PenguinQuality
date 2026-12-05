@@ -49,13 +49,10 @@ pub fn run() -> eframe::Result {
                 crate::icon::Variant::MatchSim,
             ))),
         renderer: crate::ui::RENDERER,
+        wgpu_options: crate::ui::wgpu_options(),
         ..Default::default()
     };
-    eframe::run_native(
-        "PQ Match Simulator",
-        options,
-        Box::new(|cc| Ok(Box::new(SimApp::new(cc)))),
-    )
+    crate::ui::run_native_any("PQ Match Simulator", options, |cc| SimApp::new(cc))
 }
 
 /// Saved between runs in `<sandbox>/matchsim.json`.
