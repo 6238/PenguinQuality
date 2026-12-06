@@ -209,6 +209,7 @@ mod tests {
                     title: id.to_string(),
                     detail: "bad".into(),
                     note: None,
+                    cause: None,
                     wiring: false,
                     when: Vec::new(),
                     lanes: Vec::new(),

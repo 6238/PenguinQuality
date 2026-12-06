@@ -2157,6 +2157,11 @@ fn problem_details(
             }
         }
         None => {
+            if let Some(cause) = &f.cause {
+                for line in cause.lines() {
+                    ui.label(RichText::new(line).color(TEXT).size(16.0).strong());
+                }
+            }
             if let Some(note) = &f.note {
                 ui.label(RichText::new(note).color(TEXT).size(16.0));
             }

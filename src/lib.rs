@@ -8,6 +8,7 @@ pub mod icon;
 pub mod matchsim;
 pub mod migrate;
 pub mod nt;
+pub mod photon_log;
 pub mod report;
 pub mod settings;
 pub mod shortcut;

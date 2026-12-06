@@ -39,7 +39,10 @@ pub fn clean_user_path(raw: &str) -> PathBuf {
 
 pub fn load_ruleset(path: &Path) -> Result<Ruleset> {
     let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    parse_ruleset(&text).map_err(|e| format!("parsing {}: {e}", path.display()).into())
+    let mut ruleset =
+        parse_ruleset(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    ruleset.dir = path.parent().map(Path::to_path_buf);
+    Ok(ruleset)
 }
 
 pub fn parse_ruleset(text: &str) -> Result<Ruleset> {
@@ -331,6 +334,9 @@ pub struct Ruleset {
     #[serde(default)]
     only_when_enabled: bool,
     rules: Vec<Rule>,
+    /// Folder the rules file came from (the Deploy Directory), for finding the robot project.
+    #[serde(skip)]
+    dir: Option<PathBuf>,
 }
 
 const VAR_VALUE: u64 = 1 << 0;
@@ -548,6 +554,10 @@ pub struct Rule {
     #[serde(default)]
     on_missing: OnMissing,
     note: Option<String>,
+    /// `photon`: when this Rule fails in a Match, explain each failure from the PhotonVision
+    /// coprocessor's own logs (lost power, crashed, network, camera).
+    #[serde(default)]
+    explain: Option<String>,
     min_amps: Option<f64>,
     min_drop_volts: Option<f64>,
     max_current_cv: Option<f64>,
@@ -707,6 +717,8 @@ enum CheckKind {
     SourceGap,
     Wiring,
     Friction,
+    /// The coprocessor's PhotonVision version against the robot code's PhotonLib.
+    PhotonVersion,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1255,6 +1267,10 @@ pub struct RuleResult {
     pub when_unix: Vec<(f64, f64)>,
     /// The same, per field (e.g. per motor), named, when the Rule watches more than one.
     pub lanes_unix: Vec<(String, Vec<(f64, f64)>)>,
+    /// Why it failed, when another source can say (e.g. the PhotonVision logs).
+    pub cause: Option<String>,
+    /// `photon_version`: the robot code's PhotonLib version, or why it's unknown.
+    photonlib: Option<std::result::Result<String, String>>,
 }
 
 #[derive(Debug)]
@@ -1382,6 +1398,9 @@ pub struct SavedFailure {
     pub title: String,
     pub detail: String,
     pub note: Option<String>,
+    /// Why it happened, when another source can say (e.g. the PhotonVision logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     /// This Failure came from the `wiring` Rule; its map is `SavedReport::wiring`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wiring: bool,
@@ -1486,6 +1505,7 @@ impl SavedReport {
                     title: f.title.clone(),
                     detail: f.detail.clone(),
                     note: f.note.clone(),
+                    cause: f.cause.clone(),
                     wiring: f.wiring.is_some(),
                     when: report.clock_spans(&f.when_unix),
                     lanes: f
@@ -1595,6 +1615,9 @@ fn evaluate_log_filtered(
             if let Some(layout) = &names.wiring {
                 wanted.extend(layout.log_fields());
             }
+        }
+        if rule.check == CheckKind::PhotonVersion && rule.field.is_none() {
+            wanted.insert(GIT_SHA_FIELD.into());
         }
         if rule.check == CheckKind::PathResistance {
             wanted.insert("/PowerDistribution/Voltage".into());
@@ -1877,7 +1900,8 @@ pub(crate) fn ruleset_rules(ruleset: &Ruleset) -> &[Rule] {
 
 /// Parse a candidate Rules File or a standalone single-Rule YAML snippet (inheriting header/enabled from `base`).
 pub(crate) fn parse_candidate_ruleset(yaml: &str, base: Option<&Ruleset>) -> Result<Ruleset> {
-    if let Ok(rs) = parse_ruleset(yaml) {
+    if let Ok(mut rs) = parse_ruleset(yaml) {
+        rs.dir = base.and_then(|b| b.dir.clone());
         return Ok(rs);
     }
     let single: Rule =
@@ -1902,6 +1926,7 @@ pub(crate) fn parse_candidate_ruleset(yaml: &str, base: Option<&Ruleset>) -> Res
             .or_else(|| Some("/DriverStation/Enabled".into())),
         only_when_enabled: base.map(|b| b.only_when_enabled).unwrap_or(true),
         rules: vec![single],
+        dir: base.and_then(|b| b.dir.clone()),
     };
     rs.compile_rules()?;
     Ok(rs)
@@ -2176,6 +2201,7 @@ pub(crate) fn evaluate_match_pieces(
         .windows(2)
         .map(|w| (w[0].1, w[1].0.max(w[0].1)))
         .collect();
+    explain_from_photon(&mut report, found, ruleset, unix_start, unix_end);
     for r in &mut report.results {
         let is_reboot = ruleset
             .rules
@@ -2186,6 +2212,196 @@ pub(crate) fn evaluate_match_pieces(
         }
     }
     Ok((report, unix_start, unix_end))
+}
+
+const GIT_SHA_FIELD: &str = "/RealMetadata/GitSHA";
+
+/// Fill in what only the PhotonVision coprocessor's logs know: why a vision Rule failed
+/// (`explain: photon`), and whether its PhotonVision version matches the robot's PhotonLib.
+fn explain_from_photon(
+    report: &mut Report,
+    found: &FoundMatch,
+    ruleset: &Ruleset,
+    unix_start: i64,
+    unix_end: Option<i64>,
+) {
+    let rule_of = |id: &str| ruleset.rules.iter().find(|r| r.id == id);
+    let wants = report.results.iter().any(|r| {
+        rule_of(&r.rule_id).is_some_and(|rule| {
+            rule.check == CheckKind::PhotonVersion
+                || (r.verdict == Verdict::Fail && rule.explain.as_deref() == Some("photon"))
+        })
+    });
+    let Some(day) = found.pieces.first().and_then(|(p, _, _)| p.parent()) else {
+        return;
+    };
+    if !wants {
+        return;
+    }
+    let all = crate::photon_log::sessions_near(day);
+    let sessions = crate::photon_log::for_match(
+        &all,
+        found.event.as_deref(),
+        &found.match_number,
+        (unix_start, unix_end.unwrap_or(unix_start)),
+    );
+    let enabled = report.enabled_unix.clone();
+    for r in &mut report.results {
+        let Some(rule) = rule_of(&r.rule_id) else {
+            continue;
+        };
+        if rule.check == CheckKind::PhotonVersion {
+            let lib = r.photonlib.take();
+            let (verdict, detail) = photon_version_verdict(&sessions, lib);
+            r.verdict = verdict;
+            r.detail = detail;
+        } else if r.verdict == Verdict::Fail && rule.explain.as_deref() == Some("photon") {
+            let mut spans = r.when_unix.clone();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Cameras dropping a few seconds apart (or blinking as they come back) are one event.
+            let mut merged: Vec<(f64, f64)> = Vec::new();
+            for s in spans {
+                match merged.last_mut() {
+                    Some(last) if s.0 <= last.1 + 5.0 => last.1 = last.1.max(s.1),
+                    _ => merged.push(s),
+                }
+            }
+            let spans = merged;
+            let mut causes: Vec<String> = Vec::new();
+            for span in &spans {
+                let why = crate::photon_log::explain(&sessions, &enabled, *span);
+                if !causes.contains(&why) {
+                    causes.push(why);
+                }
+            }
+            if spans.is_empty() {
+                causes.push(if sessions.is_empty() {
+                    "No PhotonVision log for this Match, so the cause is unknown.".into()
+                } else {
+                    "The failure has no times to line up with the PhotonVision log.".into()
+                });
+            }
+            r.cause = Some(causes.join("\n"));
+        }
+    }
+}
+
+fn photon_version_verdict(
+    sessions: &[Arc<crate::photon_log::PvSession>],
+    photonlib: Option<std::result::Result<String, String>>,
+) -> (Verdict, String) {
+    use crate::photon_log::{normalize_version, version_year};
+    let mut pv: Vec<String> = Vec::new();
+    for v in sessions.iter().filter_map(|s| s.version.clone()) {
+        if !pv.contains(&v) {
+            pv.push(v);
+        }
+    }
+    if pv.is_empty() {
+        return (
+            Verdict::Skip,
+            "no PhotonVision log for this Match, so the coprocessor's version is unknown".into(),
+        );
+    }
+    let lib = match photonlib {
+        Some(Ok(v)) => v,
+        Some(Err(why)) => return (Verdict::Skip, why),
+        None => return (Verdict::Skip, "robot log not read".into()),
+    };
+    let bad: Vec<&String> = pv
+        .iter()
+        .filter(|v| normalize_version(v) != normalize_version(&lib))
+        .collect();
+    if bad.is_empty() {
+        return (
+            Verdict::Pass,
+            format!("coprocessor PhotonVision {} matches robot PhotonLib {lib}", pv.join(", ")),
+        );
+    }
+    let mut detail = format!(
+        "coprocessor runs PhotonVision {}, robot code uses PhotonLib {lib}",
+        bad.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+    );
+    if bad.iter().any(|v| version_year(v) != version_year(&lib)) {
+        detail.push_str(" (different seasons; they won't work together)");
+    }
+    (Verdict::Fail, detail)
+}
+
+type PhotonLibCache = HashMap<(PathBuf, String), std::result::Result<String, String>>;
+static PHOTONLIB: std::sync::Mutex<Option<PhotonLibCache>> = std::sync::Mutex::new(None);
+
+/// PhotonLib version the robot code was built with: `vendordeps/photonlib.json` at the commit
+/// the robot log names (`/RealMetadata/GitSHA`), or the working copy when the log has none.
+fn photonlib_version(
+    deploy: Option<&Path>,
+    sha: Option<&str>,
+) -> std::result::Result<String, String> {
+    let deploy = deploy.ok_or("no Deploy Directory, so the robot project is unknown")?;
+    let root = deploy
+        .ancestors()
+        .find(|d| d.join(".git").exists())
+        .ok_or("the Deploy Directory isn't in a git repo")?;
+    let vendordeps = deploy
+        .ancestors()
+        .take_while(|d| d.starts_with(root))
+        .map(|d| d.join("vendordeps").join("photonlib.json"))
+        .find(|p| p.is_file())
+        .ok_or("the robot project has no vendordeps/photonlib.json")?;
+    let rel = vendordeps
+        .strip_prefix(root)
+        .map_err(|_| "vendordeps outside the repo")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let sha = sha.map(str::trim).filter(|s| !s.is_empty());
+    let key = (root.to_path_buf(), sha.unwrap_or("").to_string());
+    if let Some(hit) = PHOTONLIB
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .get(&key)
+    {
+        return hit.clone();
+    }
+    let text = match sha {
+        None => fs::read_to_string(&vendordeps).map_err(|e| e.to_string()),
+        Some(sha) => {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C")
+                .arg(root)
+                .arg("show")
+                .arg(format!("{sha}:{rel}"));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+                }
+                _ => Err(format!(
+                    "the robot ran commit {}, which isn't in {} (or has no {rel}), so its PhotonLib \
+                     version is unknown",
+                    &sha[..sha.len().min(7)],
+                    root.file_name().and_then(|n| n.to_str()).unwrap_or("the robot repo")
+                )),
+            }
+        }
+    };
+    let version = text.and_then(|t| {
+        serde_json::from_str::<serde_json::Value>(&t)
+            .ok()
+            .and_then(|v| v.get("version")?.as_str().map(str::to_string))
+            .ok_or_else(|| format!("{rel} has no version"))
+    });
+    PHOTONLIB
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, version.clone());
+    version
 }
 
 /// A Match or Prematch window found inside one wpilog, in log timestamps (microseconds).
@@ -4192,6 +4408,16 @@ fn eval_rule(
     if rule.check == CheckKind::Friction {
         return eval_friction(rule, log, &windows);
     }
+    if rule.check == CheckKind::PhotonVersion {
+        let sha = last_text(log, Some(rule.field.as_deref().unwrap_or(GIT_SHA_FIELD)));
+        let mut r = finish_rule(
+            rule,
+            Verdict::Skip,
+            "needs a Match and its PhotonVision log".into(),
+        );
+        r.photonlib = Some(photonlib_version(ruleset.dir.as_deref(), sha.as_deref()));
+        return r;
+    }
     let fields = rule.field_names();
     if fields.is_empty() {
         return finish_rule(rule, Verdict::Skip, "rule has no field".into());
@@ -4341,6 +4567,8 @@ fn finish_rule_measured(
         wiring: None,
         when_unix: Vec::new(),
         lanes_unix: Vec::new(),
+        cause: None,
+        photonlib: None,
     }
 }
 
@@ -4642,7 +4870,8 @@ fn check_field_cached(
         | CheckKind::Reboot
         | CheckKind::SourceGap
         | CheckKind::Wiring
-        | CheckKind::Friction => {
+        | CheckKind::Friction
+        | CheckKind::PhotonVersion => {
             unreachable!("not a per-field check")
         }
     }
@@ -4787,7 +5016,8 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
         | CheckKind::Reboot
         | CheckKind::SourceGap
         | CheckKind::Wiring
-        | CheckKind::Friction => {
+        | CheckKind::Friction
+        | CheckKind::PhotonVersion => {
             unreachable!("not a per-field check")
         }
     }
@@ -4816,7 +5046,8 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::Reboot
         | CheckKind::SourceGap
         | CheckKind::Wiring
-        | CheckKind::Friction => "",
+        | CheckKind::Friction
+        | CheckKind::PhotonVersion => "",
     }
 }
 
@@ -5152,6 +5383,7 @@ mod tests {
         let rule = Rule {
             id: "gyro".into(),
             title: "Gyro".into(),
+            explain: None,
             severity: Severity::Fail,
             field: Some("/Drive/Gyro/Connected".into()),
             fields: vec![],
@@ -5188,6 +5420,7 @@ mod tests {
         let rule = Rule {
             id: "batt".into(),
             title: "Battery".into(),
+            explain: None,
             severity: Severity::Fail,
             field: Some("/SystemStats/BatteryVoltage".into()),
             fields: vec![],
@@ -5435,6 +5668,7 @@ rules:
         );
         let ruleset = Ruleset {
             name: "t".into(),
+            dir: None,
             names: None,
             photon: vec![],
             header: HeaderFields {
@@ -5473,6 +5707,7 @@ rules:
         );
         let ruleset = Ruleset {
             name: "t".into(),
+            dir: None,
             names: None,
             photon: vec![],
             header: HeaderFields {

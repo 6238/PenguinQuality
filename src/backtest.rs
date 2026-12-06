@@ -473,7 +473,10 @@ pub fn execute(cfg: &BacktestConfig) -> Result<BacktestOutput> {
                 event: item.found.event.clone(),
                 match_number: item.found.match_number.clone(),
                 verdict: verdict_str.into(),
-                detail: res.detail,
+                detail: match &res.cause {
+                    Some(c) => format!("{} — {}", res.detail, c.replace('\n', " ")),
+                    None => res.detail,
+                },
                 measured: res.measured,
                 folder: item.dir.display().to_string(),
             };

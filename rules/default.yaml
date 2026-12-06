@@ -50,6 +50,14 @@ rules:
       - /Vision/Camera0/Connected
       - /Vision/Camera1/Connected
     check: always_true
+    # Say why from the PhotonVision coprocessor's logs: power, crash, network or camera.
+    explain: photon
+
+  - id: photon_version
+    title: PhotonVision Version
+    check: photon_version
+    when: postmatch
+    note: The coprocessor's PhotonVision and the robot code's PhotonLib (vendordeps/photonlib.json) should be the same version.
 
   - id: motors
     title: Motors Connected

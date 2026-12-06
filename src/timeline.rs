@@ -599,7 +599,7 @@ fn photon_log_times(path: &Path) -> Option<(i64, i64)> {
     Some((first?, last?))
 }
 
-fn parse_photon_log_line_stamp(line: &str) -> Option<i64> {
+pub(crate) fn parse_photon_log_line_stamp(line: &str) -> Option<i64> {
     let rest = line.strip_prefix('[')?;
     if rest.len() < 19 {
         return None;
