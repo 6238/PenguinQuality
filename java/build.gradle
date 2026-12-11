@@ -1,0 +1,38 @@
+// Penguin Quality robot-side library: Prematch test OpModes and the Verdict for LEDs.
+// Build and install for robot projects: ./gradlew publishToMavenLocal
+// then copy PenguinQuality.json into the robot's vendordeps/ (robot build.gradle needs mavenLocal()).
+plugins {
+    id "java-library"
+    id "maven-publish"
+    id "org.wpilib.GradleRIO" version "2027.0.0-alpha-7"
+}
+
+group = "org.team6238.penguinquality"
+version = "2027.0.0-alpha.1"
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    withSourcesJar()
+}
+
+dependencies {
+    // compileOnly: the robot project brings its own WPILib, so the library never pins one
+    compileOnly wpi.java.deps.wpilib()
+    testImplementation wpi.java.deps.wpilib()
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.1'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
+
+publishing {
+    publications {
+        java(MavenPublication) {
+            artifactId = "penguinquality-java"
+            from components.java
+        }
+    }
+}

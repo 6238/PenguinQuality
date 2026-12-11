@@ -10,3 +10,6 @@ build/
 .idea/
 .vscode/
 *.log
+
+# Java library
+java/.gradle/

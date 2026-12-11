@@ -1,0 +1,18 @@
+{
+    "fileName": "PenguinQuality.json",
+    "name": "PenguinQuality",
+    "version": "2027.0.0-alpha.1",
+    "wpilibYear": "2027_alpha7",
+    "uuid": "6c3a9f62-0b7e-4d0e-9a51-6238e5c0a1f7",
+    "mavenUrls": [],
+    "jsonUrl": "",
+    "javaDependencies": [
+        {
+            "groupId": "org.team6238.penguinquality",
+            "artifactId": "penguinquality-java",
+            "version": "2027.0.0-alpha.1"
+        }
+    ],
+    "jniDependencies": [],
+    "cppDependencies": []
+}
