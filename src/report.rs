@@ -427,6 +427,7 @@ const VAR_R2: u64 = 1 << 35;
 const VAR_TEMP_C: u64 = 1 << 36;
 const VAR_LEVELS: u64 = 1 << 37;
 const VAR_ASYM_A: u64 = 1 << 38;
+const VAR_KINDS: u64 = 1 << 39;
 
 #[derive(Debug)]
 struct CompiledExpr {
@@ -479,6 +480,7 @@ impl CompiledExpr {
                 "temp_c" => VAR_TEMP_C,
                 "levels" => VAR_LEVELS,
                 "asym_a" => VAR_ASYM_A,
+                "kinds" => VAR_KINDS,
                 _ => 0,
             };
         }
@@ -490,6 +492,11 @@ impl Ruleset {
     fn compile_rules(&mut self) -> Result<()> {
         let mut dedup: HashMap<String, Arc<CompiledExpr>> = HashMap::new();
         for rule in &mut self.rules {
+            if rule.check == CheckKind::Console {
+                let matcher = ConsoleMatcher::new(&rule.patterns, &rule.ignore)
+                    .map_err(|e| format!("rule '{}': {e}", rule.id))?;
+                rule.console = Some(Arc::new(matcher));
+            }
             if rule.check == CheckKind::Friction {
                 if rule.motors.is_empty() {
                     return Err(format!("rule '{}': friction needs motors", rule.id).into());
@@ -624,6 +631,16 @@ pub struct Rule {
     min_level_ms: Option<u64>,
     /// `friction`: levels below this many volts are ignored (the motor may not turn).
     min_volts: Option<f64>,
+    /// `console`: lines that count, case-insensitive substrings or `/regex/`.
+    #[serde(default)]
+    patterns: Vec<String>,
+    /// `console`: lines matching one of these never count, even when a pattern matches.
+    #[serde(default)]
+    ignore: Vec<String>,
+    /// `console`: how many kinds of line the detail lists (default 5).
+    max_lines: Option<usize>,
+    #[serde(skip)]
+    console: Option<Arc<ConsoleMatcher>>,
 }
 
 /// One motor for the `friction` check. `prefix` fills in AdvantageKit-style fields
@@ -667,6 +684,9 @@ impl FrictionMotor {
 
 impl Rule {
     fn field_names(&self) -> Vec<&str> {
+        if self.check == CheckKind::Console && self.field.is_none() && self.fields.is_empty() {
+            return CONSOLE_FIELDS.to_vec();
+        }
         let mut names = Vec::new();
         if let Some(f) = self.field.as_deref() {
             names.push(f);
@@ -768,6 +788,8 @@ enum CheckKind {
     Friction,
     /// The coprocessor's PhotonVision version against the robot code's PhotonLib.
     PhotonVersion,
+    /// Console lines (AdvantageKit's `/RealOutputs/Console`) matching `patterns:`.
+    Console,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1816,6 +1838,10 @@ fn failure_spans(
                 _ => Vec::new(),
             },
             CheckKind::Last | CheckKind::Delta => increases(&series.as_numeric_cow(), &windows),
+            CheckKind::Console => console_hits(rule, series, &windows)
+                .iter()
+                .map(|h| (h.ts, h.ts))
+                .collect(),
             _ => Vec::new(),
         };
         out.sort_unstable();
@@ -3688,6 +3714,231 @@ fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleRes
     finish_rule_measured(rule, Verdict::Pass, detail, measured)
 }
 
+// --- console ---------------------------------------------------------------
+
+/// Where robot console text is logged: AdvantageKit's capture, then DataLogManager's.
+const CONSOLE_FIELDS: [&str; 2] = ["/RealOutputs/Console", "console"];
+
+/// What `check: console` looks for when the Rule gives no `patterns:`.
+const DEFAULT_CONSOLE_PATTERNS: [&str; 4] = ["exception", "error at ", "traceback", "fatal"];
+
+/// One `patterns:` / `ignore:` entry: a case-insensitive substring, or `/regex/`.
+#[derive(Debug)]
+enum TextPattern {
+    Sub(String),
+    Re(regex::Regex),
+}
+
+impl TextPattern {
+    fn parse(src: &str) -> std::result::Result<Self, String> {
+        let t = src.trim();
+        if t.len() >= 2 && t.starts_with('/') && t.ends_with('/') {
+            let re = regex::RegexBuilder::new(&t[1..t.len() - 1])
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("bad pattern {src}: {e}"))?;
+            return Ok(Self::Re(re));
+        }
+        if t.is_empty() {
+            return Err("empty pattern".into());
+        }
+        Ok(Self::Sub(t.to_lowercase()))
+    }
+
+    /// `lower` is `line` lowercased, done once per line.
+    fn is_match(&self, line: &str, lower: &str) -> bool {
+        match self {
+            Self::Sub(s) => lower.contains(s.as_str()),
+            Self::Re(re) => re.is_match(line),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ConsoleMatcher {
+    patterns: Vec<TextPattern>,
+    ignore: Vec<TextPattern>,
+}
+
+impl ConsoleMatcher {
+    fn new(patterns: &[String], ignore: &[String]) -> std::result::Result<Self, String> {
+        let patterns = if patterns.is_empty() {
+            DEFAULT_CONSOLE_PATTERNS
+                .iter()
+                .map(|p| TextPattern::parse(p))
+                .collect::<std::result::Result<_, _>>()?
+        } else {
+            patterns
+                .iter()
+                .map(|p| TextPattern::parse(p))
+                .collect::<std::result::Result<_, _>>()?
+        };
+        let ignore = ignore
+            .iter()
+            .map(|p| TextPattern::parse(p))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(Self { patterns, ignore })
+    }
+
+    fn counts(&self, line: &str) -> bool {
+        let lower = line.to_lowercase();
+        self.patterns.iter().any(|p| p.is_match(line, &lower))
+            && !self.ignore.iter().any(|p| p.is_match(line, &lower))
+    }
+}
+
+struct ConsoleHit {
+    ts: u64,
+    line: String,
+}
+
+/// Matching console lines inside `windows`. A sample may hold several lines; each is checked.
+fn console_hits(rule: &Rule, series: &Series, windows: &[(u64, u64)]) -> Vec<ConsoleHit> {
+    let Series::Text(samples) = series else {
+        return Vec::new();
+    };
+    let built;
+    let matcher = match &rule.console {
+        Some(m) => m.as_ref(),
+        None => match ConsoleMatcher::new(&rule.patterns, &rule.ignore) {
+            Ok(m) => {
+                built = m;
+                &built
+            }
+            Err(_) => return Vec::new(),
+        },
+    };
+    let mut out = Vec::new();
+    for (ts, text) in samples {
+        if !in_windows(*ts, windows) {
+            continue;
+        }
+        for line in text.lines() {
+            let line = line.trim_end();
+            if !line.trim().is_empty() && matcher.counts(line) {
+                out.push(ConsoleHit {
+                    ts: *ts,
+                    line: line.trim().to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A console line with its numbers blanked, so repeats of one message count as one kind.
+fn console_kind(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_number = false;
+    for c in line.chars() {
+        if c.is_ascii_digit() {
+            if !in_number {
+                out.push('#');
+            }
+            in_number = true;
+        } else {
+            in_number = false;
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        let cut: String = line.chars().take(max).collect();
+        format!("{cut}…")
+    }
+}
+
+fn eval_console(rule: &Rule, log: &LogData, windows: &[(u64, u64)]) -> RuleResult {
+    let fields: Vec<&str> = rule
+        .field_names()
+        .into_iter()
+        .filter(|f| log.series.contains_key(*f))
+        .collect();
+    if fields.is_empty() {
+        let verdict = match rule.on_missing {
+            OnMissing::Skip => Verdict::Skip,
+            OnMissing::Fail => Verdict::Fail,
+        };
+        return finish_rule(rule, verdict, "no console text in this log".into());
+    }
+    let mut hits: Vec<ConsoleHit> = fields
+        .iter()
+        .flat_map(|f| console_hits(rule, &log.series[*f], windows))
+        .collect();
+    hits.sort_by_key(|h| h.ts);
+    // Kinds in the order they first appeared: (kind, first line, count)
+    let mut kinds: Vec<(String, String, usize)> = Vec::new();
+    for h in &hits {
+        let k = console_kind(&h.line);
+        match kinds.iter_mut().find(|(kind, _, _)| *kind == k) {
+            Some(entry) => entry.2 += 1,
+            None => kinds.push((k, h.line.clone(), 1)),
+        }
+    }
+    let count = hits.len();
+    let measured = vec![
+        ("lines".to_string(), count as f64),
+        ("kinds".to_string(), kinds.len() as f64),
+    ];
+    let ok = if rule.expr.is_some() {
+        match eval_cel_with(rule, |ctx, vars| {
+            if vars & (VAR_COUNT | VAR_VALUE) != 0 {
+                ctx.add_variable_from_value("count", count as i64);
+                ctx.add_variable_from_value("value", count as i64);
+            }
+            if vars & VAR_KINDS != 0 {
+                ctx.add_variable_from_value("kinds", kinds.len() as i64);
+            }
+        }) {
+            Ok(b) => b,
+            Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+        }
+    } else {
+        compare(
+            count as f64,
+            rule.op.unwrap_or(Op::Lte),
+            rule.value.unwrap_or(0.0),
+        )
+    };
+    if count == 0 {
+        return finish_rule_measured(
+            rule,
+            Verdict::Pass,
+            "no matching console lines".into(),
+            measured,
+        );
+    }
+    let max = rule.max_lines.unwrap_or(5).max(1);
+    let mut detail = format!(
+        "{count} console line{} ({} kind{}): ",
+        if count == 1 { "" } else { "s" },
+        kinds.len(),
+        if kinds.len() == 1 { "" } else { "s" }
+    );
+    let shown: Vec<String> = kinds
+        .iter()
+        .take(max)
+        .map(|(_, line, n)| {
+            if *n > 1 {
+                format!("{n}× {}", clip(line, 160))
+            } else {
+                clip(line, 160)
+            }
+        })
+        .collect();
+    detail.push_str(&shown.join("; "));
+    if kinds.len() > max {
+        detail.push_str(&format!("; +{} more", kinds.len() - max));
+    }
+    let verdict = if ok { Verdict::Pass } else { Verdict::Fail };
+    finish_rule_measured(rule, verdict, detail, measured)
+}
+
 fn eval_path_resistance(
     rule: &Rule,
     names: &Names,
@@ -4463,6 +4714,9 @@ fn eval_rule(
     if rule.check == CheckKind::Friction {
         return eval_friction(rule, log, &windows);
     }
+    if rule.check == CheckKind::Console {
+        return eval_console(rule, log, &windows);
+    }
     if rule.check == CheckKind::PhotonVersion {
         let sha = last_text(log, Some(rule.field.as_deref().unwrap_or(GIT_SHA_FIELD)));
         let mut r = finish_rule(
@@ -4926,7 +5180,8 @@ fn check_field_cached(
         | CheckKind::SourceGap
         | CheckKind::Wiring
         | CheckKind::Friction
-        | CheckKind::PhotonVersion => {
+        | CheckKind::PhotonVersion
+        | CheckKind::Console => {
             unreachable!("not a per-field check")
         }
     }
@@ -5072,7 +5327,8 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
         | CheckKind::SourceGap
         | CheckKind::Wiring
         | CheckKind::Friction
-        | CheckKind::PhotonVersion => {
+        | CheckKind::PhotonVersion
+        | CheckKind::Console => {
             unreachable!("not a per-field check")
         }
     }
@@ -5102,7 +5358,8 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::SourceGap
         | CheckKind::Wiring
         | CheckKind::Friction
-        | CheckKind::PhotonVersion => "",
+        | CheckKind::PhotonVersion
+        | CheckKind::Console => "",
     }
 }
 
@@ -5464,6 +5721,10 @@ mod tests {
             settle_ms: None,
             min_level_ms: None,
             min_volts: None,
+            patterns: Vec::new(),
+            ignore: Vec::new(),
+            max_lines: None,
+            console: None,
         };
         let out =
             eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
@@ -5501,6 +5762,10 @@ mod tests {
             settle_ms: None,
             min_level_ms: None,
             min_volts: None,
+            patterns: Vec::new(),
+            ignore: Vec::new(),
+            max_lines: None,
+            console: None,
         };
         let series = Series::Number(vec![(0, 11.0), (10, 8.0)]);
         let out = check_samples(&rule, "/SystemStats/BatteryVoltage", &series).unwrap();
@@ -5561,6 +5826,110 @@ mod tests {
         let fit = friction_fit(&vel, &cur, &volt, &[], &friction_params()).unwrap();
         assert!(fit.ripple_a > 0.8 && fit.ripple_a <= 1.0, "{fit:?}");
         assert!((fit.i_static_a - 1.2).abs() < 0.1, "{fit:?}");
+    }
+
+    fn console_ruleset(extra: &str) -> Ruleset {
+        let yaml = format!(
+            "name: t\nrules:\n  - id: console\n    title: Console errors\n    check: console\n{extra}"
+        );
+        let mut rs: Ruleset = serde_yaml::from_str(&yaml).unwrap();
+        rs.compile_rules().unwrap();
+        rs
+    }
+
+    fn console_log(lines: &[(u64, &str)]) -> LogData {
+        let mut series = BTreeMap::new();
+        series.insert(
+            "/RealOutputs/Console".to_string(),
+            Series::Text(lines.iter().map(|(t, s)| (*t, s.to_string())).collect()),
+        );
+        LogData {
+            leftover: 0,
+            series,
+        }
+    }
+
+    #[test]
+    fn console_counts_errors_not_warnings() {
+        let rs = console_ruleset("    ignore: [photonvision]\n");
+        let rule = &rs.rules[0];
+        assert_eq!(rule.field_names(), CONSOLE_FIELDS.to_vec());
+        let log = console_log(&[
+            (1, "Warning at Tracer: Loop time of 0.02s overrun"),
+            (
+                2,
+                "Error at frc.robot.RobotContainer.periodic(RobotContainer.java:109): CAN: Message not found\n  frc.robot.Robot.robotPeriodic(Robot.java:80)",
+            ),
+            (3, "Error at frc.robot.RobotContainer.periodic(RobotContainer.java:109): CAN: Message not found"),
+            (4, "Error at org.photonvision.PhotonCamera.verifyVersion: Could not find any PhotonVision coprocessors"),
+            (5, "org.json.simple.parser.ParseException: Unexpected token RIGHT BRACE(}) at position 3032."),
+        ]);
+        let r = eval_console(rule, &log, &[]);
+        assert_eq!(r.verdict, Verdict::Fail, "{}", r.detail);
+        assert!(
+            r.detail
+                .starts_with("3 console lines (2 kinds): 2× Error at frc.robot"),
+            "{}",
+            r.detail
+        );
+        assert!(r.detail.contains("ParseException"), "{}", r.detail);
+        assert!(r.measured.contains(&("lines".to_string(), 3.0)));
+        assert!(r.measured.contains(&("kinds".to_string(), 2.0)));
+        // Only inside the window
+        let r = eval_console(rule, &log, &[(4, 4)]);
+        assert_eq!(r.verdict, Verdict::Pass, "{}", r.detail);
+    }
+
+    #[test]
+    fn console_patterns_regex_and_thresholds() {
+        let rs = console_ruleset(
+            "    patterns: [\"/brown ?out/\"]\n    expr: \"count <= 1 && kinds <= 1\"\n",
+        );
+        let rule = &rs.rules[0];
+        let one = console_log(&[(1, "BROWNOUT detected"), (2, "Exception in thread main")]);
+        assert_eq!(eval_console(rule, &one, &[]).verdict, Verdict::Pass);
+        let two = console_log(&[(1, "brown out 1"), (2, "Brownout 2")]);
+        let r = eval_console(rule, &two, &[]);
+        assert_eq!(r.verdict, Verdict::Fail, "{}", r.detail);
+        let rs = console_ruleset("    op: lte\n    value: 2\n");
+        let three = console_log(&[(1, "Traceback"), (2, "Traceback"), (3, "Traceback")]);
+        assert_eq!(
+            eval_console(&rs.rules[0], &three, &[]).verdict,
+            Verdict::Fail
+        );
+    }
+
+    #[test]
+    fn console_missing_text_follows_on_missing() {
+        let rs = console_ruleset("    on_missing: skip\n");
+        let empty = LogData {
+            leftover: 0,
+            series: BTreeMap::new(),
+        };
+        assert_eq!(
+            eval_console(&rs.rules[0], &empty, &[]).verdict,
+            Verdict::Skip
+        );
+        let rs = console_ruleset("");
+        assert_eq!(
+            eval_console(&rs.rules[0], &empty, &[]).verdict,
+            Verdict::Fail
+        );
+    }
+
+    #[test]
+    fn console_bad_regex_rejects_the_rules_file() {
+        let yaml = "name: t\nrules:\n  - id: c\n    title: C\n    check: console\n    patterns: [\"/(/\"]\n";
+        let mut rs: Ruleset = serde_yaml::from_str(yaml).unwrap();
+        assert!(rs.compile_rules().is_err());
+    }
+
+    #[test]
+    fn console_kind_blanks_numbers() {
+        assert_eq!(
+            console_kind("Error at X.java:109): CAN  fault 12.5"),
+            "Error at X.java:#): CAN fault #.#"
+        );
     }
 
     #[test]

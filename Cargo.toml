@@ -12,6 +12,7 @@ eframe = { version = "0.31", features = ["wgpu"] }
 # Direct3D 12 backend for wgpu on Windows (eframe only brings Vulkan there).
 wgpu = { version = "24", default-features = false, features = ["dx12"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+regex = "1"
 rfd = "0.15"
 rmpv = "1"
 russh = "0.54"
