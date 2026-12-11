@@ -4,6 +4,7 @@
 pub mod backtest;
 pub mod checklist;
 pub mod dpi_drag;
+pub mod ds_log;
 pub mod icon;
 pub mod matchsim;
 pub mod migrate;

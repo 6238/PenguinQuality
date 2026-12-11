@@ -3187,7 +3187,6 @@ dependencies = [
  "eframe",
  "futures-util",
  "raw-window-handle",
- "regex",
  "rfd",
  "rmpv",
  "russh",
