@@ -1,7 +1,7 @@
 //! Penguin Quality — pit-crew UI. CLI `sync`, `rebuild`, `backtest`, `publish`, and `report` work directly.
 
 use penguin_quality::report::{self, Result};
-use penguin_quality::{backtest, migrate, nt, settings, shortcut, sync, timeline, ui};
+use penguin_quality::{backtest, migrate, nt, phoenix, settings, shortcut, sync, timeline, ui};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -32,6 +32,13 @@ fn main() -> ExitCode {
             }
         },
         Some("install") | Some("shortcut") => match shortcut::run_cli(&args[1..]) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::from(2)
+            }
+        },
+        Some("names") => match phoenix::run_cli(&args[1..]) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("error: {err}");

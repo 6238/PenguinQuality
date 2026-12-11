@@ -60,9 +60,46 @@ pub struct Names {
     devices: Vec<Device>,
     /// CAN layout from the Names File `buses:` section, for the Wiring Map.
     pub wiring: Option<wiring::Layout>,
+    /// Bus names from the `buses:` section, in file order.
+    bus_names: Vec<String>,
+}
+
+/// One `devices:` entry, as the Phoenix import sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedDevice {
+    pub name: String,
+    pub can: Option<u32>,
+    pub bus: Option<String>,
+    /// `type:`, or None when the file leaves it out (TalonFX by default).
+    pub kind: Option<wiring::DeviceType>,
 }
 
 impl Names {
+    /// Every `devices:` entry, in file order.
+    pub fn named_devices(&self) -> Vec<NamedDevice> {
+        self.devices
+            .iter()
+            .map(|d| NamedDevice {
+                name: d.name.clone(),
+                can: d.can,
+                bus: d.bus.clone(),
+                kind: d.kind,
+            })
+            .collect()
+    }
+
+    /// Every bus the file names, from `buses:` and from devices' `bus:`, first seen first.
+    pub fn known_buses(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let from_devices = self.devices.iter().filter_map(|d| d.bus.clone());
+        for bus in self.bus_names.iter().cloned().chain(from_devices) {
+            if !out.iter().any(|b| b.eq_ignore_ascii_case(&bus)) {
+                out.push(bus);
+            }
+        }
+        out
+    }
+
     fn field(&self, key: &str) -> String {
         self.by_field
             .get(key)
@@ -131,22 +168,34 @@ struct Device {
     group: Option<String>,
 }
 
-pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
+/// Where the Names File for this Rules File lives: the Rules File's `names:`, else
+/// `names.yaml` beside it. The file may not exist yet.
+pub fn names_path(rules_path: &Path, ruleset: &Ruleset) -> PathBuf {
     let dir = rules_path.parent().unwrap_or(Path::new("."));
-    let path = match &ruleset.names {
+    match &ruleset.names {
         Some(rel) => dir.join(rel),
-        None => {
-            let implicit = dir.join("names.yaml");
-            if implicit.is_file() {
-                implicit
-            } else {
-                return Ok(Names::default());
-            }
-        }
-    };
+        None => dir.join("names.yaml"),
+    }
+}
+
+/// Parse Names File text the way Reports do, so an edit can be checked before it's saved.
+pub fn parse_names(text: &str) -> Result<Names> {
+    let file: NamesFile = serde_yaml::from_str(text)?;
+    names_from_file(file)
+}
+
+pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
+    let path = names_path(rules_path, ruleset);
+    if ruleset.names.is_none() && !path.is_file() {
+        return Ok(Names::default());
+    }
     let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let file: NamesFile =
         serde_yaml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    names_from_file(file).map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
+fn names_from_file(file: NamesFile) -> Result<Names> {
     let mut names = Names::default();
     let specs: Vec<wiring::DeviceSpec<'_>> = file
         .devices
@@ -161,8 +210,8 @@ pub fn load_names(rules_path: &Path, ruleset: &Ruleset) -> Result<Names> {
             fields: &d.fields,
         })
         .collect();
-    names.wiring = wiring::Layout::build(&file.buses, &specs)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    names.wiring = wiring::Layout::build(&file.buses, &specs)?;
+    names.bus_names = file.buses.iter().map(|b| b.name.clone()).collect();
     for device in file.devices {
         for field in &device.fields {
             names.by_field.insert(field.clone(), device.name.clone());
@@ -2315,12 +2364,18 @@ fn photon_version_verdict(
     if bad.is_empty() {
         return (
             Verdict::Pass,
-            format!("coprocessor PhotonVision {} matches robot PhotonLib {lib}", pv.join(", ")),
+            format!(
+                "coprocessor PhotonVision {} matches robot PhotonLib {lib}",
+                pv.join(", ")
+            ),
         );
     }
     let mut detail = format!(
         "coprocessor runs PhotonVision {}, robot code uses PhotonLib {lib}",
-        bad.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+        bad.iter()
+            .map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     if bad.iter().any(|v| version_year(v) != version_year(&lib)) {
         detail.push_str(" (different seasons; they won't work together)");
