@@ -9,6 +9,7 @@ pub mod icon;
 pub mod matchsim;
 pub mod migrate;
 pub mod nt;
+pub mod owlet;
 pub mod phoenix;
 pub mod photon_log;
 pub mod report;

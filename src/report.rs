@@ -3,12 +3,10 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -3645,16 +3643,13 @@ fn load_hoots_cached<'a>(
 ) -> std::result::Result<&'a [LoadedHoot], String> {
     if cache.hoots.is_none() {
         let loaded = (|| -> std::result::Result<Vec<LoadedHoot>, String> {
-            let owlet = find_owlet().ok_or_else(|| {
-                "owlet not found (PATH or %LOCALAPPDATA%\\PenguinQuality\\owlet.exe)".to_string()
-            })?;
             let hoots = sibling_hoots(wpilog);
             if hoots.is_empty() {
                 return Err("no .hoot files in match folder".into());
             }
             let mut out = Vec::new();
             for hoot in &hoots {
-                let converted = convert_hoot(&owlet, &hoot.path)
+                let converted = crate::owlet::convert(&hoot.path)
                     .map_err(|err| format!("converting {}: {err}", hoot.file_name))?;
                 let log = read_wpilog_with(&converted, is_hoot_power_key)
                     .map_err(|err| format!("reading converted {}: {err}", hoot.file_name))?;
@@ -4019,7 +4014,7 @@ fn eval_path_resistance(
     if !cache.path_res.contains_key(&key) {
         let hoots = match load_hoots_cached(wpilog, cache) {
             Ok(h) => h,
-            Err(msg) => return finish_rule(rule, Verdict::Skip, msg),
+            Err(msg) => return finish_rule(rule, Verdict::Fail, msg),
         };
         let multi_bus = hoots.len() > 1;
         let mut measured: Vec<PathResEntry> = Vec::new();
@@ -4185,12 +4180,9 @@ fn load_hoot_scans<'a>(
             if hoots.is_empty() {
                 return Ok(Vec::new());
             }
-            let owlet = find_owlet().ok_or_else(|| {
-                "owlet not found (PATH or %LOCALAPPDATA%\\PenguinQuality\\owlet.exe)".to_string()
-            })?;
             let mut out = Vec::new();
             for hoot in &hoots {
-                let converted = convert_hoot(&owlet, &hoot.path)
+                let converted = crate::owlet::convert(&hoot.path)
                     .map_err(|err| format!("converting {}: {err}", hoot.file_name))?;
                 let bytes = fs::read(&converted)
                     .map_err(|err| format!("reading converted {}: {err}", hoot.file_name))?;
@@ -4218,13 +4210,14 @@ fn eval_wiring(
     let Some(layout) = &names.wiring else {
         return finish_rule(
             rule,
-            Verdict::Skip,
+            Verdict::Fail,
             "no buses: in the Names File, so there is no Wiring Map".into(),
         );
     };
     let scans = match load_hoot_scans(wpilog, cache) {
+        Ok([]) => return finish_rule(rule,Verdict::Fail,"No hoot log for the Wiring Map".into()),
         Ok(s) => s,
-        Err(msg) => return finish_rule(rule, Verdict::Skip, msg),
+        Err(msg) => return finish_rule(rule, Verdict::Fail, msg),
     };
     let hoots: Vec<wiring::PlacedHoot<'_>> = scans
         .iter()
@@ -4290,7 +4283,7 @@ fn eval_wiring(
             }
         }) {
             Ok(b) => b,
-            Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
+            Err(err) => return finish_rule(rule, Verdict::Fail, err.to_string()),
         }
     } else {
         diagnosis.is_clean()
@@ -4402,79 +4395,6 @@ fn estimate_resistance(
     }
     rs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     Some((rs[rs.len() / 2], rs.len()))
-}
-
-fn find_owlet() -> Option<PathBuf> {
-    if let Ok(p) = env::var("PENGUIN_QUALITY_OWLET") {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Ok(path) = env::var("PATH") {
-        for dir in env::split_paths(&path) {
-            let candidate = dir.join("owlet.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            let candidate = dir.join("owlet");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(base) = env::var_os("LOCALAPPDATA") {
-        let candidate = PathBuf::from(base).join("PenguinQuality").join("owlet.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let local = PathBuf::from("owlet.exe");
-    if local.is_file() {
-        return Some(local);
-    }
-    None
-}
-
-fn convert_hoot(owlet: &Path, hoot: &Path) -> Result<PathBuf> {
-    let cache = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("PenguinQuality")
-        .join("hoot-cache");
-    fs::create_dir_all(&cache)?;
-    let stamp = hoot
-        .metadata()
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let stem = hoot.file_stem().and_then(|s| s.to_str()).unwrap_or("hoot");
-    let out = cache.join(format!("{stem}-{stamp}.wpilog"));
-    if out.is_file() {
-        return Ok(out);
-    }
-    eprintln!(
-        "converting {}...",
-        hoot.file_name().unwrap_or_default().to_string_lossy()
-    );
-    let status = Command::new(owlet)
-        .arg(hoot)
-        .arg(&out)
-        .args(["-f", "wpilog", "--unlicensed", "--enable-only", "2"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("running owlet: {e}"))?;
-    if !status.success() && !out.is_file() {
-        return Err(format!("owlet failed on {}", hoot.display()).into());
-    }
-    if !out.is_file() {
-        return Err(format!("owlet produced no output for {}", hoot.display()).into());
-    }
-    Ok(out)
 }
 
 thread_local! {
