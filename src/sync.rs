@@ -50,6 +50,10 @@ pub struct LiveStatus {
     pub prematch_note: Option<String>,
     /// A Match is running or just ended and its Postmatch isn't written yet.
     pub match_pending: bool,
+    /// FMS was attached at the last robot read.
+    pub fms_attached: bool,
+    pub update_requested: bool,
+    pub update_paused: bool,
     /// Why the last Match produced no Postmatch Report, if it didn't.
     pub postmatch_note: Option<String>,
     pub cloud: CloudStatus,
@@ -108,6 +112,9 @@ impl Default for LiveStatus {
             report_seq: 0,
             prematch_note: None,
             match_pending: false,
+            fms_attached: false,
+            update_requested: false,
+            update_paused: false,
             postmatch_note: None,
             cloud: CloudStatus::default(),
             backup_now: false,
@@ -134,6 +141,18 @@ pub fn run_watch_with_status(status: Arc<Mutex<LiveStatus>>) -> Result<()> {
     let cfg = parse_args(&[])?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(watch(&cfg, Some(status)))
+}
+
+// Only acknowledge a restart between copies, after polling the robot. The UI
+// rechecks the holds and releases this pause if the swap fails or input resumes.
+async fn pause_for_update(status: Option<&Arc<Mutex<LiveStatus>>>) {
+    let Some(status) = status else { return };
+    while status.lock().is_ok_and(|mut st| {
+        st.update_paused = st.update_requested;
+        st.update_paused
+    }) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 fn update_status(status: Option<&Arc<Mutex<LiveStatus>>>, f: impl FnOnce(&mut LiveStatus)) {
@@ -611,6 +630,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
     let mut cloud_offline = false;
     let mut last_cloud = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     let mut clock_synced_at: Option<tokio::time::Instant> = None;
+    let mut utility_unconfirmed = false;
     loop {
         // Settings may have changed (Library, Drive folder, robot address, DS folder).
         let fresh = base.refreshed();
@@ -651,6 +671,9 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                 st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
+            if !utility_unconfirmed {
+                pause_for_update(status.as_ref()).await;
+            }
             tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
             continue;
         }
@@ -683,6 +706,15 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
         let mut ended_utility: Option<String> = None;
         if rio_up {
             let state = nt::read_robot_state(&cfg.robot, &utility_field).await;
+            // An event today: the app won't update itself until tomorrow (ADR 0007).
+            if state.fms == FmsState::Attached || state.event_name.is_some() {
+                crate::update::note_event_day();
+            }
+            update_status(status.as_ref(), |st| {
+                if state.fms != FmsState::Unknown {
+                    st.fms_attached = state.fms == FmsState::Attached;
+                }
+            });
             match state.fms {
                 FmsState::Attached => {
                     if !blocked {
@@ -715,6 +747,16 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                 }
             }
 
+            if state.utility_known {
+                utility_unconfirmed = state.utility_mode.is_some();
+            }
+            if state.fms == FmsState::Clear
+                && !utility_unconfirmed
+                && !immediate_sync
+                && active_utility.is_none()
+            {
+                pause_for_update(status.as_ref()).await;
+            }
             match (&active_utility, state.utility_mode) {
                 (None, Some(mode)) => {
                     println!("Utility Mode '{mode}' active — waiting for it to finish");

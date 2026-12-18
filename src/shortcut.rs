@@ -104,6 +104,12 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
             .map(|lnk| ("PQ Match Simulator".to_string(), lnk)),
         );
     }
+    reopen_all(&bin, &reopen);
+    Ok(made)
+}
+
+/// Start each exe that `copy_exe` closed again.
+pub(crate) fn reopen_all(bin: &Path, reopen: &[PathBuf]) {
     for exe in reopen {
         // Start-Process, not Command::spawn: a spawned child inherits this process's handles
         // and would hold a piped stdout open until it exits.
@@ -123,12 +129,11 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
             eprintln!("couldn't reopen {}", exe.display());
         }
     }
-    Ok(made)
 }
 
 /// Copy `src` into `bin`. If the installed copy is running, close it first (Windows locks a
-/// running exe) and add it to `reopen`.
-fn copy_exe(src: &Path, bin: &Path, reopen: &mut Vec<PathBuf>) -> Result<PathBuf> {
+/// running exe) and add it to `reopen`. The updater uses this for the Match Simulator.
+pub(crate) fn copy_exe(src: &Path, bin: &Path, reopen: &mut Vec<PathBuf>) -> Result<PathBuf> {
     let name = src.file_name().ok_or("exe has no name")?;
     let dest = bin.join(name);
     if same_file(src, &dest) {

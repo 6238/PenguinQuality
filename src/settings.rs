@@ -35,6 +35,9 @@ pub struct Settings {
     /// Driver Station log folder. `None` = the FRC Driver Station default.
     #[serde(default)]
     pub ds_directory: Option<PathBuf>,
+    /// Take pre-release builds too (the beta channel). Off for the team.
+    #[serde(default)]
+    pub update_beta: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

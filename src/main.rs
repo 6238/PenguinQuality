@@ -1,7 +1,9 @@
 //! Penguin Quality — pit-crew UI. CLI `sync`, `rebuild`, `backtest`, `publish`, and `report` work directly.
 
 use penguin_quality::report::{self, Result};
-use penguin_quality::{backtest, migrate, nt, phoenix, settings, shortcut, sync, timeline, ui};
+use penguin_quality::{
+    backtest, migrate, nt, phoenix, settings, shortcut, sync, timeline, ui, update,
+};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -59,6 +61,10 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("--version") | Some("-V") => {
+            println!("penguin-quality {}", update::VERSION);
+            ExitCode::SUCCESS
+        }
         Some("report") | Some("--help") | Some("-h") => match run_report(&args) {
             Ok(code) => code,
             Err(err) => {
@@ -73,13 +79,16 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        None => match ui::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::from(2)
+        None => {
+            match ui::run() {
+                // The app may have closed itself to restart into an update.
+                Ok(()) => update::after_ui(),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
             }
-        },
+        }
         Some(_) => match run_report(&args) {
             Ok(code) => code,
             Err(err) => {
