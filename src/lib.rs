@@ -2,6 +2,7 @@
 //! Match Simulator (`pq-matchsim`).
 
 pub mod backtest;
+pub mod can_ids;
 pub mod checklist;
 pub mod dpi_drag;
 pub mod ds_log;

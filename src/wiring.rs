@@ -1108,13 +1108,6 @@ pub struct HootScan {
     pub buses: BTreeSet<String>,
 }
 
-impl Track {
-    /// False when the log declared the device's signals but recorded no samples.
-    pub fn has_samples(&self) -> bool {
-        self.first_us != 0 || self.last_us != 0
-    }
-}
-
 /// `TalonFX-55` -> (TalonFX, 55).
 pub fn parse_device_key(key: &str) -> Option<(DeviceType, u32)> {
     let (kind, id) = key.rsplit_once('-')?;
@@ -2121,6 +2114,24 @@ mod tests {
         p.extend(ty.as_bytes());
         p.extend(0u32.to_le_bytes());
         record(0, 0, &p)
+    }
+
+    #[test]
+    fn systemcore_scan_keeps_identical_ids_separate() {
+        let mut bytes = b"WPILOG".to_vec();
+        bytes.extend(0x0100u16.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        for id in [1, 2] {
+            bytes.extend(start(
+                id,
+                &format!("Phoenix6/can_s{}/TalonFX-55/Position", id - 1),
+                "double",
+            ));
+            bytes.extend(record(id, id as u64 * 1000, &1.0f64.to_le_bytes()));
+        }
+        let scan = scan_hoot(&bytes, "combined.hoot", "all networks").unwrap();
+        assert_eq!(scan.tracks["can_s0/TalonFX-55"].first_us, 1000);
+        assert_eq!(scan.tracks["can_s1/TalonFX-55"].first_us, 2000);
     }
 
     /// 50 Hz samples for `TalonFX-1`, with a 2 s hole and a reset at 30 s.

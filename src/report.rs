@@ -774,6 +774,7 @@ enum CheckKind {
     Reboot,
     SourceGap,
     Wiring,
+    CanIds,
     Friction,
     /// The coprocessor's PhotonVision version against the robot code's PhotonLib.
     PhotonVersion,
@@ -1617,10 +1618,12 @@ impl SavedReport {
 }
 
 pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Report> {
-    let needs_timeline = ruleset
-        .rules
-        .iter()
-        .any(|r| matches!(r.check, CheckKind::Reboot | CheckKind::SourceGap));
+    let needs_timeline = ruleset.rules.iter().any(|r| {
+        matches!(
+            r.check,
+            CheckKind::Reboot | CheckKind::SourceGap | CheckKind::CanIds
+        )
+    });
     let tl = if needs_timeline {
         path.parent().map(timeline::scan_dir_readonly)
     } else {
@@ -1637,7 +1640,20 @@ pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Rep
         }),
         _ => None,
     };
-    evaluate_log_filtered(path, ruleset, names, None, None, tl_ctx.as_ref())
+    let mut report = evaluate_log_filtered(path, ruleset, names, None, None, tl_ctx.as_ref())?;
+    if let Some(ctx) = tl_ctx.filter(|_| ruleset.rules.iter().any(|r| r.check == CheckKind::CanIds))
+    {
+        ds_errors_from_logs(
+            &mut report,
+            &[(path.to_owned(), 0, 0)],
+            ctx.timeline,
+            ruleset,
+            names,
+            ctx.start,
+            Some(ctx.end),
+        );
+    }
+    Ok(report)
 }
 
 fn evaluate_log_filtered(
@@ -2262,7 +2278,15 @@ pub(crate) fn evaluate_match_pieces(
         .map(|w| (w[0].1, w[1].0.max(w[0].1)))
         .collect();
     explain_from_photon(&mut report, found, ruleset, unix_start, unix_end);
-    ds_errors_from_logs(&mut report, found, timeline, ruleset, unix_start, unix_end);
+    ds_errors_from_logs(
+        &mut report,
+        &found.pieces,
+        timeline,
+        ruleset,
+        names,
+        unix_start,
+        unix_end,
+    );
     for r in &mut report.results {
         let is_reboot = ruleset
             .rules
@@ -2347,29 +2371,31 @@ fn explain_from_photon(
     }
 }
 
-/// Fill `ds_errors` Rules from the Driver Station logs that cover the Match.
+/// Share the same time-filtered Driver Station entries between both checks.
 fn ds_errors_from_logs(
     report: &mut Report,
-    found: &FoundMatch,
+    pieces: &[(PathBuf, u64, u64)],
     timeline: &Timeline,
     ruleset: &Ruleset,
+    names: &Names,
     unix_start: i64,
     unix_end: Option<i64>,
 ) {
     let rules: Vec<&Rule> = ruleset
         .rules
         .iter()
-        .filter(|r| r.check == CheckKind::DsErrors)
+        .filter(|r| matches!(r.check, CheckKind::DsErrors | CheckKind::CanIds))
         .collect();
     let wanted = |id: &str| rules.iter().copied().find(|r| r.id == id);
     if !report.results.iter().any(|r| wanted(&r.rule_id).is_some()) {
         return;
     }
-    let Some(day) = found.pieces.first().and_then(|(p, _, _)| p.parent()) else {
+    let Some(day) = pieces.first().and_then(|(p, _, _)| p.parent()) else {
         return;
     };
     let mut entries: Vec<(f64, crate::ds_log::DsError)> = Vec::new();
     let mut seen: HashSet<(u64, u32, i32, bool)> = HashSet::new();
+    let mut read_error = None;
     let mut read_any = false;
     if let Some(end) = unix_end {
         for f in timeline.files.iter().filter(|f| f.kind == "ds") {
@@ -2377,8 +2403,12 @@ fn ds_errors_from_logs(
                 continue;
             }
             let path = day.join(&f.name);
-            let Ok(log) = crate::ds_log::read(&path) else {
-                continue;
+            let log = match crate::ds_log::read(&path) {
+                Ok(log) => log,
+                Err(e) => {
+                    read_error = Some(e.to_string());
+                    continue;
+                }
             };
             read_any = true;
             // Driver Station log time runs across files: the file opened at its base time,
@@ -2405,12 +2435,24 @@ fn ds_errors_from_logs(
         let Some(rule) = wanted(&r.rule_id) else {
             continue;
         };
-        *r = if read_any {
+        *r = if let Some(error) = &read_error {
+            finish_rule(rule, Verdict::Fail, error.clone())
+        } else if rule.check == CheckKind::CanIds {
+            let mut files = Vec::new();
+            for (path, _, _) in pieces {
+                for hoot in recording_hoots(path) {
+                    if !files.iter().any(|f: &HootFile| f.path == hoot.path) {
+                        files.push(hoot);
+                    }
+                }
+            }
+            eval_can_ids(rule, names, &files, &entries, read_any)
+        } else if read_any {
             eval_ds_errors(rule, &entries)
         } else {
             finish_rule(
                 rule,
-                Verdict::Skip,
+                Verdict::Fail,
                 "no Driver Station log for this Match (source_gap reports a missing log)".into(),
             )
         };
@@ -2636,14 +2678,14 @@ fn photon_version_verdict(
     }
     if pv.is_empty() {
         return (
-            Verdict::Skip,
+            Verdict::Fail,
             "no PhotonVision log for this Match, so the coprocessor's version is unknown".into(),
         );
     }
     let lib = match photonlib {
         Some(Ok(v)) => v,
-        Some(Err(why)) => return (Verdict::Skip, why),
-        None => return (Verdict::Skip, "robot log not read".into()),
+        Some(Err(why)) => return (Verdict::Fail, why),
+        None => return (Verdict::Fail, "robot log not read".into()),
     };
     let bad: Vec<&String> = pv
         .iter()
@@ -4198,6 +4240,139 @@ fn load_hoot_scans<'a>(
     }
 }
 
+// A Day can contain many runs. Pair each robot boot with the nearest recording
+// on each network, keeping both the rio and CANivore from the same Match.
+fn recording_hoots(path: &Path) -> Vec<HootFile> {
+    let mut files = sibling_hoots(path);
+    if let Some(start) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(timeline::parse_stamp)
+    {
+        files.sort_by_key(|f| {
+            (
+                f.bus.clone(),
+                timeline::parse_stamp(&f.file_name).map_or(u64::MAX, |t| t.abs_diff(start)),
+            )
+        });
+        files.dedup_by(|a, b| a.bus == b.bus);
+    }
+    files
+}
+
+fn eval_can_ids(
+    rule: &Rule,
+    names: &Names,
+    files: &[HootFile],
+    entries: &[(f64, crate::ds_log::DsError)],
+    read_ds: bool,
+) -> RuleResult {
+    let mut heard = crate::can_ids::Heard::default();
+    let mut errors = Vec::new();
+    for file in files {
+        let scan = wiring::HootScan {
+            bus: file.bus.clone(),
+            file: file.file_name.clone(),
+            ..Default::default()
+        };
+        if let Err(e) = crate::owlet::signals(&file.path).and_then(|signals| {
+            crate::can_ids::add_signals(&mut heard, &scan, &signals, names.wiring.as_ref())
+        }) {
+            errors.push(e);
+        }
+    }
+    if files.is_empty() {
+        errors.push("No hoot log for this recording".into());
+    }
+    can_result(rule, names, &heard, entries, read_ds, errors)
+}
+
+fn can_result(
+    rule: &Rule,
+    names: &Names,
+    heard: &crate::can_ids::Heard,
+    entries: &[(f64, crate::ds_log::DsError)],
+    read_ds: bool,
+    mut errors: Vec<String>,
+) -> RuleResult {
+    use crate::can_ids::{self, CanAddr, Named};
+    let known: Vec<_> = heard
+        .buses
+        .keys()
+        .map(|b| (b.clone(), wiring::BusKind::guess(b)))
+        .collect();
+    let named: Vec<_> = names
+        .devices
+        .iter()
+        .filter_map(|d| {
+            let kind = d.kind.unwrap_or_default();
+            if !kind.is_phoenix() {
+                return None;
+            }
+            let bus = d.bus.as_deref().or_else(|| {
+                names
+                    .wiring
+                    .as_ref()?
+                    .buses
+                    .iter()
+                    .find(|b| b.chain.iter().any(|device| device.name == d.name))
+                    .map(|b| b.name.as_str())
+            })?;
+            Some(Named {
+                addr: CanAddr::new(&can_ids::resolve_bus(bus, &known), kind, d.can?),
+                name: d.name.clone(),
+            })
+        })
+        .collect();
+    if !read_ds && named.is_empty() {
+        errors.push("No Driver Station log or named CAN devices to compare".into());
+    }
+    let mut duplicate = std::collections::BTreeSet::new();
+    let locations = entries.iter().filter_map(|(_, e)| {
+        let detail = e.details.to_ascii_lowercase();
+        if detail.contains("duplicate can id") || detail.contains("duplicate device id") {
+            duplicate.insert(format!(
+                "{} {}. Check for duplicate IDs in Phoenix Tuner X.",
+                e.location, e.details
+            ));
+        }
+        (matches!(e.code, -1003 | -10021)
+            || [
+                "can frame not received",
+                "could not transmit can frame",
+                "device not found",
+                "device is not present",
+                "device could not be found",
+                "could not find device",
+                "device is not connected",
+            ]
+            .iter()
+            .any(|s| detail.contains(s)))
+        .then_some(e.location.as_str())
+    });
+    let controlled = can_ids::controlled_from_locations(locations, &known);
+    errors.extend(duplicate);
+    errors.extend(
+        can_ids::compare(&controlled, heard, Some(&named))
+            .into_iter()
+            .map(|f| f.text),
+    );
+    if errors.is_empty() {
+        finish_rule(
+            rule,
+            Verdict::Pass,
+            format!(
+                "{} devices heard, {} IDs in Phoenix errors, {} named devices",
+                heard.device_count(),
+                controlled.len(),
+                named.len()
+            ),
+        )
+    } else {
+        finish_rule(rule, Verdict::Fail, errors.join("\n"))
+    }
+}
+
 fn eval_wiring(
     rule: &Rule,
     names: &Names,
@@ -4215,7 +4390,7 @@ fn eval_wiring(
         );
     };
     let scans = match load_hoot_scans(wpilog, cache) {
-        Ok([]) => return finish_rule(rule,Verdict::Fail,"No hoot log for the Wiring Map".into()),
+        Ok([]) => return finish_rule(rule, Verdict::Fail, "No hoot log for the Wiring Map".into()),
         Ok(s) => s,
         Err(msg) => return finish_rule(rule, Verdict::Fail, msg),
     };
@@ -4672,6 +4847,12 @@ fn eval_rule(
     }
     if rule.check == CheckKind::Friction {
         return eval_friction(rule, log, &windows);
+    }
+    if rule.check == CheckKind::CanIds {
+        if tl_ctx.is_some() {
+            return finish_rule(rule, Verdict::Fail, "Needs Match logs".into());
+        }
+        return eval_can_ids(rule, names, &recording_hoots(wpilog), &[], false);
     }
     if rule.check == CheckKind::DsErrors {
         return finish_rule(
@@ -5144,6 +5325,7 @@ fn check_field_cached(
         | CheckKind::Wiring
         | CheckKind::Friction
         | CheckKind::PhotonVersion
+        | CheckKind::CanIds
         | CheckKind::DsErrors => {
             unreachable!("not a per-field check")
         }
@@ -5291,6 +5473,7 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
         | CheckKind::Wiring
         | CheckKind::Friction
         | CheckKind::PhotonVersion
+        | CheckKind::CanIds
         | CheckKind::DsErrors => {
             unreachable!("not a per-field check")
         }
@@ -5322,6 +5505,7 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::Wiring
         | CheckKind::Friction
         | CheckKind::PhotonVersion
+        | CheckKind::CanIds
         | CheckKind::DsErrors => "",
     }
 }
@@ -5842,6 +6026,174 @@ mod tests {
                 evaluate_match_pieces(&found, &timeline, &ruleset, &names).unwrap();
             for r in report.results.iter().filter(|r| r.rule_id == "ds_errors") {
                 println!("{} [{start}..{end:?}] {:?} {}", f.name, r.verdict, r.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn photon_patch_mismatch_fails() {
+        let session = crate::photon_log::PvSession {
+            path: PathBuf::new(),
+            version: Some("v2026.3.1".into()),
+            uptime_s: None,
+            start: 0,
+            end: 1,
+            matches: vec![],
+            transitions: vec![],
+            events: vec![],
+        };
+        let sessions = [Arc::new(session)];
+        assert_eq!(
+            photon_version_verdict(&sessions, Some(Ok("2026.3.2".into()))).0,
+            Verdict::Fail
+        );
+        assert_eq!(
+            photon_version_verdict(&sessions, Some(Ok("2026.3.1".into()))).0,
+            Verdict::Pass
+        );
+    }
+
+    fn can_rules() -> Ruleset {
+        parse_ruleset(
+            "name: test\nrules:\n  - id: can_ids\n    title: CAN IDs\n    check: can_ids\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn can_ids_houston_without_a_wiring_layout() {
+        let names = parse_names("devices:\n  - {name: Follower, can: 55, bus: rio}\n  - {name: Roller, can: 59, bus: rio}\n").unwrap();
+        let mut heard = crate::can_ids::Heard::default();
+        let scan = wiring::HootScan {
+            bus: "rio".into(),
+            ..Default::default()
+        };
+        crate::can_ids::add_signals(
+            &mut heard,
+            &scan,
+            "TalonFX-39/Position: 1\nTalonFX-59/Position: 2",
+            None,
+        )
+        .unwrap();
+        let rule = &can_rules().rules[0];
+        let r = can_result(rule, &names, &heard, &[], false, vec![]);
+        assert_eq!(r.verdict, Verdict::Fail);
+        assert!(
+            r.detail
+                .contains("Tuner X, change TalonFX 39 on rio to ID 55"),
+            "{}",
+            r.detail
+        );
+        assert_eq!(
+            eval_can_ids(rule, &names, &[], &[], false).verdict,
+            Verdict::Fail
+        );
+        assert_eq!(
+            can_result(rule, &Names::default(), &heard, &[], false, vec![]).verdict,
+            Verdict::Fail
+        );
+        assert_eq!(
+            can_result(rule, &Names::default(), &heard, &[], true, vec![]).verdict,
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn can_ids_uses_phoenix_communication_errors_without_names() {
+        let rule = &can_rules().rules[0];
+        let mut heard = crate::can_ids::Heard::default();
+        heard
+            .add_bus("rio")
+            .insert((wiring::DeviceType::Talonfx, 39));
+        let run = |message| {
+            can_result(
+                rule,
+                &Names::default(),
+                &heard,
+                &[ds_entry(1., true, 0, message, "talon fx 55 (\"rio\")")],
+                true,
+                vec![],
+            )
+        };
+        assert_eq!(run("Firmware Too Old").verdict, Verdict::Pass);
+        assert_eq!(run("Duplicate CAN ID").verdict, Verdict::Fail);
+        let result = run("Could not transmit CAN Frame");
+        assert_eq!(result.verdict, Verdict::Fail);
+        assert!(result.detail.contains("Tuner X"));
+    }
+
+    /// PQ_CAN_SEASON=<season> [PQ_CAN_NAMES=<names.yaml>] cargo test --lib
+    /// can_ids_on_real_days -- --ignored --nocapture. For field logs without
+    /// Match spans, bound a recording by the next boot or 30 minutes.
+    #[test]
+    #[ignore]
+    fn can_ids_on_real_days() {
+        let root = PathBuf::from(std::env::var_os("PQ_CAN_SEASON").unwrap());
+        let names = std::env::var_os("PQ_CAN_NAMES")
+            .map(|p| parse_names(&fs::read_to_string(p).unwrap()).unwrap())
+            .unwrap_or_default();
+        let rule = &can_rules().rules[0];
+        for day in fs::read_dir(root).unwrap() {
+            let day = day.unwrap().path();
+            if !day.is_dir()
+                || !day
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("2026-")
+            {
+                continue;
+            }
+            let tl = Timeline::load(&day).unwrap_or_else(|| timeline::scan_dir_readonly(&day));
+            let mut entries = Vec::new();
+            let mut coverage = Vec::new();
+            for f in tl.files.iter().filter(|f| f.kind == "ds") {
+                let log = crate::ds_log::read(&day.join(&f.name)).unwrap();
+                coverage.push((f.start, f.end.unwrap_or(f.start)));
+                for e in log.errors {
+                    let t = f.start as f64 + e.ts.saturating_sub(log.base_ts) as f64 / 1e6;
+                    entries.push((t, e));
+                }
+            }
+            let mut groups: BTreeMap<i64, Vec<HootFile>> = BTreeMap::new();
+            let mut files = sibling_hoots(&day.join("day.wpilog"));
+            files.sort_by_key(|f| tl.file_start(&f.path));
+            for file in files {
+                let start = tl
+                    .file_start(&file.path)
+                    .or_else(|| timeline::parse_stamp(&file.file_name))
+                    .unwrap();
+                let key = groups
+                    .last_key_value()
+                    .filter(|(t, fs)| start - **t <= 2 && fs.iter().all(|f| f.bus != file.bus))
+                    .map_or(start, |(t, _)| *t);
+                groups.entry(key).or_default().push(file);
+            }
+            if groups.is_empty() {
+                groups.insert(0, vec![]);
+            }
+            let mut groups = groups.into_iter().peekable();
+            while let Some((start, files)) = groups.next() {
+                let end = groups
+                    .peek()
+                    .map_or(start + 1800, |(t, _)| (*t).min(start + 1800));
+                let ds = coverage
+                    .iter()
+                    .any(|(a, b)| start == 0 || (*a < end && *b >= start));
+                let errors: Vec<_> = entries
+                    .iter()
+                    .filter(|(t, _)| start == 0 || (*t >= start as f64 && *t < end as f64))
+                    .cloned()
+                    .collect();
+                let r = eval_can_ids(rule, &names, &files, &errors, ds);
+                println!(
+                    "{} {} ds={ds} hoots={} {:?} {}",
+                    day.display(),
+                    files.first().map_or("none", |f| &f.file_name),
+                    files.len(),
+                    r.verdict,
+                    r.detail.replace('\n', " | ")
+                );
             }
         }
     }

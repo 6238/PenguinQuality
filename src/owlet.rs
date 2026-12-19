@@ -191,9 +191,14 @@ pub fn parse_compliancy_output(text: &str) -> (Option<u32>, Option<u32>) {
     (owlet, hoot)
 }
 
-fn ask_compliancy(owlet: &Path, hoot: &Path) -> (Option<u32>, Option<u32>) {
+fn ask_compliancy(owlet: &Path, hoot: &Path, known_header: bool) -> (Option<u32>, Option<u32>) {
     static ASKED: OnceLock<Mutex<HashMap<PathBuf, u32>>> = OnceLock::new();
     let asked = ASKED.get_or_init(Default::default);
+    if known_header {
+        if let Some(c) = asked.lock().unwrap().get(owlet).copied() {
+            return (Some(c), None);
+        }
+    }
     let output = Command::new(owlet)
         .arg(hoot)
         .arg("--compliancy")
@@ -213,14 +218,23 @@ fn for_hoot(hoot: &Path) -> Result<Owlet, String> {
     let file = hoot.display().to_string();
     let mut owlets = candidates();
     let mut want = read_header(hoot).and_then(|h| header_compliancy(&h));
-    for o in owlets.iter_mut().filter(|o| o.compliancy.is_none()) {
-        let (oc, hc) = ask_compliancy(&o.path, hoot);
+    for o in &mut owlets {
+        if want.is_some() && o.compliancy == want {
+            return Ok(o.clone());
+        }
+        if o.compliancy.is_some() {
+            continue;
+        }
+        let (oc, hc) = ask_compliancy(&o.path, hoot, want.is_some());
         o.compliancy = oc;
         want = want.or(hc);
+        if want.is_some() && oc == want {
+            return Ok(o.clone());
+        }
     }
     if want.is_none() {
         if let Some(o) = owlets.first() {
-            want = ask_compliancy(&o.path, hoot).1;
+            want = ask_compliancy(&o.path, hoot, false).1;
         }
     }
     pick(&owlets, want, &file).cloned()
