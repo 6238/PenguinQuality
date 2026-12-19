@@ -5,6 +5,7 @@
 use super::{ago, card, secondary, App, AMBER, CARD, DIM, GREEN, ICE, LINE, MUTED, RED, TEXT};
 use crate::settings;
 use crate::sync::{self, CloudState, CloudStatus};
+use crate::update;
 use eframe::egui::{self, Align, Color32, Layout, RichText, Ui};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,6 +21,8 @@ pub(super) fn settings_view(ui: &mut Ui, app: &mut App) {
     locations_card(ui, app);
     ui.add_space(18.0);
     robot_card(ui, app);
+    ui.add_space(18.0);
+    updates_card(ui, app);
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -456,6 +459,147 @@ fn robot_card(ui: &mut Ui, app: &mut App) {
                 });
             });
         });
+    });
+}
+
+/// The version, the update state, "Check now", and the beta channel. Quiet on purpose: a failed
+/// check is one grey line here and nowhere else.
+fn updates_card(ui: &mut Ui, app: &mut App) {
+    let st = app.update.lock().map(|s| s.clone()).unwrap_or_default();
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Updates").color(TEXT).size(19.0).strong());
+            ui.add_space(10.0);
+            let (text, color) = if st.restarting {
+                ("Restarting…".to_string(), ICE)
+            } else if let Some(v) = &st.downloading {
+                (format!("Downloading {v}"), ICE)
+            } else if st.checking {
+                ("Checking…".to_string(), DIM)
+            } else if let Some(v) = &st.ready {
+                (format!("{v} ready"), ICE)
+            } else if let Some(v) = &st.available {
+                (format!("{v} available"), MUTED)
+            } else if st.last_error.is_some() {
+                ("Couldn't check".to_string(), DIM)
+            } else if st.last_check.is_some() {
+                ("Up to date".to_string(), GREEN)
+            } else {
+                (String::new(), DIM)
+            };
+            ui.label(RichText::new(text).color(color).size(14.0));
+        });
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            label_w(ui, "Version");
+            ui.label(
+                RichText::new(format!("Penguin Quality {}", update::VERSION))
+                    .color(TEXT)
+                    .size(14.0),
+            );
+        });
+        if let Some(v) = &st.ready {
+            let hold = app.update_hold(true);
+            ui.horizontal(|ui| {
+                label_w(ui, "");
+                let why = app
+                    .update_hold(false)
+                    .map(|h| h.text())
+                    .unwrap_or("Installing now");
+                ui.label(
+                    RichText::new(format!("{v} is downloaded. {why}."))
+                        .color(MUTED)
+                        .size(13.0),
+                );
+            });
+            if hold.is_none() {
+                ui.horizontal(|ui| {
+                    label_w(ui, "");
+                    if secondary(ui, "Restart to update").clicked() {
+                        app.last_input = std::time::Instant::now() - update::IDLE_BEFORE_APPLY;
+                        let ctx = ui.ctx().clone();
+                        app.maybe_apply_update(&ctx, true);
+                    }
+                });
+            }
+        }
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            label_w(ui, "");
+            let busy =
+                update::disabled() || st.checking || st.downloading.is_some() || st.restarting;
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new("Check now").color(TEXT).size(14.0))
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(8)
+                        .min_size(egui::Vec2::new(0.0, 36.0)),
+                )
+                .clicked()
+            {
+                if let Ok(mut s) = app.update.lock() {
+                    s.check_now = true;
+                    s.checking = true;
+                }
+            }
+            ui.add_space(12.0);
+            let mut beta = app.settings.update_beta;
+            if ui
+                .checkbox(
+                    &mut beta,
+                    RichText::new("Beta channel (pre-releases)")
+                        .color(MUTED)
+                        .size(14.0),
+                )
+                .changed()
+            {
+                app.settings.update_beta = beta;
+                settings::save(&app.settings);
+                if let Ok(mut s) = app.update.lock() {
+                    s.check_now = true;
+                }
+            }
+        });
+
+        let mut quiet = Vec::new();
+        if let Some(t) = st.last_check {
+            quiet.push(format!("Last checked {}", ago(unix(t))));
+        }
+        if let Some(e) = &st.last_error {
+            quiet.push(e.clone());
+        }
+        if !quiet.is_empty() {
+            ui.horizontal(|ui| {
+                label_w(ui, "");
+                ui.label(RichText::new(quiet.join(" · ")).color(DIM).size(12.5));
+            });
+        }
+        if let Some(why) = &st.blocked {
+            ui.horizontal(|ui| {
+                label_w(ui, "");
+                ui.label(RichText::new(why).color(DIM).size(12.5));
+            });
+        }
+        if let Some(note) = &st.note {
+            ui.horizontal(|ui| {
+                label_w(ui, "");
+                ui.label(RichText::new(note).color(AMBER).size(12.5));
+            });
+        }
+        if std::env::var_os(update::URL_ENV).is_some() {
+            ui.horizontal(|ui| {
+                label_w(ui, "");
+                ui.label(
+                    RichText::new(format!("Checking {}", update::releases_url()))
+                        .color(AMBER)
+                        .size(12.5),
+                );
+            });
+        }
     });
 }
 

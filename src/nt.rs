@@ -38,7 +38,13 @@ pub struct RobotNtState {
     pub utility_mode: Option<String>,
     /// What a Game Piece Utility Mode wants loaded; set while the robot waits for the crew.
     pub game_piece_prompt: Option<String>,
+    /// The FMS event name, when the Driver Station has one.
+    pub event_name: Option<String>,
+    pub utility_known: bool,
 }
+
+/// The event name the Driver Station got from FMS.
+pub const EVENT_NAME_FIELD: &str = "/FMSInfo/EventName";
 
 /// The robot asks the crew to load a Game Piece by publishing what to load here (empty = not asking).
 pub const GAME_PIECE_PROMPT_FIELD: &str = "/PenguinQuality/GamePiecePrompt";
@@ -154,6 +160,8 @@ pub async fn read_robot_state(host: &str, utility_field: &str) -> RobotNtState {
             fms: FmsState::Unknown,
             utility_mode: None,
             game_piece_prompt: None,
+            event_name: None,
+            utility_known: false,
         },
     }
 }
@@ -167,7 +175,8 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
                 "/FMSInfo/FMSControlData",
                 "/DriverStation/FMSAttached",
                 utility_field,
-                GAME_PIECE_PROMPT_FIELD
+                GAME_PIECE_PROMPT_FIELD,
+                EVENT_NAME_FIELD
             ],
             "subuid": 1,
             "options": { "periodic": 0.05 }
@@ -183,11 +192,17 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
     let mut saw_utility = false;
     let mut game_piece_prompt: Option<String> = None;
     let mut saw_prompt = false;
+    let mut event_name: Option<String> = None;
+    let mut saw_event = false;
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
     while tokio::time::Instant::now() < deadline {
         // The prompt only matters while a Utility Mode runs; don't wait for it otherwise.
-        if fms != FmsState::Unknown && saw_utility && (utility_mode.is_none() || saw_prompt) {
+        if fms != FmsState::Unknown
+            && saw_event
+            && saw_utility
+            && (utility_mode.is_none() || saw_prompt)
+        {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -225,6 +240,15 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
                                 };
                             }
                         }
+                        (Some(EVENT_NAME_FIELD), NT4_TYPE_STRING) => {
+                            saw_event = true;
+                            event_name = event_name.or_else(|| {
+                                val.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        }
                         (Some(GAME_PIECE_PROMPT_FIELD), NT4_TYPE_STRING) => {
                             saw_prompt = true;
                             game_piece_prompt = clean_utility_mode(val.as_str());
@@ -250,6 +274,8 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
         fms,
         utility_mode,
         game_piece_prompt,
+        event_name,
+        utility_known: saw_utility,
     })
 }
 

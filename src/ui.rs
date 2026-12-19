@@ -11,6 +11,7 @@ use crate::settings::{self, DeploySource, Settings};
 use crate::silence::{self, Silence};
 use crate::sync::{self, LiveStatus};
 use crate::timeline;
+use crate::update;
 use crate::wiring::Diagnosis;
 use crate::wiring_view::{self, WiringTab};
 use eframe::egui::{
@@ -194,6 +195,12 @@ struct App {
     robot_input: String,
     photon_input: String,
     settings_show_all_days: bool,
+    /// Auto-update checker (ADR 0007).
+    update: update::Shared,
+    /// Last mouse or keyboard input; an update waits until the app has been idle a while.
+    last_input: Instant,
+    opened_at: Instant,
+    staged_at_launch: bool,
 }
 
 /// Finding recent Matches reads every Day in the Library (tens of ms). That runs on a
@@ -330,6 +337,10 @@ impl App {
             robot_input,
             photon_input,
             settings_show_all_days: false,
+            staged_at_launch: update::ready_at_launch().is_some(),
+            update: update::start(),
+            last_input: Instant::now(),
+            opened_at: Instant::now(),
         };
         app.refresh();
         app
@@ -695,6 +706,63 @@ impl App {
         }
     }
 
+    /// Why a ready update can't apply now. `asked`: the crew pressed "Restart to update", so
+    /// recent input doesn't count.
+    fn update_hold(&self, asked: bool) -> Option<update::Hold> {
+        let live = &self.shown;
+        update::hold_reason(&update::Moment {
+            fms_attached: live.fms_attached,
+            match_pending: live.match_pending,
+            utility_mode: live.active_utility_mode.is_some()
+                || live.analyzing_utility_mode.is_some(),
+            syncing: live.phase.starts_with("Syncing")
+                || live.phase.starts_with("Analyzing")
+                || live.cloud.state == sync::CloudState::BackingUp,
+            event_day: update::is_event_day(),
+            idle: if asked {
+                Duration::MAX
+            } else {
+                self.last_input.elapsed()
+            },
+            at_launch: self.staged_at_launch,
+        })
+    }
+
+    /// A verified update is waiting and nothing holds it: swap it in and close, so `main`
+    /// starts the new build.
+    fn maybe_apply_update(&mut self, ctx: &egui::Context, asked: bool) {
+        let Ok(mut st) = self.update.lock() else {
+            return;
+        };
+        if st.restarting {
+            return;
+        }
+        let request = st.ready.is_some() && !st.checking && self.update_hold(asked).is_none();
+        {
+            let Ok(mut live) = self.live.lock() else {
+                return;
+            };
+            live.update_requested = request;
+            if !request || !live.update_paused {
+                return;
+            }
+        }
+        match update::swap_in() {
+            Ok(swap) => {
+                update::request_restart(swap);
+                st.restarting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                if let Ok(mut live) = self.live.lock() {
+                    live.update_requested = false;
+                }
+                st.ready = None;
+                st.last_error = Some(format!("Couldn't install the update: {e}"));
+            }
+        }
+    }
+
     fn close_opened_folder(&mut self) {
         self.settings.opened_folder = None;
         self.picked = None;
@@ -733,9 +801,15 @@ impl eframe::App for App {
         if !self.sync_started {
             self.start_sync();
         }
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
+            self.staged_at_launch = false;
+            self.last_input = Instant::now();
+        }
         if self.last_scan.elapsed() > Duration::from_millis(600) || self.live_moved() {
             self.refresh();
+            self.maybe_apply_update(ctx, false);
         }
+        update::mark_started(self.opened_at.elapsed());
         ctx.request_repaint_after(Duration::from_millis(300));
         resize_edges(ctx);
         self.sync_window_title(ctx);
@@ -924,6 +998,25 @@ fn header(ui: &mut Ui, app: &mut App) {
                     status_item(ui, Status::Dot(GREEN), "Robot connected");
                 } else {
                     status_item(ui, Status::Dot(RED), "Robot not connected");
+                }
+
+                let ready = app.update.lock().ok().and_then(|st| st.ready.clone());
+                if let Some(version) = ready {
+                    ui.add_space(14.0);
+                    let hold = app
+                        .update_hold(false)
+                        .map(|h| h.text())
+                        .unwrap_or("Installing now");
+                    let resp = ui
+                        .add(
+                            egui::Label::new(RichText::new("Update ready").color(DIM).size(13.0))
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(format!("Penguin Quality {version}. {hold}."))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        app.view = View::Settings;
+                    }
                 }
             });
         },

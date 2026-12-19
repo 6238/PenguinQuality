@@ -18,5 +18,6 @@ pub mod silence;
 pub mod sync;
 pub mod timeline;
 pub mod ui;
+pub mod update;
 pub mod wiring;
 pub mod wiring_view;
