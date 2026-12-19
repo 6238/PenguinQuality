@@ -1,6 +1,6 @@
 //! When is a Log File finished? Sync keeps re-copying a growing Log File into the Library so the
 //! Library always holds the newest bytes, but the Cloud only gets a Log File once it is finished
-//! (ADR 0007):
+//! (ADR 0008):
 //!
 //! - a newer Log File of the same series exists on the same source, or
 //! - the robot has been unreachable for [`GONE_AFTER`] (powered off, or the laptop left the
@@ -9,8 +9,7 @@
 //! A series is one source's run of files that differ only by their timestamp digits: the
 //! AdvantageKit wpilogs, the hoots of one CAN bus, the Driver Station logs, one coprocessor's
 //! PhotonVision logs. The newest file of each series on a reachable source is open; every other
-//! file is finished. The Driver Station only writes while it talks to the robot, so its newest
-//! log is open exactly while the robot is.
+//! file is finished. Sync also checks the Driver Station after losing the robot to catch late writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -31,24 +30,45 @@ pub fn photon_source(host: &str) -> String {
 
 /// The file name with its timestamp digits removed: files of one series share it.
 pub fn series_key(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_ascii_digit())
-        .flat_map(char::to_lowercase)
-        .collect()
+    // Preserve numbered bus, camera, and device identities before the date.
+    // Timestamp digits may differ between files from the same writer.
+    let date = name
+        .char_indices()
+        .find_map(|(i, c)| {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            let tail = &name[i..];
+            let valid = [(10, "%Y-%m-%d"), (8, "%Y%m%d")]
+                .iter()
+                .any(|(len, format)| {
+                    tail.get(..*len)
+                        .is_some_and(|date| chrono::NaiveDate::parse_from_str(date, format).is_ok())
+                });
+            valid.then_some(i)
+        })
+        .unwrap_or(0);
+    name[..date].to_ascii_lowercase()
+        + &name[date..]
+            .chars()
+            .filter(|c| !c.is_ascii_digit())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
 }
 
 /// The newest file of each series in one source's listing of (Library name, start time).
 pub fn newest_per_series(files: &[(String, i64)]) -> BTreeSet<String> {
-    let mut newest: BTreeMap<String, (i64, &str)> = BTreeMap::new();
+    let mut newest: BTreeMap<String, i64> = BTreeMap::new();
     for (name, start) in files {
-        let entry = newest
-            .entry(series_key(name))
-            .or_insert((*start, name.as_str()));
-        if (*start, name.as_str()) > (entry.0, entry.1) {
-            *entry = (*start, name.as_str());
-        }
+        let time = newest.entry(series_key(name)).or_insert(*start);
+        *time = (*time).max(*start);
     }
-    newest.into_values().map(|(_, n)| n.to_string()).collect()
+    // Tied timestamps do not prove which writer rotated.
+    files
+        .iter()
+        .filter(|(name, start)| newest.get(&series_key(name)) == Some(start))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// Which Library Log Files are still open, per source. Saved to disk so a restarted Sync still
@@ -57,6 +77,9 @@ pub fn newest_per_series(files: &[(String, i64)]) -> BTreeSet<String> {
 pub struct Finished {
     open: BTreeMap<String, BTreeSet<String>>,
     pending: BTreeMap<String, u64>,
+    source_down: BTreeMap<String, Instant>,
+    refresh: BTreeSet<String>,
+    cloud_dirty: BTreeSet<String>,
     /// The robot was last seen unreachable since this instant (None = reachable).
     down_since: Option<Instant>,
     path: Option<PathBuf>,
@@ -69,6 +92,9 @@ impl Finished {
         Self {
             open: BTreeMap::new(),
             pending: BTreeMap::new(),
+            source_down: BTreeMap::new(),
+            refresh: BTreeSet::new(),
+            cloud_dirty: BTreeSet::new(),
             down_since: Some(now.checked_sub(GONE_AFTER).unwrap_or(now)),
             path: None,
         }
@@ -77,15 +103,33 @@ impl Finished {
     /// Resume from `path`. The robot counts as just-lost, so the open files saved there stay
     /// held for [`GONE_AFTER`] unless the robot answers first.
     pub fn load(path: &Path, now: Instant) -> Self {
-        let (open, pending) = fs::read_to_string(path)
+        let (open, pending, refresh, cloud_dirty) = fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
         Self {
             open,
             pending,
+            source_down: BTreeMap::new(),
+            refresh,
+            cloud_dirty,
             down_since: Some(now),
             path: Some(path.to_path_buf()),
+        }
+    }
+
+    /// Observe each writer separately, so a surviving coprocessor cannot keep
+    /// the powered-off rio's last file open. These timers restart conservatively.
+    pub fn source_reachable(&mut self, source: &str, reachable: bool, now: Instant) {
+        if reachable {
+            self.source_down.remove(source);
+        } else {
+            let since = *self.source_down.entry(source.to_string()).or_insert(now);
+            if now.saturating_duration_since(since) >= GONE_AFTER {
+                if self.open.remove(source).is_some() {
+                    self.save();
+                }
+            }
         }
     }
 
@@ -115,11 +159,29 @@ impl Finished {
     /// A source was listed: its newest file of each series is open; the rest are finished. While
     /// the robot is gone nothing is open (the Driver Station folder is still listed then).
     pub fn listed(&mut self, source: &str, files: &[(String, i64)], now: Instant) {
-        let open = if self.robot_gone(now) {
+        // A missing entry alone is not evidence of rotation.
+        if files.is_empty() {
+            return;
+        }
+        let source_gone = self
+            .source_down
+            .get(source)
+            .is_some_and(|since| now.saturating_duration_since(*since) >= GONE_AFTER);
+        let gone = self.robot_gone(now) || source_gone;
+        let mut open = if gone {
             BTreeSet::new()
         } else {
             newest_per_series(files)
         };
+        if !gone {
+            if let Some(previous) = self.open.get(source) {
+                for name in previous {
+                    if !files.iter().any(|(listed, _)| listed == name) {
+                        open.insert(name.clone());
+                    }
+                }
+            }
+        }
         let changed = self
             .open
             .get(source)
@@ -148,9 +210,54 @@ impl Finished {
         }
     }
 
+    /// Hoot may change earlier bytes without growing. Require a fresh whole copy
+    /// while open and on its final rotation, including after a failed transfer/restart.
+    pub fn require_refresh(&mut self, name: &str, size: u64) {
+        self.refresh.insert(name.to_string());
+        self.require_sizes(std::iter::once((name.to_string(), size)));
+        self.save();
+    }
+
+    pub fn must_refresh(&self, name: &str) -> bool {
+        self.refresh.contains(name)
+    }
+
+    pub fn copied(&mut self, name: &str, size: u64) {
+        if self
+            .pending
+            .get(name)
+            .is_some_and(|required| size >= *required)
+        {
+            self.pending.remove(name);
+            self.refresh.remove(name);
+            if name.to_ascii_lowercase().ends_with(".hoot") {
+                self.cloud_dirty.insert(name.to_string());
+            }
+            self.save();
+        }
+    }
+
+    pub fn cloud_dirty(&self, name: &str) -> bool {
+        self.cloud_dirty.contains(name)
+    }
+
+    pub fn cloud_received(&mut self) {
+        let finished: Vec<_> = self
+            .cloud_dirty
+            .iter()
+            .filter(|n| !self.is_open(n))
+            .cloned()
+            .collect();
+        for name in finished {
+            self.cloud_dirty.remove(&name);
+        }
+        self.save();
+    }
+
     pub fn received(&mut self, complete: impl Fn(&str, u64) -> bool) {
         let before = self.pending.len();
-        self.pending.retain(|name, size| !complete(name, *size));
+        self.pending
+            .retain(|name, size| self.refresh.contains(name) || !complete(name, *size));
         if before != self.pending.len() {
             self.save();
         }
@@ -171,7 +278,9 @@ impl Finished {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(text) = serde_json::to_string(&(&self.open, &self.pending)) {
+        if let Ok(text) =
+            serde_json::to_string(&(&self.open, &self.pending, &self.refresh, &self.cloud_dirty))
+        {
             let tmp = path.with_extension("tmp");
             if fs::write(&tmp, text).is_ok() {
                 let _ = fs::rename(&tmp, path);
@@ -314,5 +423,57 @@ mod tests {
         f.received(|_, size| 42 >= size);
         assert!(!f.is_open("a.hoot"));
         let _ = fs::remove_file(path);
+    }
+    #[test]
+    fn ties_or_missing_listings_do_not_prove_rotation() {
+        let mut f = Finished::gone(Instant::now());
+        f.robot_seen();
+        f.listed(
+            RIO,
+            &files(&[("bus_1.hoot", 10), ("bus_2.hoot", 10)]),
+            Instant::now(),
+        );
+        f.listed(RIO, &[], Instant::now());
+        assert!(f.is_open("bus_1.hoot") && f.is_open("bus_2.hoot"));
+        f.listed(
+            &photon_source("cam1"),
+            &files(&[("p_1.log", 10)]),
+            Instant::now(),
+        );
+        f.listed(
+            &photon_source("cam2"),
+            &files(&[("p_2.log", 20)]),
+            Instant::now(),
+        );
+        assert!(f.is_open("p_1.log"));
+    }
+    #[test]
+    fn numbered_buses_do_not_finish_each_others_files() {
+        assert_ne!(
+            series_key("can1_2026-11-05_10-00-00.hoot"),
+            series_key("can2_2026-11-05_11-00-00.hoot")
+        );
+        assert_eq!(
+            series_key("can1_2026-11-05_10-00-00.hoot"),
+            series_key("can1_2026-11-06_11-00-00.hoot")
+        );
+    }
+
+    #[test]
+    fn a_surviving_camera_does_not_hold_rio_open() {
+        let t = Instant::now();
+        let camera = photon_source("camera1");
+        let mut f = Finished::gone(t);
+        f.robot_seen();
+        f.listed(RIO, &files(&[("rio.hoot", 1)]), t);
+        f.listed(&camera, &files(&[("photon.log", 1)]), t);
+        f.source_reachable(RIO, false, t);
+        f.source_reachable(&camera, true, t + GONE_AFTER);
+        f.source_reachable(RIO, false, t + GONE_AFTER);
+        assert!(!f.is_open("rio.hoot"));
+        assert!(f.is_open("photon.log"));
+        f.source_reachable(RIO, true, t + GONE_AFTER);
+        f.listed(RIO, &files(&[("rio.hoot", 1)]), t + GONE_AFTER);
+        assert!(f.is_open("rio.hoot"));
     }
 }

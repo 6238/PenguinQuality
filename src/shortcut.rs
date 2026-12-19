@@ -57,6 +57,14 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
     let bin = settings::install_dir();
     fs::create_dir_all(&bin)?;
 
+    // Keep the GUI from respawning Sync while its installed executable is replaced.
+    let pause = if copy {
+        Some(crate::background::pause_for_update(
+            std::time::Duration::from_secs(60),
+        )?)
+    } else {
+        None
+    };
     // Installed copies that were open get closed for the copy and reopened after it.
     let mut reopen: Vec<PathBuf> = Vec::new();
     let app_target = if copy {
@@ -104,11 +112,15 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
             .map(|lnk| ("PQ Match Simulator".to_string(), lnk)),
         );
     }
+    drop(pause);
+    if copy {
+        crate::background::install(&app_target)?;
+    }
     for exe in reopen {
         // Start-Process, not Command::spawn: a spawned child inherits this process's handles
         // and would hold a piped stdout open until it exits.
         let script = format!(
-            "Start-Process -FilePath {} -WorkingDirectory {}",
+            "Start-Process -FilePath {} -WorkingDirectory {} -WindowStyle Hidden",
             ps_quote(&exe.display().to_string()),
             ps_quote(&bin.display().to_string()),
         );
@@ -160,16 +172,17 @@ fn copy_exe(src: &Path, bin: &Path, reopen: &mut Vec<PathBuf>) -> Result<PathBuf
 }
 
 /// Close every process running `exe`: ask its window to close, then force it after 5 s.
-/// Returns whether any was running.
+/// Returns whether a window needs reopening. A headless Sync restarts separately.
 fn close_running(exe: &Path) -> bool {
     let script = format!(
         "$p = @(Get-Process | Where-Object {{ $_.Path -eq {exe} }})
          if ($p.Count -eq 0) {{ exit 0 }}
+         $hadWindow = @($p | Where-Object {{ $_.MainWindowHandle -ne 0 }}).Count -gt 0
          $p | ForEach-Object {{ [void]$_.CloseMainWindow() }}
          $p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
          $p | Where-Object {{ -not $_.HasExited }} | Stop-Process -Force
          $p | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
-         Write-Output stopped
+         if ($hadWindow) {{ Write-Output stopped }}
 ",
         exe = ps_quote(&exe.display().to_string()),
     );

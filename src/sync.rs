@@ -13,6 +13,9 @@ use russh::client::{self, Handle};
 use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
 
+use serde::{Deserialize, Serialize};
+
+use crate::finished::{self, Finished};
 use crate::nt::{self, FmsState, VerdictPayload};
 use crate::report::{self, PhotonHostSpec, SavedReport};
 use crate::settings;
@@ -34,7 +37,8 @@ const POLL_SECS: u64 = 4;
 const IDLE_SECS: u64 = 12;
 pub const DEFAULT_CLOUD: &str = r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LiveStatus {
     pub phase: String,
     pub active_utility_mode: Option<String>,
@@ -57,7 +61,7 @@ pub struct LiveStatus {
     pub backup_now: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CloudState {
     /// Not checked yet this run.
     #[default]
@@ -65,20 +69,26 @@ pub enum CloudState {
     Off,
     BackingUp,
     UpToDate,
+    /// Copied into the Drive folder, but there's no internet: Drive for Desktop holds the
+    /// uploads and sends them when it's back online.
     Offline,
     DriveMissing,
     Failed,
 }
 
 /// One Day in the Library and how much of it is still only on this computer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudDay {
     pub day: String,
     pub files: usize,
     pub waiting: usize,
+    /// Log Files still being written on the robot; they go to the Cloud once finished.
+    #[serde(default)]
+    pub open: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CloudStatus {
     pub state: CloudState,
     pub folder: Option<PathBuf>,
@@ -93,6 +103,11 @@ pub struct CloudStatus {
 impl CloudStatus {
     pub fn waiting(&self) -> usize {
         self.days.iter().map(|d| d.waiting).sum()
+    }
+
+    /// Log Files held back because they're still being written.
+    pub fn open(&self) -> usize {
+        self.days.iter().map(|d| d.open).sum()
     }
 }
 
@@ -121,16 +136,35 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         print_usage();
         return Ok(ExitCode::SUCCESS);
     }
+    let _lock = crate::background::SyncLock::acquire()?;
+    if crate::background::update_pending() {
+        return Err("Sync paused for update".into());
+    }
+    if cfg.background {
+        return crate::background::run(move |status| {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(watch(&cfg, Some(status)))
+        });
+    }
     let rt = tokio::runtime::Runtime::new()?;
     if cfg.once || cfg.cli_from || cfg.cli_photon_from {
-        rt.block_on(sync_once(&cfg, None))?;
+        let mut done = if cfg.cli_from || cfg.dry_run {
+            Finished::gone(std::time::Instant::now())
+        } else {
+            Finished::load(
+                &crate::background::open_files_path(),
+                std::time::Instant::now(),
+            )
+        };
+        rt.block_on(sync_once(&cfg, None, &mut done))?;
     } else {
         rt.block_on(watch(&cfg, None))?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn run_watch_with_status(status: Arc<Mutex<LiveStatus>>) -> Result<()> {
+pub fn run_sandbox_watch(status: Arc<Mutex<LiveStatus>>) -> Result<()> {
+    let _lock = crate::background::SyncLock::acquire()?;
     let cfg = parse_args(&[])?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(watch(&cfg, Some(status)))
@@ -231,6 +265,8 @@ struct SyncConfig {
     cli_cloud: bool,
     dry_run: bool,
     once: bool,
+    /// `--background`: the login process the app attaches to.
+    background: bool,
     help: bool,
 }
 
@@ -269,6 +305,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
         cli_cloud: false,
         dry_run: false,
         once: false,
+        background: false,
         help: false,
     };
     let mut i = 0;
@@ -277,6 +314,7 @@ fn parse_args(args: &[String]) -> Result<SyncConfig> {
             "-h" | "--help" => cfg.help = true,
             "--dry-run" => cfg.dry_run = true,
             "--once" => cfg.once = true,
+            "--background" => cfg.background = true,
             "--no-photon" => cfg.no_photon = true,
             "--robot" => {
                 i += 1;
@@ -418,7 +456,7 @@ fn resolve_photon_targets(
 fn print_usage() {
     eprintln!(
         "Penguin Quality — Sync\n\n\
-         usage: penguin-quality sync [--robot HOST] [--photon HOST]... [--no-photon] [--deploy DIR] [--from DIR] [--photon-from DIR] [--ds DIR] [--out DIR] [--cloud DIR] [--no-cloud] [--once] [--dry-run]\n\n\
+         usage: penguin-quality sync [--robot HOST] [--photon HOST]... [--no-photon] [--deploy DIR] [--from DIR] [--photon-from DIR] [--ds DIR] [--out DIR] [--cloud DIR] [--no-cloud] [--once] [--background] [--dry-run]\n\n\
          One cycle pulls rio + Driver Station + PhotonVision Log Files into Pacific-Time Day folders.\n\
          A source that does not answer is a Gap, not a wait.\n\
          Does not sync while FMS is attached (USB tether can still reach SFTP on the field).\n\
@@ -584,6 +622,10 @@ impl SyncConfig {
 
 async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Result<()> {
     let cfg = base;
+    let mut done = Finished::load(
+        &crate::background::open_files_path(),
+        std::time::Instant::now(),
+    );
     println!("Penguin Quality Sync");
     if let Some(cloud) = &cfg.cloud {
         println!("cloud → {}", cloud.display());
@@ -609,18 +651,26 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
     let mut active_utility: Option<String> = None;
     let mut last_sync = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     let mut cloud_offline = false;
-    let mut last_cloud = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
+    let mut last_cloud = tokio::time::Instant::now();
+    let mut last_ds = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     let mut clock_synced_at: Option<tokio::time::Instant> = None;
     loop {
+        if crate::background::update_pending() {
+            return Ok(());
+        }
         // Settings may have changed (Library, Drive folder, robot address, DS folder).
         let fresh = base.refreshed();
         let cfg = &fresh;
         let backup_now = status
             .as_ref()
             .and_then(|s| s.lock().ok())
-            .is_some_and(|mut st| std::mem::take(&mut st.backup_now));
+            .is_some_and(|mut st| std::mem::take(&mut st.backup_now))
+            | crate::background::take_backup_request();
         if backup_now || last_cloud.elapsed() >= Duration::from_secs(IDLE_SECS) {
-            report_cloud(push_cloud(cfg, status.as_ref()).await, &mut cloud_offline);
+            report_cloud(
+                push_cloud(cfg, status.as_ref(), &mut done).await,
+                &mut cloud_offline,
+            );
             last_cloud = tokio::time::Instant::now();
         }
         let rio_up = if cfg.from.is_some() {
@@ -628,21 +678,49 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
         } else {
             host_reachable(&cfg.robot).await || nt4_reachable(&cfg.robot).await
         };
+        let now = std::time::Instant::now();
+        done.source_reachable(finished::RIO, rio_up, now);
+        done.source_reachable(finished::DS, rio_up, now);
         let mut any_photon_up = false;
-        if !rio_up {
-            for target in &cfg.photons {
-                if host_reachable(&target.host).await {
-                    any_photon_up = true;
-                    break;
-                }
-            }
+        for target in &cfg.photons {
+            let up = host_reachable(&target.host).await;
+            done.source_reachable(
+                &finished::photon_source(&target.host),
+                up,
+                std::time::Instant::now(),
+            );
+            any_photon_up |= up;
         }
         if !rio_up && !any_photon_up {
             clock_synced_at = None;
+            // Powered off or out of reach: the Library copies of its open Log Files are as
+            // complete as they'll get, so they're finished and go to the Cloud now.
+            // Driver Station can flush after the radio drops. Collect it without
+            // contacting the robot, including on subsequent offline cycles.
+            if last_ds.elapsed() >= Duration::from_secs(IDLE_SECS)
+                || !done.robot_gone(std::time::Instant::now())
+            {
+                if let Err(err) = refresh_ds(cfg, &mut done) {
+                    println!("Driver Station copy failed ({err}) - Gap");
+                }
+                last_ds = tokio::time::Instant::now();
+            }
+            let finished_now = done.robot_missing(std::time::Instant::now());
+            if !finished_now.is_empty() {
+                println!(
+                    "robot gone {}s — {} Log File(s) finished",
+                    finished::GONE_AFTER.as_secs(),
+                    finished_now.len()
+                );
+                report_cloud(
+                    push_cloud(cfg, status.as_ref(), &mut done).await,
+                    &mut cloud_offline,
+                );
+                last_cloud = tokio::time::Instant::now();
+            }
             if seen {
                 println!("robot/coprocessor disconnected, waiting …");
                 seen = false;
-                blocked = false;
                 active_utility = None;
             }
             update_status(status.as_ref(), |st| {
@@ -651,6 +729,11 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                 st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
+            tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+            continue;
+        }
+        done.robot_seen();
+        if blocked && !rio_up {
             tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
             continue;
         }
@@ -787,7 +870,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
         }
 
         let report_before = report_key(status.as_ref());
-        let result = sync_once(&live_cfg, status.as_ref()).await;
+        let result = sync_once(&live_cfg, status.as_ref(), &mut done).await;
         // Only the app tracks Reports in LiveStatus; the CLI prints each Report itself.
         if let (Some(mode), Some(_)) = (&ended_utility, status.as_ref()) {
             let got_prematch = status
@@ -850,7 +933,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
         });
         last_sync = tokio::time::Instant::now();
         report_cloud(
-            push_cloud(&live_cfg, status.as_ref()).await,
+            push_cloud(&live_cfg, status.as_ref(), &mut done).await,
             &mut cloud_offline,
         );
         last_cloud = tokio::time::Instant::now();
@@ -887,7 +970,89 @@ async fn nt4_reachable(host: &str) -> bool {
     .is_some()
 }
 
-async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) -> Result<usize> {
+fn record_listing(cfg: &SyncConfig, done: &mut Finished, source: &str, files: &[IncomingFile]) {
+    if cfg.dry_run {
+        return;
+    }
+    done.require_sizes(files.iter().filter_map(|f| {
+        let dir = cfg.out.join(crate::timeline::pacific_day(f.start));
+        needs_copy(&dir, &f.name, f.size).map(|_| (f.name.clone(), f.size))
+    }));
+    let previous_hoots: Vec<_> = files
+        .iter()
+        .filter(|f| f.kind == FileKind::Hoot && done.is_open(&f.name))
+        .map(|f| f.name.clone())
+        .collect();
+    let listing: Vec<_> = files.iter().map(|f| (f.name.clone(), f.start)).collect();
+    done.listed(source, &listing, std::time::Instant::now());
+    for file in files.iter().filter(|f| f.kind == FileKind::Hoot) {
+        if previous_hoots.contains(&file.name) || done.is_open(&file.name) {
+            done.require_refresh(&file.name, file.size);
+        }
+    }
+}
+
+fn source_copy_dest(day_dir: &Path, file: &IncomingFile, done: &Finished) -> Option<PathBuf> {
+    if done.must_refresh(&file.name) {
+        let existing = std::iter::once(day_dir.to_path_buf())
+            .chain(crate::timeline::neighbor_days(day_dir))
+            .map(|d| d.join(&file.name))
+            .find(|p| p.is_file());
+        if let Some(path) = existing {
+            // Never replace a known longer recording with a shorter snapshot.
+            if path.metadata().is_ok_and(|m| m.len() > file.size) {
+                return None;
+            }
+            return Some(path);
+        }
+        return Some(day_dir.join(&file.name));
+    }
+    needs_copy(day_dir, &file.name, file.size)
+}
+
+fn confirm_received(out: &Path, done: &mut Finished, days: &[DayPlan]) {
+    let paths: HashMap<_, _> = days
+        .iter()
+        .flat_map(|d| {
+            d.files
+                .iter()
+                .map(move |f| (f.name.as_str(), out.join(&d.day)))
+        })
+        .collect();
+    done.received(|name, size| {
+        paths
+            .get(name)
+            .is_some_and(|dir| needs_copy(dir, name, size).is_none())
+    });
+}
+
+fn refresh_ds(cfg: &SyncConfig, done: &mut Finished) -> Result<()> {
+    if cfg.dry_run || !cfg.ds.is_dir() {
+        return Ok(());
+    }
+    let files = collect_local(&cfg.ds, LocalSourceKind::DriverStation)?;
+    record_listing(cfg, done, finished::DS, &files);
+    let days = group_days(&files);
+    for day in &days {
+        let dir = cfg.out.join(&day.day);
+        for file in &day.files {
+            if let FileSource::Local(src) = &file.source {
+                if needs_copy(&dir, &file.name, file.size).is_some() {
+                    fs::create_dir_all(&dir)?;
+                    copy_local(src, &dir, &file.name, file.size)?;
+                }
+            }
+        }
+    }
+    confirm_received(&cfg.out, done, &days);
+    Ok(())
+}
+
+async fn sync_once(
+    cfg: &SyncConfig,
+    status: Option<&Arc<Mutex<LiveStatus>>>,
+    done: &mut Finished,
+) -> Result<usize> {
     if let Err(err) = rehome_store(&cfg.out) {
         println!("rehome skipped: {err}");
     }
@@ -901,6 +1066,7 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         match collect_local(from, LocalSourceKind::Robot) {
             Ok(files) => {
                 rio_ok = true;
+                record_listing(cfg, done, finished::RIO, &files);
                 incoming.extend(files);
             }
             Err(err) => println!("rio ({}) unreadable ({err}) — Gap", from.display()),
@@ -928,6 +1094,8 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         match collect_remote_robot(&cfg.robot, &cfg.robot_logs).await {
             Ok(files) => {
                 rio_ok = true;
+                done.robot_seen();
+                record_listing(cfg, done, finished::RIO, &files);
                 incoming.extend(files);
             }
             Err(err) => println!("rio ({}) did not answer ({err}) — Gap", cfg.robot),
@@ -951,7 +1119,10 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
     // 2. Driver Station
     if cfg.ds.is_dir() {
         match collect_local(&cfg.ds, LocalSourceKind::DriverStation) {
-            Ok(files) => incoming.extend(files),
+            Ok(files) => {
+                record_listing(cfg, done, finished::DS, &files);
+                incoming.extend(files)
+            }
             Err(err) => println!(
                 "Driver Station ({}) unreadable ({err}) — Gap",
                 cfg.ds.display()
@@ -968,7 +1139,10 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
             photon_from.display()
         );
         match collect_local(photon_from, LocalSourceKind::Photon) {
-            Ok(files) => incoming.extend(files),
+            Ok(files) => {
+                record_listing(cfg, done, &finished::photon_source("local"), &files);
+                incoming.extend(files)
+            }
             Err(err) => println!(
                 "PhotonVision ({}) unreadable ({err}) — Gap",
                 photon_from.display()
@@ -979,7 +1153,11 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         for (idx, target) in cfg.photons.iter().enumerate() {
             println!("connecting to PhotonVision ({}) …", target.host);
             match collect_remote_photon(target, idx, multi).await {
-                Ok(files) => incoming.extend(files),
+                Ok(files) => {
+                    done.robot_seen();
+                    record_listing(cfg, done, &finished::photon_source(&target.host), &files);
+                    incoming.extend(files)
+                }
                 Err(err) => println!(
                     "PhotonVision ({}) did not answer ({err}) — Gap",
                     target.host
@@ -1012,17 +1190,19 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         for file in &day.files {
             match &file.source {
                 FileSource::Local(src) => {
-                    if needs_copy(&dest, &file.name, file.size).is_some() {
+                    if let Some(target) = source_copy_dest(&dest, file, done) {
                         if cfg.dry_run {
                             println!("    {}", file.name);
                         } else {
-                            copy_local(src, &dest, &file.name, file.size)?;
+                            fs::create_dir_all(target.parent().unwrap())?;
+                            copy_whole(src, &target)?;
+                            done.copied(&file.name, target.metadata()?.len());
                         }
                         copied += 1;
                     }
                 }
                 FileSource::RobotRemote(_) | FileSource::PhotonRemote { .. } => {
-                    if needs_copy(&dest, &file.name, file.size).is_some() {
+                    if let Some(_target) = source_copy_dest(&dest, file, done) {
                         if cfg.dry_run {
                             println!("    {}", file.name);
                             copied += 1;
@@ -1035,14 +1215,14 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
 
     if !cfg.dry_run {
         if rio_ok && cfg.from.is_none() {
-            match pull_robot_remote_files(&cfg.robot, &cfg.out, &days).await {
+            match pull_robot_remote_files(&cfg.robot, &cfg.out, &days, done).await {
                 Ok(n) => copied += n,
                 Err(err) => println!("rio download failed ({err}) — Gap"),
             }
         }
         if cfg.photon_from.is_none() && !cfg.photons.is_empty() {
             for (idx, target) in cfg.photons.iter().enumerate() {
-                match pull_photon_remote_files(target, idx, &cfg.out, &days).await {
+                match pull_photon_remote_files(target, idx, &cfg.out, &days, done).await {
                     Ok(n) => copied += n,
                     Err(err) => println!(
                         "PhotonVision ({}) download failed ({err}) — Gap",
@@ -1054,6 +1234,7 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
     }
 
     if !cfg.dry_run {
+        confirm_received(&cfg.out, done, &days);
         // Resolve Deploy Directory AFTER caching from the robot so the very first Sync uses it.
         let active_deploy =
             settings::resolve_deploy_dir(cfg.cli_deploy.as_deref()).or_else(|| cfg.deploy.clone());
@@ -1127,14 +1308,16 @@ async fn sync_once(cfg: &SyncConfig, status: Option<&Arc<Mutex<LiveStatus>>>) ->
         );
     }
     if cfg.once {
-        match push_cloud(cfg, status).await {
+        match push_cloud(cfg, status, done).await {
             Ok(CloudPush::Copied(n)) => {
                 if let Some(cloud) = &cfg.cloud {
                     println!("cloud synced {n} Log File(s) → {}", cloud.display());
                 }
             }
             Ok(CloudPush::Unavailable) => {
-                println!("cloud skipped — no internet or Drive path missing");
+                println!(
+                    "cloud skipped — Drive folder missing (is Google Drive for desktop running?)"
+                );
             }
             Ok(_) => {}
             Err(err) => println!("cloud sync failed: {err}"),
@@ -1327,7 +1510,7 @@ fn needs_copy(day_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
     let settled = crate::timeline::neighbor_days(day_dir).iter().any(|d| {
         d.join(name)
             .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == size)
+            .is_ok_and(|m| m.is_file() && m.len() >= size)
     });
     if settled {
         return None;
@@ -1337,7 +1520,12 @@ fn needs_copy(day_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
 
 fn dest_for(dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
     let dest = dir.join(name);
-    if dest.is_file() && dest.metadata().map(|m| m.len() == size).unwrap_or(false) {
+    if dest.is_file()
+        && dest
+            .metadata()
+            .map(|m| m.len() == size || (classify_name(name, false).is_some() && m.len() > size))
+            .unwrap_or(false)
+    {
         return None;
     }
     Some(dest)
@@ -1351,7 +1539,15 @@ enum CloudPush {
     Copied(usize),
 }
 
+/// Tests pretend the laptop is on the robot radio with no internet.
+#[cfg(test)]
+static FORCE_OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 async fn internet_up() -> bool {
+    #[cfg(test)]
+    if FORCE_OFFLINE.load(std::sync::atomic::Ordering::SeqCst) {
+        return false;
+    }
     for host in ["1.1.1.1", "8.8.8.8"] {
         let ok = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1380,6 +1576,7 @@ fn cloud_root_ready(cloud: &Path) -> bool {
 async fn push_cloud(
     cfg: &SyncConfig,
     status: Option<&Arc<Mutex<LiveStatus>>>,
+    done: &mut Finished,
 ) -> Result<CloudPush> {
     let set = |state: CloudState, f: &dyn Fn(&mut CloudStatus)| {
         update_status(status, |st| {
@@ -1392,9 +1589,11 @@ async fn push_cloud(
         set(CloudState::Off, &|c| c.error = None);
         return Ok(CloudPush::Disabled);
     };
+    let open = |name: &str| done.is_open(name);
+    let dirty = |name: &str| done.cloud_dirty(name);
     // Only the app shows what's waiting; skip the extra walk for the CLI.
     let days = if status.is_some() {
-        mirror_backlog(&cfg.out, cloud)
+        mirror_backlog(&cfg.out, cloud, &open, &dirty)
     } else {
         Vec::new()
     };
@@ -1406,20 +1605,22 @@ async fn push_cloud(
         });
         return Ok(CloudPush::Unavailable);
     }
-    if !internet_up().await {
-        set(CloudState::Offline, &|c| {
-            c.days = days.clone();
-            c.error = None;
-        });
-        return Ok(CloudPush::Unavailable);
-    }
+    // No internet check before copying: the Cloud folder is a Google Drive for desktop folder,
+    // which keeps what is copied into it and uploads it once the laptop is online again. At the
+    // shop the laptop is on the robot radio with no internet, and copying anyway is what gets
+    // the Log Files to Drive without anyone pressing a button later.
     if waiting > 0 {
         set(CloudState::BackingUp, &|c| c.days = days.clone());
     }
-    match mirror_store(&cfg.out, cloud, cfg.dry_run) {
+    match mirror_store(&cfg.out, cloud, cfg.dry_run, &open, &dirty) {
         Ok(copied) => {
             let now = SystemTime::now();
-            set(CloudState::UpToDate, &|c| {
+            let state = if internet_up().await {
+                CloudState::UpToDate
+            } else {
+                CloudState::Offline
+            };
+            set(state, &|c| {
                 c.days = days
                     .iter()
                     .map(|d| CloudDay {
@@ -1433,6 +1634,9 @@ async fn push_cloud(
                 }
                 c.error = None;
             });
+            if !cfg.dry_run {
+                done.cloud_received();
+            }
             Ok(if copied == 0 {
                 CloudPush::UpToDate
             } else {
@@ -1442,7 +1646,7 @@ async fn push_cloud(
         Err(err) => {
             let msg = err.to_string();
             set(CloudState::Failed, &|c| {
-                c.days = mirror_backlog(&cfg.out, cloud);
+                c.days = mirror_backlog(&cfg.out, cloud, &open, &dirty);
                 c.error = Some(msg.clone());
             });
             Err(err)
@@ -1450,8 +1654,19 @@ async fn push_cloud(
     }
 }
 
-/// Per Day: files the backup would copy, and how many of them the Drive folder lacks.
-fn mirror_backlog(from: &Path, to: &Path) -> Vec<CloudDay> {
+/// Per Day: files the backup would copy, how many of them the Drive folder lacks, and how many
+/// more wait because they're still being written.
+fn cloud_needs_copy(dir: &Path, name: &str, size: u64, dirty: bool) -> bool {
+    dest_for(dir, name, size).is_some()
+        || (dirty && dir.join(name).metadata().is_ok_and(|m| m.len() == size))
+}
+
+fn mirror_backlog(
+    from: &Path,
+    to: &Path,
+    open: &dyn Fn(&str) -> bool,
+    dirty: &dyn Fn(&str) -> bool,
+) -> Vec<CloudDay> {
     let mut days = Vec::new();
     let Ok(entries) = fs::read_dir(from) else {
         return days;
@@ -1462,28 +1677,36 @@ fn mirror_backlog(from: &Path, to: &Path) -> Vec<CloudDay> {
             continue;
         }
         let day = entry.file_name().to_string_lossy().into_owned();
-        let (mut files, mut waiting) = (0, 0);
-        backlog_walk(from, &path, to, &mut files, &mut waiting);
-        if files > 0 {
-            days.push(CloudDay {
-                day,
-                files,
-                waiting,
-            });
+        let mut count = CloudDay {
+            day,
+            files: 0,
+            waiting: 0,
+            open: 0,
+        };
+        backlog_walk(from, &path, to, open, dirty, &mut count);
+        if count.files > 0 {
+            days.push(count);
         }
     }
     days.sort_by(|a, b| b.day.cmp(&a.day));
     days
 }
 
-fn backlog_walk(root: &Path, dir: &Path, to: &Path, files: &mut usize, waiting: &mut usize) {
+fn backlog_walk(
+    root: &Path,
+    dir: &Path,
+    to: &Path,
+    open: &dyn Fn(&str) -> bool,
+    dirty: &dyn Fn(&str) -> bool,
+    count: &mut CloudDay,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            backlog_walk(root, &path, to, files, waiting);
+            backlog_walk(root, &path, to, open, dirty, count);
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1491,40 +1714,61 @@ fn backlog_walk(root: &Path, dir: &Path, to: &Path, files: &mut usize, waiting: 
         if size == 0 || !should_mirror(&name) {
             continue;
         }
-        *files += 1;
+        count.files += 1;
+        if open(&name) {
+            count.open += 1;
+            continue;
+        }
         let rel = path.strip_prefix(root).unwrap_or(&path);
         let dest_dir = rel.parent().map(|p| to.join(p)).unwrap_or(to.to_path_buf());
-        if dest_for(&dest_dir, &name, size).is_some() {
-            *waiting += 1;
+        if cloud_needs_copy(&dest_dir, &name, size, dirty(&name)) {
+            count.waiting += 1;
         }
     }
 }
 
-fn report_cloud(result: Result<CloudPush>, offline: &mut bool) {
+fn report_cloud(result: Result<CloudPush>, missing: &mut bool) {
     match result {
         Ok(CloudPush::Copied(n)) => {
-            *offline = false;
-            println!("cloud synced {n} Log File(s)");
+            *missing = false;
+            println!("cloud: copied {n} file(s) into the Drive folder");
         }
         Ok(CloudPush::Unavailable) => {
-            if !*offline {
-                println!("cloud skipped — no internet or Drive path missing");
-                *offline = true;
+            if !*missing {
+                println!(
+                    "cloud skipped — Drive folder missing (is Google Drive for desktop running?)"
+                );
+                *missing = true;
             }
         }
-        Ok(_) => *offline = false,
+        Ok(_) => *missing = false,
         Err(err) => println!("cloud sync failed: {err}"),
     }
 }
 
-fn mirror_store(from: &Path, to: &Path, dry_run: bool) -> Result<usize> {
+/// Copy every finished Log File (and Timeline / Report) the Drive folder lacks or has shorter.
+/// Files `open` says are still being written wait.
+fn mirror_store(
+    from: &Path,
+    to: &Path,
+    dry_run: bool,
+    open: &dyn Fn(&str) -> bool,
+    dirty: &dyn Fn(&str) -> bool,
+) -> Result<usize> {
     if !from.is_dir() {
         return Ok(0);
     }
-    mirror_walk(from, from, to, dry_run)
+    mirror_walk(from, from, to, dry_run, open, dirty)
 }
 
-fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usize> {
+fn mirror_walk(
+    root: &Path,
+    dir: &Path,
+    to: &Path,
+    dry_run: bool,
+    open: &dyn Fn(&str) -> bool,
+    dirty: &dyn Fn(&str) -> bool,
+) -> Result<usize> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return Ok(0),
@@ -1533,7 +1777,7 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            copied += mirror_walk(root, &path, to, dry_run)?;
+            copied += mirror_walk(root, &path, to, dry_run, open, dirty)?;
             continue;
         }
         let name = path
@@ -1541,7 +1785,7 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
-        if !should_mirror(&name) {
+        if !should_mirror(&name) || open(&name) {
             continue;
         }
         let size = path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1553,9 +1797,9 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
             Some(parent) if !parent.as_os_str().is_empty() => to.join(parent),
             _ => to.to_path_buf(),
         };
-        let Some(_) = dest_for(&dest_dir, &name, size) else {
+        if !cloud_needs_copy(&dest_dir, &name, size, dirty(&name)) {
             continue;
-        };
+        }
         let dest = dest_dir.join(&name);
         let rel_s = rel.display();
         if dest.exists() {
@@ -1566,18 +1810,43 @@ fn mirror_walk(root: &Path, dir: &Path, to: &Path, dry_run: bool) -> Result<usiz
         if !dry_run {
             fs::create_dir_all(&dest_dir)
                 .map_err(|e| format!("creating {}: {e}", dest_dir.display()))?;
-            if dest.exists() {
-                fs::remove_file(&dest).map_err(|e| format!("replacing {}: {e}", dest.display()))?;
-            }
-            fs::copy(&path, &dest)
+            copy_whole(&path, &dest)
                 .map_err(|e| format!("cloud copy {} → {}: {e}", path.display(), dest.display()))?;
-            if let Ok(mtime) = path.metadata().and_then(|m| m.modified()) {
-                let _ = fs::File::open(&dest).and_then(|f| f.set_modified(mtime));
-            }
         }
         copied += 1;
     }
     Ok(copied)
+}
+
+/// Copy `src` to `dest` through a temporary name and one rename, so `dest` only ever holds a
+/// whole copy: a Sync stopped mid-copy (closed, updated, laptop asleep) leaves a `.pqpart`
+/// file, never a half-written Log File under its real name for Drive to upload.
+fn copy_whole(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut tmp_name = dest.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".pqpart");
+    let tmp = dest.with_file_name(tmp_name);
+    let result = (|| {
+        let expected = src.metadata()?.len();
+        let copied = fs::copy(src, &tmp)?;
+        if copied < expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short local copy",
+            ));
+        }
+        if let Ok(mtime) = src.metadata().and_then(|m| m.modified()) {
+            let _ = fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp)
+                .and_then(|f| f.set_modified(mtime));
+        }
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn should_mirror(name: &str) -> bool {
@@ -1598,13 +1867,8 @@ fn copy_local(src: &Path, dest_dir: &Path, name: &str, size: u64) -> Result<()> 
     } else {
         println!("    {name}");
     }
-    fs::copy(src, &dest)
+    copy_whole(src, &dest)
         .map_err(|e| format!("copying {} → {}: {e}", src.display(), dest.display()))?;
-    if let Ok(meta) = src.metadata() {
-        if let Ok(mtime) = meta.modified() {
-            let _ = fs::File::open(&dest).and_then(|f| f.set_modified(mtime));
-        }
-    }
     Ok(())
 }
 
@@ -1964,6 +2228,16 @@ fn describe_offset(off_s: f64) -> String {
 }
 
 async fn connect_robot(host: &str) -> Result<(Handle<AcceptAll>, SftpSession)> {
+    // Listing, deploy cache, and downloads use separate sessions. FMS can attach
+    // between them. This gate also covers one-shot CLI runs.
+    match nt::read_robot_state(host, report::UTILITY_MODE_FIELD)
+        .await
+        .fms
+    {
+        FmsState::Clear => {}
+        FmsState::Attached => return Err("FMS attached, robot SFTP paused".into()),
+        FmsState::Unknown => return Err("FMS state unknown, robot SFTP paused".into()),
+    }
     let user = env_or("PENGUIN_QUALITY_ROBOT_USER", ROBOT_USER);
     let pass = env_or("PENGUIN_QUALITY_ROBOT_PASSWORD", ROBOT_PASS);
     connect_sftp(host, &[(user, pass)]).await
@@ -2050,7 +2324,7 @@ async fn sync_robot_deploy_remote(
         if deploy_file_unchanged(&dest, size, mtime) {
             continue;
         }
-        download_file(&sftp, &remote_path, &dest, mtime).await?;
+        download_file(&sftp, &remote_path, &dest, size, mtime).await?;
         updated += 1;
     }
     prune_stale_deploy_yamls(cache_dir, &seen_names);
@@ -2290,12 +2564,17 @@ fn start_from_remote(path: &str, root: &str, name: &str, mtime: SystemTime) -> (
     (start, false)
 }
 
-async fn pull_robot_remote_files(host: &str, out: &Path, days: &[DayPlan]) -> Result<usize> {
+async fn pull_robot_remote_files(
+    host: &str,
+    out: &Path,
+    days: &[DayPlan],
+    done: &mut Finished,
+) -> Result<usize> {
     let needed: Vec<(String, PathBuf, u64, i64)> = days
         .iter()
         .flat_map(|d| {
             d.files.iter().filter_map(|f| match &f.source {
-                FileSource::RobotRemote(remote) => needs_copy(&out.join(&d.day), &f.name, f.size)
+                FileSource::RobotRemote(remote) => source_copy_dest(&out.join(&d.day), f, done)
                     .map(|dest| (remote.clone(), dest, f.size, f.start)),
                 _ => None,
             })
@@ -2306,7 +2585,7 @@ async fn pull_robot_remote_files(host: &str, out: &Path, days: &[DayPlan]) -> Re
     }
     println!("downloading {} file(s) from {host} …", needed.len());
     let (_handle, sftp) = connect_robot(host).await?;
-    pull_needed(&sftp, needed).await
+    pull_needed(&sftp, needed, done).await
 }
 
 async fn pull_photon_remote_files(
@@ -2314,6 +2593,7 @@ async fn pull_photon_remote_files(
     target_idx: usize,
     out: &Path,
     days: &[DayPlan],
+    done: &mut Finished,
 ) -> Result<usize> {
     let needed: Vec<(String, PathBuf, u64, i64)> = days
         .iter()
@@ -2322,7 +2602,7 @@ async fn pull_photon_remote_files(
                 FileSource::PhotonRemote {
                     target_idx: idx,
                     path: remote,
-                } if *idx == target_idx => needs_copy(&out.join(&d.day), &f.name, f.size)
+                } if *idx == target_idx => source_copy_dest(&out.join(&d.day), f, done)
                     .map(|dest| (remote.clone(), dest, f.size, f.start)),
                 _ => None,
             })
@@ -2337,15 +2617,16 @@ async fn pull_photon_remote_files(
         target.host
     );
     let (_handle, sftp) = connect_photon(target).await?;
-    pull_needed(&sftp, needed).await
+    pull_needed(&sftp, needed, done).await
 }
 
 async fn pull_needed(
     sftp: &SftpSession,
     needed: Vec<(String, PathBuf, u64, i64)>,
+    done: &mut Finished,
 ) -> Result<usize> {
     let mut copied = 0usize;
-    for (remote, dest, _size, start) in needed {
+    for (remote, dest, size, start) in needed {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -2360,13 +2641,22 @@ async fn pull_needed(
                 dest.file_name().unwrap().to_string_lossy()
             );
         }
-        download_file(sftp, &remote, &dest, start).await?;
+        download_file(sftp, &remote, &dest, size, start).await?;
+        if let Some(name) = dest.file_name().and_then(|n| n.to_str()) {
+            done.copied(name, dest.metadata()?.len());
+        }
         copied += 1;
     }
     Ok(copied)
 }
 
-async fn download_file(sftp: &SftpSession, remote: &str, dest: &Path, mtime: i64) -> Result<()> {
+async fn download_file(
+    sftp: &SftpSession,
+    remote: &str,
+    dest: &Path,
+    size: u64,
+    mtime: i64,
+) -> Result<()> {
     let mut src = sftp
         .open(remote)
         .await
@@ -2375,13 +2665,14 @@ async fn download_file(sftp: &SftpSession, remote: &str, dest: &Path, mtime: i64
     let mut file = tokio::fs::File::create(&tmp)
         .await
         .map_err(|e| format!("creating {}: {e}", tmp.display()))?;
-    tokio::io::copy(&mut src, &mut file)
+    let copied = tokio::io::copy(&mut src, &mut file)
         .await
         .map_err(|e| format!("downloading {remote}: {e}"))?;
     file.flush().await?;
     drop(file);
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|e| format!("replacing {}: {e}", dest.display()))?;
+    if copied < size {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("short download of {remote}: {copied} of {size} bytes").into());
     }
     fs::rename(&tmp, dest).map_err(|e| format!("renaming {}: {e}", tmp.display()))?;
     set_mtime(dest, mtime);
@@ -2548,7 +2839,10 @@ mod tests {
         fs::create_dir_all(&session).unwrap();
         fs::write(session.join("akit.wpilog"), b"abc").unwrap();
         fs::write(session.join("notes.txt"), b"skip").unwrap();
-        assert_eq!(mirror_store(&from, &to, false).unwrap(), 1);
+        assert_eq!(
+            mirror_store(&from, &to, false, &never_open, &never_open).unwrap(),
+            1
+        );
         let dest = to.join("2026-11-05").join("16-08-09").join("akit.wpilog");
         assert_eq!(fs::read(&dest).unwrap(), b"abc");
         assert!(!to
@@ -2556,10 +2850,209 @@ mod tests {
             .join("16-08-09")
             .join("notes.txt")
             .exists());
-        assert_eq!(mirror_store(&from, &to, false).unwrap(), 0);
+        assert_eq!(
+            mirror_store(&from, &to, false, &never_open, &never_open).unwrap(),
+            0
+        );
         fs::write(session.join("akit.wpilog"), b"abcdef").unwrap();
-        assert_eq!(mirror_store(&from, &to, false).unwrap(), 1);
+        assert_eq!(
+            mirror_store(&from, &to, false, &never_open, &never_open).unwrap(),
+            1
+        );
         assert_eq!(fs::read(&dest).unwrap(), b"abcdef");
+        fs::write(session.join("akit.wpilog"), b"abc").unwrap();
+        assert_eq!(
+            mirror_store(&from, &to, false, &never_open, &never_open).unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"abcdef");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn never_open(_: &str) -> bool {
+        false
+    }
+
+    fn cloud_cfg(out: PathBuf, cloud: PathBuf) -> SyncConfig {
+        let mut cfg = parse_args(&["--no-photon".into(), "--once".into()]).unwrap();
+        cfg.out = out;
+        cfg.cloud = Some(cloud);
+        cfg
+    }
+
+    /// At the shop the laptop is on the robot radio: no internet, but Drive for desktop takes
+    /// the copy and uploads it later, so Sync still copies.
+    #[test]
+    fn cloud_copies_into_drive_folder_with_no_internet() {
+        let root = std::env::temp_dir().join("pq-cloud-offline");
+        let _ = fs::remove_dir_all(&root);
+        let out = root.join("library");
+        let cloud = root.join("drive").join("RobotLogs");
+        fs::create_dir_all(out.join("2026-11-05")).unwrap();
+
+        fs::write(
+            out.join("2026-11-05")
+                .join("akit_2026-11-05_09-00-00.wpilog"),
+            b"done",
+        )
+        .unwrap();
+        fs::write(
+            out.join("2026-11-05")
+                .join("akit_2026-11-05_10-00-00.wpilog"),
+            b"growing",
+        )
+        .unwrap();
+        FORCE_OFFLINE.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let cfg = cloud_cfg(out, cloud.clone());
+        let mut done = Finished::gone(std::time::Instant::now());
+        done.robot_seen();
+        done.listed(
+            finished::RIO,
+            &[
+                ("akit_2026-11-05_09-00-00.wpilog".into(), 1),
+                ("akit_2026-11-05_10-00-00.wpilog".into(), 2),
+            ],
+            std::time::Instant::now(),
+        );
+        let status = Arc::new(Mutex::new(LiveStatus::default()));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            rt.block_on(push_cloud(&cfg, Some(&status), &mut done))
+                .unwrap(),
+            CloudPush::Unavailable
+        );
+        assert_eq!(status.lock().unwrap().cloud.waiting(), 1);
+        fs::create_dir_all(root.join("drive")).unwrap();
+        let pushed = rt
+            .block_on(push_cloud(&cfg, Some(&status), &mut done))
+            .unwrap();
+        FORCE_OFFLINE.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(pushed, CloudPush::Copied(1));
+        assert_eq!(
+            fs::read(
+                cloud
+                    .join("2026-11-05")
+                    .join("akit_2026-11-05_09-00-00.wpilog")
+            )
+            .unwrap(),
+            b"done"
+        );
+        // The newest file is still being written: it waits.
+        assert!(!cloud
+            .join("2026-11-05")
+            .join("akit_2026-11-05_10-00-00.wpilog")
+            .exists());
+        let st = status.lock().unwrap();
+        assert_eq!(st.cloud.state, CloudState::Offline);
+        assert_eq!(st.cloud.open(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The last Log File of the day goes to the Cloud once the robot is gone, and a file that
+    /// grows after an earlier copy replaces the Cloud copy with the longer one.
+    #[test]
+    fn open_log_file_goes_to_cloud_once_finished() {
+        let root = std::env::temp_dir().join("pq-cloud-finished");
+        let _ = fs::remove_dir_all(&root);
+        let from = root.join("from");
+        let to = root.join("to");
+        let day = from.join("2026-11-05");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join("akit.wpilog"), b"abc").unwrap();
+        let t0 = std::time::Instant::now();
+        let mut done = Finished::gone(t0);
+        done.robot_seen();
+        done.listed(finished::RIO, &[("akit.wpilog".into(), 1)], t0);
+        let open = |n: &str| done.is_open(n);
+        assert_eq!(
+            mirror_store(&from, &to, false, &open, &never_open).unwrap(),
+            0
+        );
+
+        fs::write(day.join("akit.wpilog"), b"abcdef").unwrap();
+        done.robot_missing(t0);
+        done.robot_missing(t0 + finished::GONE_AFTER);
+        let open = |n: &str| done.is_open(n);
+        assert_eq!(
+            mirror_store(&from, &to, false, &open, &never_open).unwrap(),
+            1
+        );
+        assert_eq!(
+            fs::read(to.join("2026-11-05").join("akit.wpilog")).unwrap(),
+            b"abcdef"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hoot_final_copy_refreshes_same_size_bytes_and_survives_retry() {
+        let root = std::env::temp_dir().join("pq-hoot-final-refresh");
+        let _ = fs::remove_dir_all(&root);
+        let library = root.join("library");
+        let cloud = root.join("cloud");
+        let day = crate::timeline::pacific_day(1_793_900_000);
+        let dir = library.join(&day);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(cloud.join(&day)).unwrap();
+        let name = "can1_2026-11-05_09-00-00.hoot";
+        fs::write(dir.join(name), b"oldhead").unwrap();
+        fs::write(cloud.join(&day).join(name), b"oldhead").unwrap();
+        let source = root.join("source.hoot");
+        fs::write(&source, b"newhead").unwrap();
+        let cfg = cloud_cfg(library.clone(), cloud.clone());
+        let mut f = file(name, FileKind::Hoot, 1_793_900_000);
+        f.size = 7;
+        let state = root.join("open.json");
+        let t = std::time::Instant::now();
+        let mut done = Finished::load(&state, t);
+        done.robot_seen();
+        record_listing(&cfg, &mut done, finished::RIO, &[f.clone()]);
+        let mut done = Finished::load(&state, t);
+        // Equal length alone cannot confirm that the final header was fetched.
+        confirm_received(&library, &mut done, &group_days(&[f.clone()]));
+        done.robot_missing(t + finished::GONE_AFTER);
+        assert!(done.is_open(name));
+        let target = source_copy_dest(&dir, &f, &done).unwrap();
+        copy_whole(&source, &target).unwrap();
+        done.copied(name, 7);
+        assert!(!done.is_open(name));
+        let mut done = Finished::load(&state, t);
+        assert!(done.cloud_dirty(name));
+        assert_eq!(
+            mirror_store(&library, &cloud, false, &|n| done.is_open(n), &|n| done
+                .cloud_dirty(n))
+            .unwrap(),
+            1
+        );
+        assert_eq!(fs::read(cloud.join(&day).join(name)).unwrap(), b"newhead");
+        done.cloud_received();
+        assert_eq!(
+            mirror_store(&library, &cloud, false, &|n| done.is_open(n), &|n| done
+                .cloud_dirty(n))
+            .unwrap(),
+            0
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_no_partial_file() {
+        let root = std::env::temp_dir().join("pq-copy-whole");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("akit.wpilog");
+        assert!(copy_whole(&root.join("missing.wpilog"), &dest).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        fs::write(&dest, b"short").unwrap();
+        assert!(copy_whole(&root.join("missing.wpilog"), &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"short");
+        fs::write(root.join("src.wpilog"), b"longer copy").unwrap();
+        copy_whole(&root.join("src.wpilog"), &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"longer copy");
+        assert!(!root.join("akit.wpilog.pqpart").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2576,21 +3069,23 @@ mod tests {
         fs::write(a.join("akit.wpilog"), b"abc").unwrap();
         fs::write(b.join("akit.wpilog"), b"abc").unwrap();
         fs::write(b.join("notes.txt"), b"skip").unwrap();
-        mirror_store(&from, &to, false).unwrap();
+        mirror_store(&from, &to, false, &never_open, &never_open).unwrap();
         fs::write(b.join("akit2.wpilog"), b"new").unwrap();
-        let days = mirror_backlog(&from, &to);
+        let days = mirror_backlog(&from, &to, &never_open, &never_open);
         assert_eq!(
             days,
             vec![
                 CloudDay {
                     day: "2026-11-06".into(),
                     files: 2,
-                    waiting: 1
+                    waiting: 1,
+                    open: 0,
                 },
                 CloudDay {
                     day: "2026-11-05".into(),
                     files: 1,
-                    waiting: 0
+                    waiting: 0,
+                    open: 0,
                 },
             ]
         );
@@ -2727,11 +3222,13 @@ rules:
             cli_cloud: true,
             dry_run: false,
             once: true,
+            background: false,
             help: false,
         };
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let copied = rt.block_on(sync_once(&cfg, None)).unwrap();
+        let mut done = Finished::gone(std::time::Instant::now());
+        let copied = rt.block_on(sync_once(&cfg, None, &mut done)).unwrap();
         assert_eq!(copied, 3);
 
         let day = out.join("2026-11-05");

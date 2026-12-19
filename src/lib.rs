@@ -1,10 +1,12 @@
 //! Penguin Quality library: shared by the pit-crew app (`penguin-quality`) and the
 //! Match Simulator (`pq-matchsim`).
 
+pub mod background;
 pub mod backtest;
 pub mod checklist;
 pub mod dpi_drag;
 pub mod ds_log;
+pub mod finished;
 pub mod icon;
 pub mod matchsim;
 pub mod migrate;
