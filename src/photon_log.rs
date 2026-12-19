@@ -134,13 +134,15 @@ fn parse_text(path: &Path, text: &str) -> Option<PvSession> {
         } else if line.contains("invalid JPEG image received from camera") {
             s.events.push((t, PvEvent::BadFrame(camera_name(line))));
         } else if line.contains("Attempting to connect to USB camera") {
-            s.events.push((t, PvEvent::CameraConnecting(camera_name(line))));
+            s.events
+                .push((t, PvEvent::CameraConnecting(camera_name(line))));
         } else if line.contains("[ERROR]")
             && (line.contains("Exception") || line.contains("Uncaught"))
             && !line.contains("[WebServer")
         {
             let msg = line.split("[ERROR]").nth(1).unwrap_or("").trim();
-            s.events.push((t, PvEvent::Error(msg.chars().take(160).collect())));
+            s.events
+                .push((t, PvEvent::Error(msg.chars().take(160).collect())));
         }
     }
     s.start = first?;
@@ -296,8 +298,7 @@ pub fn for_match(
                     match_digits(m) == want
                         && event.is_none_or(|e| e.trim().eq_ignore_ascii_case(ev))
                 });
-            let overlaps =
-                s.clock_ok() && s.start <= window.1 + 60 && s.end >= window.0 - 60;
+            let overlaps = s.clock_ok() && s.start <= window.1 + 60 && s.end >= window.0 - 60;
             tagged || overlaps
         })
         .cloned()
@@ -407,11 +408,10 @@ pub fn explain(
         if !went_down {
             continue;
         }
-        let crash = s
-            .events
-            .iter()
-            .rev()
-            .find(|(t, e)| matches!(e, PvEvent::Error(_)) && (*t as f64) >= s.end as f64 - 10.0);
+        let crash =
+            s.events.iter().rev().find(|(t, e)| {
+                matches!(e, PvEvent::Error(_)) && (*t as f64) >= s.end as f64 - 10.0
+            });
         return match sessions.get(i + 1) {
             Some(next) => match (next.fresh_boot(), crash) {
                 (_, Some((_, PvEvent::Error(msg)))) => {
@@ -549,9 +549,14 @@ CPU Info: Orange Pi 5 Pro
         assert_eq!(s.matches, vec![("cc".to_string(), "Q67".to_string())]);
         assert_eq!(s.transitions.len(), 4);
         assert!(s.transitions[3].1.enabled && !s.transitions[3].1.auto);
-        assert!(s.events.contains(&(s.start + 8, PvEvent::CameraConnecting("FRONT".into()))));
+        assert!(s
+            .events
+            .contains(&(s.start + 8, PvEvent::CameraConnecting("FRONT".into()))));
         assert!(s.events.iter().any(|(_, e)| *e == PvEvent::NtConnected));
-        assert!(s.events.iter().any(|(_, e)| *e == PvEvent::BadFrame("SIDE".into())));
+        assert!(s
+            .events
+            .iter()
+            .any(|(_, e)| *e == PvEvent::BadFrame("SIDE".into())));
         assert_eq!(s.end - s.start, 138);
     }
 
@@ -568,7 +573,11 @@ CPU Info: Orange Pi 5 Pro
         assert!((a.transitions[1].0 as f64 + off - 5000.0).abs() < 1.0);
         let both = for_match(&[a.clone(), b.clone()], Some("cc"), "67", (0, 0));
         assert_eq!(both.len(), 2);
-        let why = explain(&both, &robot, (a.end as f64 + off - 1.0, a.end as f64 + off + 35.0));
+        let why = explain(
+            &both,
+            &robot,
+            (a.end as f64 + off - 1.0, a.end as f64 + off + 35.0),
+        );
         assert!(why.contains("lost power"), "{why}");
         assert!(for_match(&[a, b], Some("cc"), "7", (0, 0)).is_empty());
     }
@@ -589,8 +598,14 @@ CPU Info: Orange Pi 5 Pro
     #[test]
     fn versions_compare_by_season() {
         assert_eq!(normalize_version("v2026.3.1"), "2026.3.1");
-        assert_eq!(normalize_version("dev-v2027.0.0-alpha-2"), "2027.0.0-alpha-2");
+        assert_eq!(
+            normalize_version("dev-v2027.0.0-alpha-2"),
+            "2027.0.0-alpha-2"
+        );
         assert_eq!(version_year("dev-v2027.0.0-alpha-2"), Some(2027));
-        assert_eq!(camera_name("[t] [CSCore - PvCSCoreLogger] [INFO] SIDE: set FPS to 30"), "SIDE");
+        assert_eq!(
+            camera_name("[t] [CSCore - PvCSCoreLogger] [INFO] SIDE: set FPS to 30"),
+            "SIDE"
+        );
     }
 }

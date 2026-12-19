@@ -7,8 +7,8 @@
 //! - `sync-backup-now`: "Back up now" pressed; Sync deletes it when it starts the backup.
 //!
 //! `sync.lock` is held open for the life of the process, so only one Sync runs per app data folder.
-//! The installer (and the updater) stop it by killing the process: each Log File
-//! copy goes through a temporary name and a rename, so that is safe at any moment.
+//! The installer and updater hold a pause lock while replacing executables. Sync exits
+//! between cycles, and the GUI keeps the lock until replacement or rollback finishes.
 
 use std::error::Error;
 use std::fs;
@@ -330,7 +330,27 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
     std::thread::spawn(move || {
         let mut last_start: Option<Instant> = None;
         let mut sync_led: Option<String> = None;
+        let mut update_pause = None;
         loop {
+            let requested = live.lock().is_ok_and(|st| st.update_requested);
+            if requested {
+                if update_pause.is_none() {
+                    match pause_for_update(Duration::from_secs(60)) {
+                        Ok(guard) => update_pause = Some(guard),
+                        Err(err) => eprintln!("sync update pause: {err}"),
+                    }
+                }
+                if let Ok(mut st) = live.lock() {
+                    st.update_paused = update_pause.is_some();
+                }
+                // Keep the pause lock through the executable swap and startup trial.
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            drop(update_pause.take());
+            if let Ok(mut st) = live.lock() {
+                st.update_paused = false;
+            }
             match read_status() {
                 Some(fresh) => {
                     if let Ok(mut st) = live.lock() {
@@ -340,7 +360,7 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
                             st.last_led.clone()
                         };
                         sync_led = fresh.last_led.clone();
-                        *st = fresh;
+                        apply_sync_snapshot(&mut st, fresh);
                         st.last_led = led;
                     }
                 }
@@ -365,9 +385,85 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
     });
 }
 
+fn apply_sync_snapshot(current: &mut LiveStatus, mut fresh: LiveStatus) {
+    // These flags belong to the GUI. A worker snapshot must not erase a request
+    // made while the snapshot was being read.
+    fresh.update_requested = current.update_requested;
+    fresh.update_paused = current.update_paused;
+    *current = fresh;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_update_waits_for_worker_exit_and_holds_pause_lock() {
+        const CHILD: &str = "PQ_UPDATE_BRIDGE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let home =
+                std::env::temp_dir().join(format!("pq-update-bridge-{}", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "background::tests::gui_update_waits_for_worker_exit_and_holds_pause_lock",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PENGUIN_QUALITY_HOME", &home)
+                .status()
+                .unwrap();
+            let _ = fs::remove_dir_all(home);
+            assert!(result.success());
+            return;
+        }
+        let worker = SyncLock::acquire().unwrap();
+        let live = Arc::new(Mutex::new(LiveStatus::default()));
+        live.lock().unwrap().update_requested = true;
+        attach(Arc::clone(&live));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !update_pending() {
+            assert!(
+                Instant::now() < deadline,
+                "GUI did not request a worker pause"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!live.lock().unwrap().update_paused);
+        drop(worker);
+        while !live.lock().unwrap().update_paused {
+            assert!(
+                Instant::now() < deadline,
+                "GUI did not acknowledge worker exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!is_running());
+        assert!(update_pending());
+        assert!(live.lock().unwrap().update_requested);
+    }
+
+    #[test]
+    fn worker_snapshot_preserves_gui_update_request_and_acknowledgement() {
+        let mut current = LiveStatus::default();
+        current.update_requested = true;
+        current.update_paused = true;
+        let mut fresh = LiveStatus::default();
+        fresh.phase = "Watching".into();
+        apply_sync_snapshot(&mut current, fresh);
+        assert!(current.update_requested);
+        assert!(current.update_paused);
+        assert_eq!(current.phase, "Watching");
+
+        current.update_requested = false;
+        current.update_paused = false;
+        let mut stale = LiveStatus::default();
+        stale.update_requested = true;
+        stale.update_paused = true;
+        apply_sync_snapshot(&mut current, stale);
+        assert!(!current.update_requested);
+        assert!(!current.update_paused);
+    }
 
     #[test]
     fn only_one_holder_of_the_lock() {
