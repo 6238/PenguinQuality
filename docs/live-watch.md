@@ -10,31 +10,34 @@ Watch never writes a Report.
 
 | Source | What it gives | Where it works |
 | ------ | ------------- | -------------- |
-| Robot NT4 (port 5810), AdvantageKit's default `NT4Publisher` (`/AdvantageKit/...`) | `SystemStats` (roboRIO: `BrownedOut`, `CANBus/OffCount`, `CommsDisableCount`; SystemCore: `FaultCounts/Brownout`, `FaultCounts/CANBusDown`), every `*Connected` boolean the code logs, `Timestamp`, and **the console** (`RealOutputs/Console`, captured by AdvantageKit on both roboRIO and SystemCore) | Work Session and Match. 5810 is inside the field's open 5800-5810 range. |
-| SystemCore system server NT4 (port 6810) `/Netcomm/Console/ConsoleLine` | The robot program's console without AdvantageKit | Wired in, but **unverified on a real SystemCore**, and 6810 is not in the field port list, so it is treated as pit-only. |
-| Phoenix Diagnostic Server (port 1250, `getdevices`) | Every CTRE device that answers, per bus, with firmware (`CurrentVers`) | Work Session only. Port 1250 is open on the field, but Live Watch doesn't poll it during a Match so it adds no CAN load. |
+| Robot NT4 (port 5810), where AdvantageKit's `NT4Publisher` is enabled (`/AdvantageKit/...`) | `SystemStats` (roboRIO: `BrownedOut`, `CANBus/OffCount`, `CommsDisableCount`; SystemCore: `FaultCounts/Brownout`, `FaultCounts/CANBusDown`), every `*Connected` boolean the code logs, `Timestamp`, and **the console** (`RealOutputs/Console`, captured by AdvantageKit on both roboRIO and SystemCore) | Work Session and Match. 5810 is inside the field's open 5800-5810 range. |
+| roboRIO RioLog (TCP 1741) | Print frames and structured error frames, decoded per [WPILib RioLog](https://github.com/wpilibsuite/vscode-wpilib/blob/main/vscode-wpilib/src/riolog/shared/message.ts) | Pit only, unverified on hardware |
+| SystemCore system server NT4 (port 6810)  `/Netcomm/Console/ConsoleLine` and `ErrorInfo` | The robot program's console without AdvantageKit | Wired in, but **unverified on a real SystemCore**, and 6810 is not in the field port list, so it is treated as pit-only. |
+| Phoenix Diagnostic Server (port 1250, `getdevices`) | Reported CTRE devices with bus and firmware when supplied. The simulator fixture has `CurrentVers` but blank `CANbus`. Neither controller answered hardware probes, so real coverage is unknown. | Work Session only. Port 1250 is open on the field, but Live Watch doesn't poll it during a Match so it adds no CAN load. |
 
-Not used: netconsole (UDP 6666) and riolog (TCP 1741) aren't open on the field; SSH/SFTP
-never during a Match (Sync already holds off).
+The [FMS whitepaper](https://fms-manual.readthedocs.io/en/latest/fms-whitepaper/fms-whitepaper.html)
+lists 1250 and 5800-5810. It does not list TCP 1741, UDP 6666 or 6810. This is a
+network policy check, not a field test. While FMS is attached or unknown, only the
+robot NT connection is used. The console then depends on the team publishing it.
+No SSH or SFTP. A previously dispatched diagnostic GET can finish after attach.
+Its result is ignored.
 
-AdvantageKit topic names are matched by suffix, so `/AdvantageKit/SystemStats/BrownedOut`
-and `/SystemStats/BrownedOut` both work.
-
-To keep field bandwidth low, Live Watch subscribes to `/AdvantageKit/` **topics only**
-(names, no values) and then subscribes to the values of just the topics a Live Check reads.
-The console topic is subscribed with `all: true` so no chunk is skipped.
+Live Watch discovers topic names under `/` without requesting their values, then
+subscribes to matching names with `all: true`. SystemStats and console match suffixes.
+No stream means no result. A crash that kills the publisher before it sends the
+exception can be missed. A lost connection alone does not prove a crash or restart.
 
 ## Live Checks (first set)
 
 | Id | Fails when | Data |
 | -- | ---------- | ---- |
 | `never_answered` | Code talks to a device that never answers: a Phoenix `Device firmware could not be retrieved` / `Could not transmit CAN Frame` console error naming `talon fx 55 ("rio")`, or a `*Connected` topic that has been false since it first appeared, for 5 s | console, `*Connected` |
-| `dropout` | A device that was answering stops: a `*Connected` topic goes true → false for 1 s, a Phoenix `CAN frame not received/too-stale` error for a device that never had a never-answered error, a device leaves the diagnostic server's list, or Phoenix reports `CAN bus Disconnected` | `*Connected`, console, diag server |
+| `dropout` | A device that was answering stops: a `*Connected` topic goes true → false for 1 s, a Phoenix `CAN frame not received/too-stale` error for a device that never had a never-answered error, a device is absent from two consecutive nonempty diagnostic scans, or Phoenix reports `CAN bus Disconnected` | `*Connected`, console, diag server |
 | `brownout` | `BrownedOut` goes true, or `FaultCounts/Brownout` rises | SystemStats |
 | `can_bus_off` | `CANBus/OffCount` or `FaultCounts/CANBusDown` rises | SystemStats |
 | `comms_disable` | `CommsDisableCount` rises (roboRIO; SystemCore has no such field yet, so Skipped there) | SystemStats |
 | `crash` | Console shows an unhandled exception or "robot program quit unexpectedly" | console |
-| `reboot` | The robot program starts again while watched: the `Robot program starting` banner, or `/AdvantageKit/Timestamp` goes backwards | console, Timestamp |
+| `reboot` | The robot program starts again while watched: a repeated `Robot program starting` banner on one source, or `/AdvantageKit/Timestamp` goes backwards | console, Timestamp |
 | `mixed_firmware` | Devices of one model run different firmware (any difference, including patch) | diag server |
 
 Each Failure is latched once per subject for the current **run**: a Match (FMS attached
@@ -56,7 +59,7 @@ Live Watch does not build it.
 ## Alerts
 
 - In the app: a red toast per new Failure and a Windows alert sound. The Live Watch card
-  lists every Live Check as Pass, Fail, or Skipped (with why).
+  shows PASS or FAIL for evaluated checks. "No data" indicates a skipped check.
 - Robot LEDs (off by default, `live_watch_led` in settings): a Red Verdict is published
   on the existing `/PenguinQuality/Verdict*` topics, **only when FMS is not attached**.
   During a Match Live Watch publishes nothing.
@@ -64,14 +67,14 @@ Live Watch does not build it.
 ## Where it runs
 
 `src/live_watch/` has no UI code. The app starts it on a thread and reads a snapshot; the
-background-Sync process can host the same `LiveWatch` later.
+background-Sync process can host the same `live_watch::watch` callback later.
 
 ### Driver Station laptop vs a second laptop
 
 | | On the DS laptop | On a second (pit) laptop |
 | - | ---------------- | ------------------------ |
-| Work Session (pit, tethered or on the pit radio) | Everything | Everything, if it's on the robot network |
-| Match | NT4 (5810) reaches the robot through the field, so NT Live Checks, including the AdvantageKit console, work | **No robot connection.** The field network only admits the DS. Live Watch shows "not connected" and Skips everything; Postmatch catches up after Sync |
+| Work Session (pit, tethered or on the pit radio) | Available sources | Same, if on the robot network |
+| Match | NT4 (5810) is permitted. Checks depend on the topics available | Without a field route there is **no robot connection**. Live Watch shows "not connected" and Skips everything; Postmatch catches up after Sync |
 | Diagnostic server | Pit only (by choice) | Pit only |
 | Extra later | It could tail the live `FIRST_DS_*.wpilog` the DS is writing: Phoenix Alerts (`FirmVersCheck`, `Could not transmit CAN Frame`) and `ErrorInfo` with codes, during a Match | Not available |
 | CPU / bandwidth | Shares the DS laptop's CPU with the DS during a Match; Live Watch's NT traffic is a few topics | No concern |
@@ -81,4 +84,4 @@ background-Sync process can host the same `LiveWatch` later.
 `pq-matchsim` has a Live Watch panel (`src/matchsim/live_sim.rs`) that publishes
 AdvantageKit-style topics and serves a fake diagnostic server on `127.0.0.1:1250`. Each
 Live Check has a scenario button, and `cargo test live_sim` plays every scenario end to
-end through NT and HTTP into a real `LiveWatch`.
+end through NT and HTTP into the detector. It checks snapshots, not audio playback or panel rendering.

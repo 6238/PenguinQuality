@@ -10,6 +10,7 @@
 //! Library, settings, Silences, or the Google Drive mirror.
 
 pub mod corpus;
+mod live_sim;
 pub mod nt_server;
 pub mod synth;
 pub mod wiring_sim;
@@ -268,6 +269,7 @@ struct SimApp {
     sandbox: Sandbox,
     cfg: SimSettings,
     nt: NtServer,
+    live_sim: live_sim::LiveSim,
     entries: Vec<Entry>,
     scan: Scan,
     /// Next entry to play.
@@ -321,7 +323,9 @@ impl SimApp {
                 .or_else(|| Some(crate::sync::library_dir()));
         }
         let nt = NtServer::start(NT_PORT);
+        let live_sim = live_sim::LiveSim::new(&nt, crate::phoenix::DIAG_PORT);
         let mut app = Self {
+            live_sim,
             sandbox,
             cfg,
             nt,
@@ -902,6 +906,8 @@ impl eframe::App for SimApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.field_card(ui);
+                        ui.add_space(14.0);
+                        card(ui, LINE, |ui| self.live_sim.ui(ui, &self.nt));
                         ui.add_space(14.0);
                         self.matches_card(ui);
                         ui.add_space(14.0);

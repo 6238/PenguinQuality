@@ -7,6 +7,7 @@ pub mod checklist;
 pub mod dpi_drag;
 pub mod ds_log;
 pub mod icon;
+pub mod live_watch;
 pub mod matchsim;
 pub mod migrate;
 pub mod nt;

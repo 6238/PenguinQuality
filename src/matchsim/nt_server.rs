@@ -348,7 +348,18 @@ impl NtServer {
                         .and_then(|p| p.as_bool())
                         .unwrap_or(false);
                     let subuid = params.get("subuid").and_then(|s| s.as_i64()).unwrap_or(0);
-                    conn.subs.insert(subuid, Sub { topics, prefix });
+                    let names_only = params
+                        .pointer("/options/topicsonly")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    conn.subs.insert(
+                        subuid,
+                        Sub {
+                            topics,
+                            prefix,
+                            names_only,
+                        },
+                    );
                     newly_subscribed = true;
                 }
                 "unsubscribe" => {
@@ -426,7 +437,7 @@ impl NtServer {
         let mut announces = Vec::new();
         let mut buf = Vec::new();
         for name in names {
-            if !conn.wants(name) {
+            if !conn.wants(name, false) {
                 continue;
             }
             let Some(t) = st.topics.get(name) else {
@@ -437,6 +448,9 @@ impl NtServer {
                     "method": "announce",
                     "params": { "name": name, "id": t.id, "type": t.ty, "properties": {} }
                 }));
+            }
+            if !conn.wants(name, true) {
+                continue;
             }
             let arr = Mp::Array(vec![
                 Mp::from(t.id),
@@ -477,8 +491,11 @@ struct Conn {
 }
 
 impl Conn {
-    fn wants(&self, name: &str) -> bool {
+    fn wants(&self, name: &str, values: bool) -> bool {
         self.subs.values().any(|s| {
+            if values && s.names_only {
+                return false;
+            }
             s.topics.iter().any(|t| {
                 if s.prefix {
                     name.starts_with(t.as_str())
@@ -491,6 +508,7 @@ impl Conn {
 }
 
 struct Sub {
+    names_only: bool,
     topics: Vec<String>,
     prefix: bool,
 }

@@ -21,6 +21,9 @@ pub struct Settings {
     pub season_directory: Option<PathBuf>,
     #[serde(default)]
     pub robot_host: Option<String>,
+    /// Opt in to a red LED alert outside FMS only.
+    #[serde(default)]
+    pub live_watch_led: bool,
     #[serde(default)]
     pub local_robot_logs: Option<PathBuf>,
     /// Where synced Days are kept. `None` = `<app data>\sessions`.

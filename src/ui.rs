@@ -153,6 +153,7 @@ pub(crate) fn run_native_any<A: eframe::App + 'static>(
 }
 
 struct App {
+    watch: WatchPanel,
     settings: Settings,
     library: PathBuf,
     view: View,
@@ -299,6 +300,7 @@ impl App {
         let robot_input = settings.robot_host.clone().unwrap_or_default();
         let photon_input = settings.photon_hosts.join(", ");
         let mut app = Self {
+            watch: WatchPanel::new(),
             settings,
             library,
             view: View::Postmatch,
@@ -728,6 +730,163 @@ fn next_match_label(current: &str) -> Option<String> {
     Some(format!("{prefix}{}", n + 1))
 }
 
+struct WatchPanel {
+    _alive: Arc<()>,
+    updates: std::sync::mpsc::Receiver<crate::live_watch::Snapshot>,
+    current: crate::live_watch::Snapshot,
+    toast: Option<(Instant, String)>,
+}
+
+impl WatchPanel {
+    fn new() -> Self {
+        let (tx, updates) = std::sync::mpsc::channel();
+        let alive = Arc::new(());
+        let owner = Arc::downgrade(&alive);
+        let host = sync::default_robot_host();
+        std::thread::spawn(move || {
+            let mut last = crate::live_watch::Snapshot::default();
+            let mut led: Option<tokio::task::JoinHandle<()>> = None;
+            crate::live_watch::watch(&host, crate::phoenix::DIAG_PORT, |state| {
+                if owner.upgrade().is_none() {
+                    return false;
+                }
+                if *state != last {
+                    if !state.connected || state.fms != Some(false) {
+                        if let Some(task) = led.take() {
+                            task.abort();
+                        }
+                    }
+                    if state.connected
+                        && state.fms == Some(false)
+                        && state.failures.len() > last.failures.len()
+                        && settings::load().live_watch_led
+                    {
+                        let payload = nt::VerdictPayload {
+                            verdict: "red".into(),
+                            kind: "live".into(),
+                            label: "Live Watch".into(),
+                            failure_count: state.failures.len() as i64,
+                            failure_summary: state.failures.join("; "),
+                        };
+                        let address = host.clone();
+                        let active = owner.clone();
+                        if let Some(task) = led.take() {
+                            task.abort();
+                        }
+                        led = Some(tokio::spawn(async move {
+                            if nt::read_robot_state(&address, crate::report::UTILITY_MODE_FIELD)
+                                .await
+                                .fms
+                                == nt::FmsState::Clear
+                                && active.upgrade().is_some()
+                            {
+                                let _ = nt::publish_verdict(&address, &payload).await;
+                            }
+                        }));
+                    }
+                    last = state.clone();
+                    if tx.send(last.clone()).is_err() {
+                        return false;
+                    }
+                }
+                true
+            });
+        });
+        Self {
+            _alive: alive,
+            updates,
+            current: Default::default(),
+            toast: None,
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
+        while let Ok(next) = self.updates.try_recv() {
+            if next.fms != self.current.fms {
+                self.toast = None;
+            }
+            let count = self.current.failures.len();
+            if next.failures.len() > count {
+                self.toast = Some((Instant::now(), next.failures[count..].join("\n")));
+                #[cfg(windows)]
+                {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn MessageBeep(kind: u32) -> i32;
+                    }
+                    // MB_ICONHAND uses the user's configured critical-stop sound.
+                    unsafe {
+                        MessageBeep(0x10);
+                    }
+                }
+            }
+            self.current = next;
+        }
+        let s = &self.current;
+        egui::TopBottomPanel::top("live-watch").show(ctx, |ui| {
+            let status = match (s.connected, s.fms) {
+                (false, _) => "Disconnected",
+                (_, Some(true)) => "Match",
+                (_, Some(false)) => "Pit",
+                _ => "Connected",
+            };
+            let label = if s.failures.is_empty() {
+                RichText::new(format!(
+                    "Live Watch  ·  {status}  ·  {} checks active",
+                    s.observed.len()
+                ))
+            } else {
+                RichText::new(format!(
+                    "Live Watch  ·  {status}  ·  FAIL  ·  {}",
+                    s.failures.len()
+                ))
+                .color(RED)
+            };
+            egui::CollapsingHeader::new(label)
+                .id_salt("watch-details")
+                .show(ui, |ui| {
+                    for check in crate::live_watch::CHECKS {
+                        let mut failures = s
+                            .failures
+                            .iter()
+                            .filter(|f| f.starts_with(check))
+                            .peekable();
+                        if failures.peek().is_some() {
+                            for f in failures {
+                                ui.colored_label(RED, format!("FAIL   {f}"));
+                            }
+                        } else if s.observed.contains(check) {
+                            ui.colored_label(GREEN, format!("PASS   {check}"));
+                        } else {
+                            ui.weak(format!("{check}   ·   No data"));
+                        }
+                    }
+                });
+        });
+        if let Some((when, text)) = &self.toast {
+            if when.elapsed() < Duration::from_secs(8) {
+                egui::Area::new("watch-toast".into())
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::RIGHT_BOTTOM, [-20., -42.])
+                    .show(ctx, |ui| {
+                        Frame::NONE
+                            .fill(RED_BG)
+                            .stroke(Stroke::new(1.0_f32, RED))
+                            .inner_margin(14)
+                            .show(ui, |ui| {
+                                ui.set_max_width(400.);
+                                ui.colored_label(
+                                    RED,
+                                    RichText::new("Live Watch  ·  FAIL").strong(),
+                                );
+                                ui.label(text);
+                            });
+                    });
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.sync_started {
@@ -754,6 +913,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| header(ui, self));
 
+        self.watch.show(ctx);
         egui::TopBottomPanel::bottom("bottom")
             .frame(
                 Frame::NONE
