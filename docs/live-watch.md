@@ -13,7 +13,7 @@ Watch never writes a Report.
 | Robot NT4 (port 5810), where AdvantageKit's `NT4Publisher` is enabled (`/AdvantageKit/...`) | `SystemStats` (roboRIO: `BrownedOut`, `CANBus/OffCount`, `CommsDisableCount`; SystemCore: `FaultCounts/Brownout`, `FaultCounts/CANBusDown`), every `*Connected` boolean the code logs, `Timestamp`, and **the console** (`RealOutputs/Console`, captured by AdvantageKit on both roboRIO and SystemCore) | Work Session and Match. 5810 is inside the field's open 5800-5810 range. |
 | roboRIO RioLog (TCP 1741) | Print frames and structured error frames, decoded per [WPILib RioLog](https://github.com/wpilibsuite/vscode-wpilib/blob/main/vscode-wpilib/src/riolog/shared/message.ts) | Pit only, unverified on hardware |
 | SystemCore system server NT4 (port 6810)  `/Netcomm/Console/ConsoleLine` and `ErrorInfo` | The robot program's console without AdvantageKit | Wired in, but **unverified on a real SystemCore**, and 6810 is not in the field port list, so it is treated as pit-only. |
-| Phoenix Diagnostic Server (port 1250, `getdevices`) | Reported CTRE devices with bus and firmware when supplied. The simulator fixture has `CurrentVers` but blank `CANbus`. Neither controller answered hardware probes, so real coverage is unknown. | Work Session only. Port 1250 is open on the field, but Live Watch doesn't poll it during a Match so it adds no CAN load. |
+| Phoenix Diagnostic Server (port 1250, `getdevices`) | Reported CTRE devices with bus and firmware when supplied. The simulator fixture has `CurrentVers` but blank `CANbus`. No robot was reachable at the available addresses. Real roboRIO and SystemCore responses remain unverified. | Work Session only. Port 1250 is open on the field, but Live Watch doesn't poll it during a Match so it adds no CAN load. |
 
 The [FMS whitepaper](https://fms-manual.readthedocs.io/en/latest/fms-whitepaper/fms-whitepaper.html)
 lists 1250 and 5800-5810. It does not list TCP 1741, UDP 6666 or 6810. This is a
@@ -32,7 +32,7 @@ exception can be missed. A lost connection alone does not prove a crash or resta
 | Id | Fails when | Data |
 | -- | ---------- | ---- |
 | `never_answered` | Code talks to a device that never answers: a Phoenix `Device firmware could not be retrieved` / `Could not transmit CAN Frame` console error naming `talon fx 55 ("rio")`, or a `*Connected` topic that has been false since it first appeared, for 5 s | console, `*Connected` |
-| `dropout` | A device that was answering stops: a `*Connected` topic goes true → false for 1 s, a Phoenix `CAN frame not received/too-stale` error for a device that never had a never-answered error, a device is absent from two consecutive nonempty diagnostic scans, or Phoenix reports `CAN bus Disconnected` | `*Connected`, console, diag server |
+| `dropout` | A device that was answering stops: a `*Connected` topic goes true → false for 1 s, a Phoenix `CAN frame not received/too-stale` error for a device observed in the diagnostic inventory, a device is absent from two consecutive nonempty diagnostic scans, or Phoenix reports `CAN bus Disconnected` | `*Connected`, console, diag server |
 | `brownout` | `BrownedOut` goes true, or `FaultCounts/Brownout` rises | SystemStats |
 | `can_bus_off` | `CANBus/OffCount` or `FaultCounts/CANBusDown` rises | SystemStats |
 | `comms_disable` | `CommsDisableCount` rises (roboRIO; SystemCore has no such field yet, so Skipped there) | SystemStats |
@@ -85,3 +85,27 @@ background-Sync process can host the same `live_watch::watch` callback later.
 AdvantageKit-style topics and serves a fake diagnostic server on `127.0.0.1:1250`. Each
 Live Check has a scenario button, and `cargo test live_sim` plays every scenario end to
 end through NT and HTTP into the detector. It checks snapshots, not audio playback or panel rendering.
+
+## Verification on 2026-12-18
+
+- Full library suite passed, with 130 passing and 3 ignored. Two additional tests
+  then passed for direct SystemCore HAL protobuf decoding and headless app toast
+  rendering, including clearing the toast at a new Match.
+- The transport test exercised all eight scenarios through the simulator NT server
+  and HTTP diagnostic fixture. A patch-only firmware mismatch failed. Diagnostic
+  requests stopped while FMS was attached and did not start while it was unknown.
+- Release build passed. `penguin-quality install --sim` installed both executables
+  and Desktop / Start Menu shortcuts. Installed executable hashes matched the build.
+- TCP 1250 probes to `robot.local`, `10.62.38.2` and `172.22.11.2` were unavailable.
+  No real controller response or field console access was verified.
+- The Windows alert sound call was exercised by the toast test. Audible playback,
+  robot LEDs, device coverage across real CAN buses, and real diagnostic firmware
+  field availability remain unverified. LEDs default off.
+- Console chunks are joined across frames. Initial counters establish baselines.
+  Missing diagnostic scans and startup stale-signal errors do not prove a device
+  dropout. Those cases remain skipped until there is sufficient evidence.
+- Local builds report the pre-existing `russh` future Rust compatibility notice.
+
+The remaining deployment question is whether Penguin Quality will run on the
+Driver Station laptop at competition. Both laptops work in the pit. During a Match,
+the second laptop needs its own permitted route to the robot to receive live data.

@@ -2963,6 +2963,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_watch_renders_a_failure_toast_and_clears_it_for_a_new_match() {
+        let (tx, updates) = std::sync::mpsc::channel();
+        let mut panel = WatchPanel {
+            _alive: Arc::new(()),
+            updates,
+            current: Default::default(),
+            toast: None,
+        };
+        let ctx = egui::Context::default();
+        tx.send(crate::live_watch::Snapshot {
+            connected: true,
+            fms: Some(false),
+            failures: vec!["Brownout".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let rendered = ctx.run(Default::default(), |ctx| panel.show(ctx));
+        assert!(!rendered.shapes.is_empty());
+        assert_eq!(
+            panel.toast.as_ref().map(|(_, text)| text.as_str()),
+            Some("Brownout")
+        );
+        tx.send(crate::live_watch::Snapshot {
+            connected: true,
+            fms: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        let _ = ctx.run(Default::default(), |ctx| panel.show(ctx));
+        assert!(panel.toast.is_none());
+        assert!(panel.current.failures.is_empty());
+    }
+
+    #[test]
     fn plain_detail_drops_formulas() {
         assert_eq!(
             plain_detail("1 reboot(s) (2 sessions) (expr: reboots == 0 && max_gap_s <= 5.0)"),
