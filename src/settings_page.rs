@@ -41,6 +41,14 @@ pub(super) fn settings_view(ui: &mut Ui, app: &mut App) {
 
 /// The short header text and its color for the backup state.
 pub(super) fn cloud_summary(c: &CloudStatus) -> (String, Color32) {
+    if c.open() > 0 && matches!(c.state, CloudState::UpToDate | CloudState::Offline) {
+        let network = if c.state == CloudState::Offline {
+            "Offline - "
+        } else {
+            ""
+        };
+        return (format!("{network}{} open Log File(s)", c.open()), DIM);
+    }
     let waiting = c.waiting();
     let files = |n: usize| {
         if n == 1 {
@@ -54,13 +62,13 @@ pub(super) fn cloud_summary(c: &CloudStatus) -> (String, Color32) {
         CloudState::Off => ("Backup off".into(), DIM),
         CloudState::BackingUp => (format!("Backing up {}", files(waiting)), ICE),
         CloudState::UpToDate => match c.last_ok {
-            Some(t) => (format!("Backed up · {}", ago(unix(t))), GREEN),
-            None => ("Backed up".into(), GREEN),
+            Some(t) => (format!("Copied to Drive folder · {}", ago(unix(t))), GREEN),
+            None => ("Copied to Drive folder".into(), GREEN),
         },
         CloudState::Offline if waiting > 0 => {
             (format!("Offline · {} waiting", files(waiting)), AMBER)
         }
-        CloudState::Offline => ("Offline · nothing waiting".into(), DIM),
+        CloudState::Offline => ("Offline · Drive handles uploads".into(), DIM),
         CloudState::DriveMissing => ("Drive folder not found".into(), AMBER),
         CloudState::Failed => ("Backup failed".into(), RED),
     }
@@ -151,7 +159,7 @@ fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
                 ).min_size(egui::Vec2::new(0.0, 32.0)));
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if let Ok(mut st) = app.live.lock() {
-                        st.backup_now = true;
+                        if settings::is_sandboxed() { st.backup_now = true; } else { crate::background::request_backup_now(); }
                         st.cloud.state = CloudState::Checking;
                     }
                 }
@@ -242,8 +250,10 @@ fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
                     for d in &c.days[..n] {
                         ui.label(RichText::new(&d.day).color(TEXT).size(14.0));
                         ui.label(RichText::new(d.files.to_string()).color(MUTED).size(14.0));
-                        let (t, col) = if d.waiting == 0 {
-                            ("All backed up".to_string(), GREEN)
+                        let (t, col) = if d.open > 0 {
+                            (format!("{} open, {} waiting", d.open, d.waiting), DIM)
+                        } else if d.waiting == 0 {
+                            ("In Drive folder".to_string(), GREEN)
                         } else if d.waiting == d.files {
                             ("Not yet".to_string(), AMBER)
                         } else {
@@ -606,7 +616,11 @@ fn updates_card(ui: &mut Ui, app: &mut App) {
 fn save_and_nudge(app: &mut App) {
     settings::save(&app.settings);
     if let Ok(mut st) = app.live.lock() {
-        st.backup_now = true;
+        if settings::is_sandboxed() {
+            st.backup_now = true;
+        } else {
+            crate::background::request_backup_now();
+        }
         st.cloud.state = CloudState::Checking;
         st.cloud.days.clear();
     }

@@ -371,9 +371,14 @@ impl App {
             return;
         }
         self.sync_started = true;
+        // The simulator owns its sandbox. Its Sync must end with the window.
+        if !settings::is_sandboxed() {
+            crate::background::attach(Arc::clone(&self.live));
+            return;
+        }
         let live = Arc::clone(&self.live);
         std::thread::spawn(move || {
-            if let Err(err) = sync::run_watch_with_status(live) {
+            if let Err(err) = sync::run_sandbox_watch(live) {
                 eprintln!("sync: {err}");
             }
         });
