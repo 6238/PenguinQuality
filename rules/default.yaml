@@ -4,7 +4,6 @@
 
 name: 6238
 version: 1
-names: names.yaml
 
 # Optional PhotonVision coprocessor hosts for Sync (defaults to photonvision.local):
 # photon:
@@ -82,6 +81,11 @@ rules:
       - /Shooter/FeederTalonConnected
       - /Shooter/FlywheelTalonConnected
     check: always_true
+
+  - id: can_ids
+    title: CAN device IDs and buses
+    check: can_ids
+    when: postmatch
 
   - id: wiring
     title: CAN wiring

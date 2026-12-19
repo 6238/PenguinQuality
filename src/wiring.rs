@@ -99,7 +99,9 @@ pub struct Device {
     pub signal: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DeviceType {
     #[default]
@@ -132,6 +134,25 @@ impl DeviceType {
             DeviceType::Sparkflex => "SparkFlex",
             DeviceType::Other => "Device",
         }
+    }
+
+    /// The type a hoot key or a Phoenix error names: `TalonFX`, `talon fx`, `Pigeon 2`.
+    pub fn from_phoenix_name(name: &str) -> Option<Self> {
+        let n: String = name
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        Some(match n.as_str() {
+            "talonfx" => DeviceType::Talonfx,
+            "talonfxs" => DeviceType::Talonfxs,
+            "cancoder" => DeviceType::Cancoder,
+            "pigeon2" => DeviceType::Pigeon2,
+            "candle" => DeviceType::Candle,
+            "canrange" => DeviceType::Canrange,
+            "candi" => DeviceType::Candi,
+            _ => return None,
+        })
     }
 
     /// True when a hoot log records this device.
@@ -1080,8 +1101,29 @@ pub struct HootScan {
     pub last_us: u64,
     /// `RobotEnable` true intervals.
     pub enabled: Vec<(u64, u64)>,
-    /// `TalonFX-55` -> timing
+    /// `TalonFX-55` -> timing. In a SystemCore hoot, which holds every bus, the key carries
+    /// the bus: `can_s0/TalonFX-55`.
     pub tracks: HashMap<String, Track>,
+    /// Buses a SystemCore hoot names (`can_s0`, ...), with or without devices on them.
+    pub buses: BTreeSet<String>,
+}
+
+/// `TalonFX-55` -> (TalonFX, 55).
+pub fn parse_device_key(key: &str) -> Option<(DeviceType, u32)> {
+    let (kind, id) = key.rsplit_once('-')?;
+    Some((DeviceType::from_phoenix_name(kind)?, id.parse().ok()?))
+}
+
+/// `TalonFX-1/Position` -> (`TalonFX-1`, `Position`);
+/// `can_s0/TalonFX-1/Position` -> (`can_s0/TalonFX-1`, `Position`). A leaf straight under the
+/// bus (`can_s0/CANBusIsUp`) has no device.
+fn split_hoot_key(rest: &str) -> Option<(String, &str)> {
+    let (first, after) = rest.split_once('/')?;
+    if parse_device_key(first).is_some() || !first.starts_with("can_") {
+        return Some((first.to_string(), after));
+    }
+    let (device, leaf) = after.split_once('/')?;
+    Some((format!("{first}/{device}"), leaf))
 }
 
 enum Leaf {
@@ -1111,6 +1153,7 @@ pub fn scan_hoot(bytes: &[u8], file: &str, bus: &str) -> Result<HootScan, String
     let mut enable_since: Option<u64> = None;
     let mut first_us = u64::MAX;
     let mut last_us = 0u64;
+    let mut buses = BTreeSet::new();
     let gap_us = (MIN_RECORDED_GAP_MS * 1000) as u64;
 
     while let Some((id, ts, payload)) = next_record(bytes, &mut pos) {
@@ -1127,11 +1170,16 @@ pub fn scan_hoot(bytes: &[u8], file: &str, bus: &str) -> Result<HootScan, String
                     if name == "RobotEnable" || name == "/RobotEnable" {
                         enable_id = Some(eid);
                     } else if let Some(rest) = name.strip_prefix("Phoenix6/") {
-                        if let Some((device, leaf)) = rest.split_once('/') {
-                            let index = match keys.iter().position(|k| k == device) {
+                        if let Some((bus, _)) =
+                            rest.split_once('/').filter(|(b, _)| b.starts_with("can_"))
+                        {
+                            buses.insert(bus.to_string());
+                        }
+                        if let Some((device, leaf)) = split_hoot_key(rest) {
+                            let index = match keys.iter().position(|k| *k == device) {
                                 Some(i) => i,
                                 None => {
-                                    keys.push(device.to_string());
+                                    keys.push(device.clone());
                                     tracks.push(Track::default());
                                     keys.len() - 1
                                 }
@@ -1222,6 +1270,7 @@ pub fn scan_hoot(bytes: &[u8], file: &str, bus: &str) -> Result<HootScan, String
         last_us,
         enabled,
         tracks: keys.into_iter().zip(tracks).collect(),
+        buses,
     })
 }
 
@@ -1317,7 +1366,10 @@ pub struct LogEvidence<'a> {
     pub options: LogOptions,
 }
 
-fn hoot_matches(bus: &Bus, hoot: &HootScan) -> bool {
+pub(crate) fn hoot_matches(bus: &Bus, hoot: &HootScan) -> bool {
+    if !hoot.buses.is_empty() {
+        return hoot.buses.iter().any(|b| b.eq_ignore_ascii_case(&bus.name));
+    }
     // SystemCore writes one hoot for every CAN network.
     if hoot.bus.eq_ignore_ascii_case("all networks") {
         return true;
@@ -1437,7 +1489,12 @@ impl WiringSource for LogEvidence<'_> {
         let grace = self.options.startup_grace_ms;
         let mut ev = DeviceEvidence::default();
         for hoot in hoots {
-            let Some(track) = hoot.scan.tracks.get(&key) else {
+            let Some(track) = hoot
+                .scan
+                .tracks
+                .get(&key)
+                .or_else(|| hoot.scan.tracks.get(&format!("{}/{key}", bus.name)))
+            else {
                 continue;
             };
             ev.seen = true;
@@ -2057,6 +2114,24 @@ mod tests {
         p.extend(ty.as_bytes());
         p.extend(0u32.to_le_bytes());
         record(0, 0, &p)
+    }
+
+    #[test]
+    fn systemcore_scan_keeps_identical_ids_separate() {
+        let mut bytes = b"WPILOG".to_vec();
+        bytes.extend(0x0100u16.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        for id in [1, 2] {
+            bytes.extend(start(
+                id,
+                &format!("Phoenix6/can_s{}/TalonFX-55/Position", id - 1),
+                "double",
+            ));
+            bytes.extend(record(id, id as u64 * 1000, &1.0f64.to_le_bytes()));
+        }
+        let scan = scan_hoot(&bytes, "combined.hoot", "all networks").unwrap();
+        assert_eq!(scan.tracks["can_s0/TalonFX-55"].first_us, 1000);
+        assert_eq!(scan.tracks["can_s1/TalonFX-55"].first_us, 2000);
     }
 
     /// 50 Hz samples for `TalonFX-1`, with a 2 s hole and a reset at 30 s.
