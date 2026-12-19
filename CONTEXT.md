@@ -46,6 +46,14 @@ _Avoid_: out folder, cache, downloads, session store
 A Google Drive copy of the Library. Filled after Sync when internet is up. Not Sync.
 _Avoid_: upload, sync, cloud upload
 
+**Live Watch**:
+Penguin Quality checking the robot while it runs, in a Work Session or a Match, from NetworkTables, the robot console, and the Phoenix Diagnostic Server, and alerting the crew as soon as a Live Check fails. Read-only; publishes nothing during a Match. Needs no Names File or robot code change. It never writes a Report or a Verdict; Postmatch still does.
+_Avoid_: live mode, monitor, debug mode, live report, live verdict
+
+**Live Check**:
+One check Live Watch runs continuously, such as a device that never answers, a brownout, or a reboot. It passes, fails, or is Skipped when its data isn't there. Never a warning. Not a Rule: it isn't in the Rules File and isn't Silenced.
+_Avoid_: live rule, alarm, warning, yellow
+
 **Wear**:
 History of Rule measurements on the Timeline. Not a Check and not a Verdict. A Rule may still Red today's Prematch; last week's value does not Red this Match.
 _Avoid_: wear verdict, health score, third check

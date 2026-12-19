@@ -41,6 +41,8 @@ pub struct PhoenixDevice {
     pub name: Option<String>,
     /// The CAN bus, when the server says which.
     pub bus: Option<String>,
+    /// Firmware, such as `26.3.0.0` (the server's `CurrentVers` without ` (Phoenix 6)`).
+    pub firmware: Option<String>,
 }
 
 impl PhoenixDevice {
@@ -68,6 +70,8 @@ struct RawDevice {
     name: String,
     #[serde(rename = "CANbus", default)]
     bus: String,
+    #[serde(rename = "CurrentVers", default)]
+    current_vers: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,10 +102,25 @@ pub fn parse_devices(json: &str) -> Result<Vec<PhoenixDevice>> {
                 kind: device_type(&d.model),
                 name: (!default).then(|| name.to_string()),
                 bus: Some(d.bus.trim().to_string()).filter(|b| !b.is_empty()),
+                firmware: d.current_vers.as_deref().and_then(firmware_version),
                 model: d.model,
             }
         })
         .collect())
+}
+
+/// `26.70.0.0 (Phoenix 6)` → `26.70.0.0`.
+fn firmware_version(current_vers: &str) -> Option<String> {
+    let version = current_vers.split_whitespace().next()?;
+    (version.contains('.')
+        && version.split('.').all(|n| n.parse::<u32>().is_ok())
+        && version.bytes().any(|b| matches!(b, b'1'..=b'9')))
+    .then(|| version.to_owned())
+}
+
+/// One `getdevices` from a diagnostic server at `host:port`, as Live Watch polls it.
+pub fn fetch_at(host: &str, port: u16) -> Result<Vec<PhoenixDevice>> {
+    parse_devices(&http_get(host, port, "/?action=getdevices")?)
 }
 
 /// The Names File `type:` for a Phoenix model string.
@@ -135,7 +154,7 @@ pub fn device_type(model: &str) -> DeviceType {
 /// When the server leaves `CANbus` empty and the Names File knows more than one bus, each
 /// bus is asked for separately; a device found on only one of them is placed there.
 pub fn fetch(host: &str, known_buses: &[String]) -> Result<Vec<PhoenixDevice>> {
-    let mut devices = parse_devices(&http_get(host, DIAG_PORT, "/?action=getdevices")?)?;
+    let mut devices = fetch_at(host, DIAG_PORT)?;
     if known_buses.len() < 2 || devices.iter().any(|d| d.bus.is_some()) {
         return Ok(devices);
     }
@@ -804,6 +823,7 @@ mod tests {
 
     fn found(id: u32, kind: DeviceType, name: Option<&str>, bus: Option<&str>) -> PhoenixDevice {
         PhoenixDevice {
+            firmware: None,
             id,
             kind,
             model: String::new(),
@@ -828,6 +848,7 @@ mod tests {
         );
         // Simulated devices keep Tuner's default names and report no bus.
         assert!(devices.iter().all(|d| d.name.is_none() && d.bus.is_none()));
+        assert_eq!(devices[0].firmware.as_deref(), Some("26.70.0.0"));
     }
 
     #[test]

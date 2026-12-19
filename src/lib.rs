@@ -3,11 +3,13 @@
 
 pub mod background;
 pub mod backtest;
+pub mod can_presence;
 pub mod checklist;
 pub mod dpi_drag;
 pub mod ds_log;
 pub mod finished;
 pub mod icon;
+pub mod live_watch;
 pub mod matchsim;
 pub mod migrate;
 pub mod nt;

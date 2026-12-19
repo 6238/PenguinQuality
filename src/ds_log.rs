@@ -130,6 +130,40 @@ fn get_text(f: &[(u32, Wire<'_>)], num: u32) -> String {
         .unwrap_or_default()
 }
 
+/// SystemCore HAL's live Netcomm messages (MrcComm.proto). The DS log adds
+/// a timestamp envelope to ErrorInfo, the HAL publishes it directly.
+pub(crate) fn console_text(bytes: &[u8], error: bool) -> Option<String> {
+    let f = fields(bytes);
+    if !error {
+        return String::from_utf8(get_bytes(&f, 1)?.to_vec())
+            .ok()
+            .map(|line| format!("{line}\n"));
+    }
+    if get_varint(&f, 1) != Some(1) {
+        return None;
+    }
+    Some(format!(
+        "Error at {}: {}\n",
+        get_text(&f, 4),
+        get_text(&f, 3)
+    ))
+}
+
+#[test]
+fn native_systemcore_console_decodes_direct_hal_messages() {
+    assert_eq!(
+        console_text(b"\x0a\x05hello", false).as_deref(),
+        Some("hello\n")
+    );
+    let error = b"\x08\x01\x1a\x04oops\x22\x05drive";
+    assert_eq!(
+        console_text(error, true).as_deref(),
+        Some("Error at drive: oops\n")
+    );
+    assert!(console_text(b"\x08\x00\x1a\x04oops", true).is_none());
+    assert!(console_text(b"", false).is_none());
+}
+
 // --- schema ------------------------------------------------------------------
 
 /// protobuf field type numbers that use zigzag encoding.

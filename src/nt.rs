@@ -98,10 +98,10 @@ pub fn fms_from_control_word(word: i64) -> bool {
     word & FMS_ATTACHED_BIT != 0
 }
 
-type Nt4Socket =
+pub(crate) type Nt4Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn connect_nt4(host: &str, client_name: &str) -> Result<Nt4Socket> {
+pub(crate) async fn connect_nt4(host: &str, client_name: &str) -> Result<Nt4Socket> {
     let (host, port) = split_host_port(host);
     connect_nt4_at(&host, port, &tagged_client_name(client_name)).await
 }
@@ -288,7 +288,7 @@ fn clean_utility_mode(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn parse_announcements(text: &str, out: &mut HashMap<i64, String>) {
+pub(crate) fn parse_announcements(text: &str, out: &mut HashMap<i64, String>) {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
     };
@@ -311,7 +311,7 @@ fn parse_announcements(text: &str, out: &mut HashMap<i64, String>) {
     }
 }
 
-fn decode_nt4_frames(bytes: &[u8]) -> Vec<(i64, i64, MpValue)> {
+pub(crate) fn decode_nt4_frames(bytes: &[u8]) -> Vec<(i64, i64, MpValue)> {
     let mut out = Vec::new();
     let mut cursor = bytes;
     while !cursor.is_empty() {

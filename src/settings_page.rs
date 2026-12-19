@@ -371,11 +371,21 @@ fn robot_card(ui: &mut Ui, app: &mut App) {
                 if new != app.settings.robot_host {
                     app.settings.robot_host = new;
                     settings::save(&app.settings);
+                    app.watch = super::WatchPanel::new();
                 }
             }
         });
         if env_set("PENGUIN_QUALITY_ROBOT") {
             env_note(ui, "PENGUIN_QUALITY_ROBOT");
+        }
+        if ui
+            .checkbox(
+                &mut app.settings.live_watch_led,
+                "Live Watch · turn robot LEDs red on failure in the pit",
+            )
+            .changed()
+        {
+            settings::save(&app.settings);
         }
         ui.add_space(4.0);
 
