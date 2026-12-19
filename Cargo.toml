@@ -1,6 +1,6 @@
 [package]
 name = "penguin-quality"
-version = "0.1.0"
+version = "0.1.1-beta.1"
 edition = "2021"
 description = "Pit-crew Prematch and Postmatch checker"
 

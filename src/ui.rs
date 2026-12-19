@@ -88,6 +88,7 @@ const SIDE_W: f32 = 340.0;
 enum View {
     Postmatch,
     Prematch,
+    Live,
     Wiring,
     Settings,
 }
@@ -873,7 +874,7 @@ impl WatchPanel {
         }
     }
 
-    fn show(&mut self, ctx: &egui::Context) {
+    fn poll(&mut self) {
         while let Ok(next) = self.updates.try_recv() {
             if next.fms != self.current.fms {
                 self.toast = None;
@@ -895,68 +896,58 @@ impl WatchPanel {
             }
             self.current = next;
         }
-        let s = &self.current;
-        egui::TopBottomPanel::top("live-watch").show(ctx, |ui| {
-            let status = match (s.connected, s.fms) {
-                (false, _) => "Disconnected",
-                (_, Some(true)) => "Match",
-                (_, Some(false)) => "Pit",
-                _ => "Connected",
-            };
-            let label = if s.failures.is_empty() {
-                RichText::new(format!(
-                    "Live Watch  ·  {status}  ·  {} checks active",
-                    s.observed.len()
-                ))
-            } else {
-                RichText::new(format!(
-                    "Live Watch  ·  {status}  ·  FAIL  ·  {}",
-                    s.failures.len()
-                ))
-                .color(RED)
-            };
-            egui::CollapsingHeader::new(label)
-                .id_salt("watch-details")
-                .show(ui, |ui| {
-                    for check in crate::live_watch::CHECKS {
-                        let mut failures = s
-                            .failures
-                            .iter()
-                            .filter(|f| f.starts_with(check))
-                            .peekable();
-                        if failures.peek().is_some() {
-                            for f in failures {
-                                ui.colored_label(RED, format!("FAIL   {f}"));
-                            }
-                        } else if s.observed.contains(check) {
-                            ui.colored_label(GREEN, format!("PASS   {check}"));
-                        } else {
-                            ui.weak(format!("{check}   ·   No data"));
-                        }
-                    }
+    }
+
+    /// Floating failure toast in the corner, shown on any tab. Returns true if clicked.
+    fn show_toast(&mut self, ctx: &egui::Context) -> bool {
+        let mut clicked = false;
+        let expired = self
+            .toast
+            .as_ref()
+            .is_some_and(|(when, _)| when.elapsed() >= Duration::from_secs(8));
+        if expired {
+            self.toast = None;
+        }
+        if let Some((_, text)) = &self.toast {
+            let resp = egui::Area::new("watch-toast".into())
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-20., -42.])
+                .show(ctx, |ui| {
+                    let frame = Frame::NONE
+                        .fill(RED_BG)
+                        .corner_radius(12)
+                        .stroke(Stroke::new(1.0_f32, RED))
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_max_width(400.);
+                            ui.label(
+                                RichText::new("Live Watch · FAIL")
+                                    .color(RED)
+                                    .size(14.0)
+                                    .strong(),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(text).color(TEXT).size(14.0));
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Click to open Live Watch")
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
+                        });
+                    ui.interact(
+                        frame.response.rect,
+                        ui.id().with("watch-toast-click"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                 });
-        });
-        if let Some((when, text)) = &self.toast {
-            if when.elapsed() < Duration::from_secs(8) {
-                egui::Area::new("watch-toast".into())
-                    .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::RIGHT_BOTTOM, [-20., -42.])
-                    .show(ctx, |ui| {
-                        Frame::NONE
-                            .fill(RED_BG)
-                            .stroke(Stroke::new(1.0_f32, RED))
-                            .inner_margin(14)
-                            .show(ui, |ui| {
-                                ui.set_max_width(400.);
-                                ui.colored_label(
-                                    RED,
-                                    RichText::new("Live Watch  ·  FAIL").strong(),
-                                );
-                                ui.label(text);
-                            });
-                    });
+            if resp.inner.clicked() {
+                clicked = true;
+                self.toast = None;
             }
         }
+        clicked
     }
 }
 
@@ -973,6 +964,7 @@ impl eframe::App for App {
             self.refresh();
             self.maybe_apply_update(ctx, false);
         }
+        self.watch.poll();
         update::mark_started(self.opened_at.elapsed());
         ctx.request_repaint_after(Duration::from_millis(300));
         resize_edges(ctx);
@@ -992,7 +984,6 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| header(ui, self));
 
-        self.watch.show(ctx);
         egui::TopBottomPanel::bottom("bottom")
             .frame(
                 Frame::NONE
@@ -1010,10 +1001,15 @@ impl eframe::App for App {
                     .show(ui, |ui| match self.view {
                         View::Postmatch => postmatch_view(ui, self),
                         View::Prematch => prematch_view(ui, self),
+                        View::Live => live_watch_view(ui, self),
                         View::Wiring => wiring_view(ui, self),
                         View::Settings => settings_page::settings_view(ui, self),
                     });
             });
+
+        if self.watch.show_toast(ctx) {
+            self.view = View::Live;
+        }
     }
 }
 
@@ -1060,9 +1056,13 @@ fn header(ui: &mut Ui, app: &mut App) {
             }
             ui.add_space(18.0);
 
+            let watch_bad = !app.watch.current.failures.is_empty();
+            let watch_live = app.watch.current.connected && !app.watch.current.observed.is_empty();
+
             for (v, label) in [
                 (View::Postmatch, "Postmatch"),
                 (View::Prematch, "Prematch"),
+                (View::Live, "Live Watch"),
                 (View::Wiring, "Wiring"),
                 (View::Settings, "Settings"),
             ] {
@@ -1083,11 +1083,17 @@ fn header(ui: &mut Ui, app: &mut App) {
                         .min_size(Vec2::new(0.0, 40.0)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if v == View::Wiring && wiring_bad {
+                let tab_dot = match v {
+                    View::Wiring if wiring_bad => Some(RED),
+                    View::Live if watch_bad => Some(RED),
+                    View::Live if watch_live => Some(GREEN),
+                    _ => None,
+                };
+                if let Some(dot_color) = tab_dot {
                     ui.painter().circle_filled(
                         resp.rect.right_center() + Vec2::new(6.0, 0.0),
                         4.0,
-                        RED,
+                        dot_color,
                     );
                     ui.add_space(8.0);
                 }
@@ -1513,6 +1519,274 @@ fn plain_detail(detail: &str) -> String {
         out.push_str(l.trim());
     }
     out
+}
+
+// --- Live Watch -----------------------------------------------------------------------------
+
+fn live_watch_check_note(check: &str) -> &'static str {
+    match check {
+        "Never answered" => "Devices the robot code addresses that never reply",
+        "Device dropout" => "Devices that were answering and stopped mid-run",
+        "Brownout" => "Controller voltage brownout or brownout fault count rose",
+        "CAN bus off" => "CAN bus went bus-off or fault count rose",
+        "Comms disable" => "Driver Station comms disable count rose (roboRIO)",
+        "Code crash" => "Unhandled exception or robot program quit unexpectedly",
+        "Robot program restarted" => "Robot program started again while connected",
+        "Mixed firmware" => "Devices of one model running different firmware (pit only)",
+        _ => "",
+    }
+}
+
+fn live_status_chip(ui: &mut Ui, word: &str, bg: Color32, fg: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(76.0, 24.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, bg);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        word,
+        FontId::new(11.5, heavy()),
+        fg,
+    );
+}
+
+fn live_watch_view(ui: &mut Ui, app: &mut App) {
+    let s = app.watch.current.clone();
+    let total = crate::live_watch::CHECKS.len();
+    let active_count = s.observed.len();
+    let no_data_count = total.saturating_sub(active_count);
+    let mode_label = match (s.connected, s.fms) {
+        (false, _) => "Live Watch · Disconnected",
+        (_, Some(true)) => "Live Watch · Match (FMS)",
+        (_, Some(false)) => "Live Watch · Pit",
+        _ => "Live Watch · Connected",
+    };
+
+    two_columns(ui, SIDE_W, true, |ui, col| {
+        if col == 0 {
+            let (fill, edge, color, word, sub_color) = if !s.failures.is_empty() {
+                (
+                    RED_BG,
+                    RED_EDGE,
+                    RED,
+                    "FAIL",
+                    Color32::from_rgb(233, 164, 167),
+                )
+            } else if !s.connected {
+                (CARD, LINE, MUTED, "OFFLINE", DIM)
+            } else if !s.observed.is_empty() {
+                (
+                    GREEN_BG,
+                    GREEN_EDGE,
+                    GREEN,
+                    "PASS",
+                    Color32::from_rgb(143, 211, 174),
+                )
+            } else {
+                (
+                    CARD,
+                    YELLOW_EDGE,
+                    ICE,
+                    "WAITING",
+                    Color32::from_rgb(207, 198, 128),
+                )
+            };
+
+            card(fill, edge).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(mode_label)
+                        .color(sub_color)
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                let size = if word.len() > 5 { 44.0 } else { 88.0 };
+                ui.label(
+                    RichText::new(word)
+                        .color(color)
+                        .family(heavy())
+                        .size(size)
+                        .extra_letter_spacing(-size * 0.01),
+                );
+                let headline = if !s.failures.is_empty() {
+                    problems_text(s.failures.len())
+                } else if !s.connected {
+                    "Not connected to robot".to_string()
+                } else if !s.observed.is_empty() {
+                    problems_text(0)
+                } else {
+                    "Waiting for robot telemetry".to_string()
+                };
+                ui.label(RichText::new(headline).color(TEXT).size(19.0).strong());
+                let detail = if !s.connected {
+                    format!("Watching {}", sync::default_robot_host())
+                } else {
+                    format!("{active_count} of {total} checks active")
+                };
+                ui.label(RichText::new(detail).color(sub_color).size(14.0));
+            });
+
+            ui.add_space(16.0);
+
+            card(CARD, LINE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Watch status").color(TEXT).size(15.0).strong());
+                ui.add_space(8.0);
+                let mode_note = match (s.connected, s.fms) {
+                    (false, _) => {
+                        "Connect to the robot radio or tether to start watching automatically."
+                    }
+                    (_, Some(true)) => {
+                        "Match mode (FMS attached): listening on read-only NT4 only, with no diagnostic scans."
+                    }
+                    (_, Some(false)) => {
+                        "Pit mode: watching NT4, robot console output, and Phoenix diagnostics."
+                    }
+                    _ => "Connected to robot NT4, waiting for FMS status.",
+                };
+                ui.label(RichText::new(mode_note).color(MUTED).size(13.5));
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+                if ui
+                    .checkbox(
+                        &mut app.settings.live_watch_led,
+                        RichText::new("Turn robot LEDs red on failure (pit only)")
+                            .color(TEXT)
+                            .size(13.5),
+                    )
+                    .changed()
+                {
+                    settings::save(&app.settings);
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Zero-setup checks. Failures stay latched for the current run and clear when a Match starts or ends.",
+                    )
+                    .color(DIM)
+                    .size(12.5),
+                );
+            });
+        } else {
+            if !s.failures.is_empty() {
+                card(RED_BG, RED_EDGE).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Active failures")
+                            .color(RED)
+                            .size(19.0)
+                            .strong(),
+                    );
+                    ui.add_space(10.0);
+                    for (i, failure) in s.failures.iter().enumerate() {
+                        if i > 0 {
+                            ui.add_space(8.0);
+                        }
+                        ui.horizontal(|ui| {
+                            live_status_chip(
+                                ui,
+                                "FAIL",
+                                Color32::from_rgb(58, 21, 23),
+                                Color32::from_rgb(255, 138, 141),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(failure).color(TEXT).size(15.0).strong());
+                        });
+                    }
+                });
+                ui.add_space(18.0);
+            }
+
+            card(CARD, LINE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Live checks").color(TEXT).size(19.0).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{active_count} active · {no_data_count} no data"
+                            ))
+                            .color(DIM)
+                            .size(13.0),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+
+                for (i, check) in crate::live_watch::CHECKS.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
+                    let check_failures: Vec<&str> = s
+                        .failures
+                        .iter()
+                        .filter(|f| f.starts_with(check))
+                        .map(String::as_str)
+                        .collect();
+                    let failed = !check_failures.is_empty();
+                    let passed = !failed && s.observed.contains(check);
+
+                    ui.horizontal(|ui| {
+                        if failed {
+                            live_status_chip(
+                                ui,
+                                "FAIL",
+                                Color32::from_rgb(58, 21, 23),
+                                Color32::from_rgb(255, 138, 141),
+                            );
+                        } else if passed {
+                            live_status_chip(
+                                ui,
+                                "PASS",
+                                Color32::from_rgb(16, 41, 29),
+                                Color32::from_rgb(91, 227, 160),
+                            );
+                        } else {
+                            live_status_chip(ui, "NO DATA", WELL, DIM);
+                        }
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(*check)
+                                    .color(if failed || passed { TEXT } else { MUTED })
+                                    .size(15.0)
+                                    .strong(),
+                            );
+                            if failed {
+                                let subjects: Vec<&str> = check_failures
+                                    .iter()
+                                    .filter_map(|f| {
+                                        f.strip_prefix(check)
+                                            .and_then(|rest| rest.strip_prefix(" — "))
+                                    })
+                                    .collect();
+                                let detail = if subjects.is_empty() {
+                                    live_watch_check_note(check).to_string()
+                                } else {
+                                    subjects.join(" · ")
+                                };
+                                ui.label(
+                                    RichText::new(detail)
+                                        .color(Color32::from_rgb(255, 168, 170))
+                                        .size(13.0),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(live_watch_check_note(check))
+                                        .color(DIM)
+                                        .size(13.0),
+                                );
+                            }
+                        });
+                    });
+                }
+            });
+        }
+    });
 }
 
 // --- Postmatch ------------------------------------------------------------------------------
@@ -3077,7 +3351,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let rendered = ctx.run(Default::default(), |ctx| panel.show(ctx));
+        let rendered = ctx.run(Default::default(), |ctx| {
+            panel.poll();
+            let _ = panel.show_toast(ctx);
+        });
         assert!(!rendered.shapes.is_empty());
         assert_eq!(
             panel.toast.as_ref().map(|(_, text)| text.as_str()),
@@ -3089,7 +3366,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let _ = ctx.run(Default::default(), |ctx| panel.show(ctx));
+        let _ = ctx.run(Default::default(), |ctx| {
+            panel.poll();
+            let _ = panel.show_toast(ctx);
+        });
         assert!(panel.toast.is_none());
         assert!(panel.current.failures.is_empty());
     }
