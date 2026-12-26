@@ -10,7 +10,12 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     report::enable_ansi();
-    let args: Vec<String> = env::args().skip(1).collect();
+    // macOS LaunchServices can pass `-psn_0_...` when launching a `.app` bundle from Finder;
+    // strip it so double-clicking the app opens the GUI instead of routing to the CLI parser.
+    let args: Vec<String> = env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with("-psn_"))
+        .collect();
     let role = match args.first().map(String::as_str) {
         Some("sync") => "sync",
         None => "gui",

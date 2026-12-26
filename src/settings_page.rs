@@ -38,6 +38,16 @@ pub(super) fn settings_view(ui: &mut Ui, app: &mut App) {
         {
             open_folder(&settings::app_data_dir());
         }
+        ui.add_space(12.0);
+        ui.label(RichText::new("·").color(DIM).size(12.5));
+        ui.add_space(12.0);
+        if ui
+            .link(RichText::new("Run setup again").color(MUTED).size(12.5))
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            app.setup = Some(super::setup_wizard::SetupWizard::replay_all());
+        }
     });
 }
 
@@ -140,7 +150,7 @@ fn env_set(var: &str) -> bool {
     std::env::var_os(var).is_some_and(|v| !v.is_empty())
 }
 
-fn pick(title: &str, start: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn pick(title: &str, start: Option<&Path>) -> Option<PathBuf> {
     let mut d = rfd::FileDialog::new().set_title(title);
     if let Some(s) = start.filter(|s| s.is_dir()) {
         d = d.set_directory(s);
@@ -899,7 +909,7 @@ fn diagnostics_card(ui: &mut Ui, app: &mut App) {
     });
 }
 
-fn start_google_sign_in(app: &mut App, ctx: egui::Context) {
+pub(super) fn start_google_sign_in(app: &mut App, ctx: egui::Context) {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Ok(mut a) = app.gdrive_auth.lock() {
         if a.in_progress {
@@ -936,7 +946,7 @@ fn start_google_sign_in(app: &mut App, ctx: egui::Context) {
     });
 }
 
-fn save_and_nudge(app: &mut App) {
+pub(super) fn save_and_nudge(app: &mut App) {
     settings::save(&app.settings);
     if let Ok(mut st) = app.live.lock() {
         if settings::is_sandboxed() {

@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "settings_page.rs"]
 mod settings_page;
+#[path = "setup_wizard.rs"]
+mod setup_wizard;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const BG: Color32 = Color32::from_rgb(11, 13, 16);
@@ -248,6 +250,7 @@ struct App {
     update: update::Shared,
     gdrive_auth: Arc<Mutex<GdriveAuthUi>>,
     diag_ui: Arc<Mutex<DiagUi>>,
+    setup: Option<setup_wizard::SetupWizard>,
     /// Last mouse or keyboard input; an update waits until the app has been idle a while.
     last_input: Instant,
     opened_at: Instant,
@@ -357,6 +360,7 @@ impl App {
         let robot_input = settings.robot_host.clone().unwrap_or_default();
         let photon_input = settings.photon_hosts.join(", ");
         let gdrive_path_input = settings.google_drive_path.clone().unwrap_or_default();
+        let setup = setup_wizard::SetupWizard::for_startup(&settings);
         let mut app = Self {
             watch: WatchPanel::new(cc.egui_ctx.clone()),
             settings,
@@ -400,6 +404,7 @@ impl App {
             update: update::start(),
             gdrive_auth: Arc::new(Mutex::new(GdriveAuthUi::default())),
             diag_ui: Arc::new(Mutex::new(DiagUi::default())),
+            setup,
             last_input: Instant::now(),
             opened_at: Instant::now(),
         };
@@ -1183,6 +1188,13 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(300));
         resize_edges(ctx);
         self.sync_window_title(ctx);
+
+        if self.setup.is_some() {
+            if setup_wizard::show(ctx, self) {
+                self.setup = None;
+            }
+            return;
+        }
 
         egui::TopBottomPanel::top("top")
             .frame(

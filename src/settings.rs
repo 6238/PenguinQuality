@@ -53,6 +53,11 @@ pub struct Settings {
     /// Take pre-release builds too (the beta channel). Off for the team.
     #[serde(default)]
     pub update_beta: bool,
+    /// Setup wizard step IDs already completed or skipped on this machine.
+    /// Adding a new step ID in a future release automatically prompts existing users
+    /// for just the new question(s) after they update.
+    #[serde(default)]
+    pub completed_setup_steps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

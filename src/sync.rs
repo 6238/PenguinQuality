@@ -3858,6 +3858,7 @@ mod tests {
         let mut cfg = parse_args(&["--no-photon".into(), "--once".into()]).unwrap();
         cfg.out = out;
         cfg.cloud = Some(cloud);
+        cfg.cli_cloud = true;
         cfg
     }
 
