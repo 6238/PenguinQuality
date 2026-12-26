@@ -66,8 +66,15 @@ pub(crate) fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut create = WgpuSetupCreateNew::default();
     create.power_preference =
         wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
-    if cfg!(windows) && wgpu::Backends::from_env().is_none() {
-        create.instance_descriptor.backends = wgpu::Backends::DX12;
+    if wgpu::Backends::from_env().is_none() {
+        #[cfg(windows)]
+        {
+            create.instance_descriptor.backends = wgpu::Backends::DX12;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            create.instance_descriptor.backends = wgpu::Backends::METAL;
+        }
     }
     WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(create),
@@ -99,8 +106,8 @@ pub fn run() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 800.0])
             .with_min_inner_size([800.0, 560.0])
-            // No Windows title bar: the header is the title bar, with its own window buttons.
-            .with_decorations(false)
+            // Custom header bar on Windows; keep native macOS traffic-light title bar on macOS.
+            .with_decorations(cfg!(target_os = "macos"))
             .with_title(if settings::is_sandboxed() {
                 "Penguin Quality — Match Simulator sandbox"
             } else {
@@ -154,6 +161,38 @@ pub(crate) fn run_native_any<A: eframe::App + 'static>(
     }
 }
 
+struct PendingPrematch {
+    mode: String,
+    ended_at: Instant,
+    baseline_report_seq: u64,
+    baseline_sig: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct GdriveAuthUi {
+    pub in_progress: bool,
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub error: Option<String>,
+}
+
+pub(super) struct DiagUi {
+    pub include_latest_day: bool,
+    pub busy: bool,
+    pub message: Option<(bool, String)>,
+    pub last_exported: Option<PathBuf>,
+}
+
+impl Default for DiagUi {
+    fn default() -> Self {
+        Self {
+            include_latest_day: true,
+            busy: false,
+            message: None,
+            last_exported: None,
+        }
+    }
+}
+
 struct App {
     watch: WatchPanel,
     settings: Settings,
@@ -174,9 +213,16 @@ struct App {
     checklist_match_input: String,
     checklist_state: Option<(PathBuf, MatchChecklist)>,
     live: Arc<Mutex<LiveStatus>>,
+    sandbox_wake: Arc<tokio::sync::Notify>,
     last_seen_utility: Option<String>,
     /// When the running Utility Mode was first seen, for its timer.
     utility_started: Option<Instant>,
+    /// Utility Mode just finished on live NT4; show "Checking…" until the new Prematch Report lands.
+    pending_prematch: Option<PendingPrematch>,
+    /// When the newest Prematch Report arrived in this window, for the "Updated just now" badge.
+    prematch_updated_at: Option<Instant>,
+    last_prematch_sig: Option<String>,
+    last_watch_utility: (Option<String>, Option<String>, Option<String>),
     /// "Game Piece loaded" was sent for the prompt now showing; cleared when the prompt goes.
     game_piece_sent: bool,
     /// The last Report Sync handed over, so a new Postmatch switches to the Postmatch tab once.
@@ -196,9 +242,12 @@ struct App {
     /// Settings text boxes, saved when they lose focus.
     robot_input: String,
     photon_input: String,
+    gdrive_path_input: String,
     settings_show_all_days: bool,
     /// Auto-update checker (ADR 0007).
     update: update::Shared,
+    gdrive_auth: Arc<Mutex<GdriveAuthUi>>,
+    diag_ui: Arc<Mutex<DiagUi>>,
     /// Last mouse or keyboard input; an update waits until the app has been idle a while.
     last_input: Instant,
     opened_at: Instant,
@@ -307,8 +356,9 @@ impl App {
         let library = sync::library_dir();
         let robot_input = settings.robot_host.clone().unwrap_or_default();
         let photon_input = settings.photon_hosts.join(", ");
+        let gdrive_path_input = settings.google_drive_path.clone().unwrap_or_default();
         let mut app = Self {
-            watch: WatchPanel::new(),
+            watch: WatchPanel::new(cc.egui_ctx.clone()),
             settings,
             library,
             view: View::Postmatch,
@@ -323,8 +373,13 @@ impl App {
             checklist_match_input: String::new(),
             checklist_state: None,
             live: Arc::new(Mutex::new(LiveStatus::default())),
+            sandbox_wake: Arc::new(tokio::sync::Notify::new()),
             last_seen_utility: None,
             utility_started: None,
+            pending_prematch: None,
+            prematch_updated_at: None,
+            last_prematch_sig: None,
+            last_watch_utility: (None, None, None),
             game_piece_sent: false,
             last_live_report_key: None,
             last_published_key: None,
@@ -339,12 +394,22 @@ impl App {
             logo,
             robot_input,
             photon_input,
+            gdrive_path_input,
             settings_show_all_days: false,
             staged_at_launch: update::ready_at_launch().is_some(),
             update: update::start(),
+            gdrive_auth: Arc::new(Mutex::new(GdriveAuthUi::default())),
+            diag_ui: Arc::new(Mutex::new(DiagUi::default())),
             last_input: Instant::now(),
             opened_at: Instant::now(),
         };
+        crate::diagnostics::record(
+            "app_start",
+            serde_json::json!({
+                "sandboxed": settings::is_sandboxed(),
+                "robot_host": sync::default_robot_host(),
+            }),
+        );
         app.refresh();
         app
     }
@@ -353,8 +418,37 @@ impl App {
         self.live.lock().map(|st| st.clone()).unwrap_or_default()
     }
 
-    /// Did Sync move on since the last `refresh` (new Report, Match or Utility Mode state)?
+    fn effective_utility_mode(&self, live: &LiveStatus) -> Option<String> {
+        if self.watch.current.connected {
+            self.watch.current.utility_mode.clone()
+        } else {
+            live.active_utility_mode.clone()
+        }
+    }
+
+    fn effective_game_piece_prompt(&self, live: &LiveStatus) -> Option<String> {
+        if self.watch.current.connected {
+            self.watch.current.game_piece_prompt.clone()
+        } else {
+            live.game_piece_prompt.clone()
+        }
+    }
+
+    fn effective_analyzing_mode(&self, live: &LiveStatus) -> Option<String> {
+        self.pending_prematch
+            .as_ref()
+            .map(|p| p.mode.clone())
+            .or_else(|| live.analyzing_utility_mode.clone())
+    }
+
+    /// Did Sync or live NT4 move on since the last `refresh` (new Report, Match or Utility Mode state)?
     fn live_moved(&self) -> bool {
+        if self.watch.current.utility_mode != self.last_watch_utility.0
+            || self.watch.current.utility_step != self.last_watch_utility.1
+            || self.watch.current.game_piece_prompt != self.last_watch_utility.2
+        {
+            return true;
+        }
         let Ok(st) = self.live.lock() else {
             return false;
         };
@@ -369,19 +463,23 @@ impl App {
             || st.postmatch_note != a.postmatch_note
     }
 
-    fn start_sync(&mut self) {
+    fn start_sync(&mut self, ctx: egui::Context) {
         if self.sync_started {
             return;
         }
         self.sync_started = true;
         // The simulator owns its sandbox. Its Sync must end with the window.
         if !settings::is_sandboxed() {
-            crate::background::attach(Arc::clone(&self.live));
+            crate::background::attach_with_notify(Arc::clone(&self.live), move || {
+                ctx.request_repaint();
+            });
             return;
         }
         let live = Arc::clone(&self.live);
+        let wake = Arc::clone(&self.sandbox_wake);
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
         std::thread::spawn(move || {
-            if let Err(err) = sync::run_sandbox_watch(live) {
+            if let Err(err) = sync::run_sandbox_watch_with_wake(live, wake, on_update) {
                 eprintln!("sync: {err}");
             }
         });
@@ -482,18 +580,46 @@ impl App {
     fn refresh(&mut self) {
         let live = self.live();
         self.shown = live.clone();
+        self.last_watch_utility = (
+            self.watch.current.utility_mode.clone(),
+            self.watch.current.utility_step.clone(),
+            self.watch.current.game_piece_prompt.clone(),
+        );
 
-        // A Utility Mode started on the robot: Prematch takes over, and its timer starts.
-        if live.active_utility_mode.is_some() && live.active_utility_mode != self.last_seen_utility
-        {
+        let active_utility = self.effective_utility_mode(&live);
+        let active_prompt = self.effective_game_piece_prompt(&live);
+
+        // A Utility Mode started on the robot: Prematch takes over immediately, and its timer starts.
+        if active_utility.is_some() && active_utility != self.last_seen_utility {
+            if let Some(mode) = &active_utility {
+                crate::diagnostics::record("utility_start", serde_json::json!({ "mode": mode }));
+            }
             self.view = View::Prematch;
             self.utility_started = Some(Instant::now());
+            self.pending_prematch = None;
         }
-        if live.active_utility_mode.is_none() {
+        // A Utility Mode just ended: hold on "Checking…" and wake Sync immediately so the
+        // screen never flashes back to the stale previous report.
+        if active_utility.is_none() {
+            if let Some(prev) = self.last_seen_utility.clone() {
+                let run_ms = self.utility_started.map(|t| t.elapsed().as_millis() as u64);
+                crate::diagnostics::record(
+                    "utility_end",
+                    serde_json::json!({ "mode": prev, "run_ms": run_ms }),
+                );
+                self.pending_prematch = Some(PendingPrematch {
+                    mode: prev.clone(),
+                    ended_at: Instant::now(),
+                    baseline_report_seq: live.report_seq,
+                    baseline_sig: prematch_sig(self.prematch_session.as_ref()),
+                });
+                crate::background::request_sync_now(Some(&prev));
+                self.sandbox_wake.notify_one();
+            }
             self.utility_started = None;
         }
-        self.last_seen_utility = live.active_utility_mode.clone();
-        if live.game_piece_prompt.is_none() {
+        self.last_seen_utility = active_utility;
+        if active_prompt.is_none() {
             self.game_piece_sent = false;
         }
 
@@ -506,6 +632,7 @@ impl App {
 
         // A brand-new Postmatch from Sync: show it, whatever tab the pit crew was on.
         let live_report = live.last_report.clone();
+        let mut live_prematch_arrived = false;
         if let Some((dir, rep)) = &live_report {
             let key = format!("{}|{}|{}", live.report_seq, dir.display(), rep.kind);
             if self.last_live_report_key.as_deref() != Some(key.as_str()) {
@@ -513,6 +640,8 @@ impl App {
                 if rep.kind == "postmatch" && self.settings.opened_folder.is_none() {
                     self.view = View::Postmatch;
                     self.picked = None;
+                } else if rep.kind == "prematch" {
+                    live_prematch_arrived = true;
                 }
             }
         }
@@ -537,7 +666,7 @@ impl App {
         }
 
         // Prematch source: newest Prematch Report from Sync or recent Library Prematch.
-        if let Some((day_dir, rep)) = live_report {
+        if let Some((day_dir, rep)) = &live_report {
             if rep.kind == "prematch" {
                 let label = rep
                     .utility_mode
@@ -551,7 +680,7 @@ impl App {
                     postmatch: None,
                     ended_unix: Some(now_unix()),
                 });
-                self.auto_publish_if_new(&day_dir, &rep);
+                self.auto_publish_if_new(day_dir, rep);
             } else if self.settings.opened_folder.is_none() && self.picked.is_none() {
                 let label = match (&rep.event, &rep.match_number) {
                     (Some(e), Some(n)) => format!("{e} {n}"),
@@ -566,11 +695,52 @@ impl App {
                     postmatch: Some(rep.clone()),
                     ended_unix: Some(now_unix()),
                 });
-                self.auto_publish_if_new(&day_dir, &rep);
+                self.auto_publish_if_new(day_dir, rep);
             }
         } else {
             self.prematch_session = recent.prematch;
         }
+
+        let current_sig = prematch_sig(self.prematch_session.as_ref());
+        if let Some(pending) = &self.pending_prematch {
+            let sync_delivered = live.report_seq != pending.baseline_report_seq
+                && live_report
+                    .as_ref()
+                    .is_some_and(|(_, r)| r.kind == "prematch");
+            let scan_delivered = current_sig.is_some() && current_sig != pending.baseline_sig;
+            let timed_out = pending.ended_at.elapsed() >= Duration::from_secs(30);
+            let sync_gave_note = live.prematch_note.is_some()
+                && live.analyzing_utility_mode.is_none()
+                && pending.ended_at.elapsed() >= Duration::from_secs(2);
+            if sync_delivered || scan_delivered {
+                let latency_ms = pending.ended_at.elapsed().as_millis() as u64;
+                let verdict = self
+                    .prematch_session
+                    .as_ref()
+                    .and_then(|s| s.prematch.as_ref())
+                    .map(|r| r.verdict.as_str());
+                crate::diagnostics::record(
+                    "prematch_ready",
+                    serde_json::json!({
+                        "mode": pending.mode,
+                        "latency_ms": latency_ms,
+                        "verdict": verdict,
+                    }),
+                );
+                self.pending_prematch = None;
+                self.prematch_updated_at = Some(Instant::now());
+                self.view = View::Prematch;
+            } else if timed_out || sync_gave_note {
+                self.pending_prematch = None;
+            }
+        } else if live_prematch_arrived
+            || (self.last_prematch_sig.is_some()
+                && current_sig.is_some()
+                && current_sig != self.last_prematch_sig)
+        {
+            self.prematch_updated_at = Some(Instant::now());
+        }
+        self.last_prematch_sig = current_sig;
 
         // Suggest the next Match number for the Checklist once a Match has run.
         if self.checklist_match_input.trim().is_empty() {
@@ -721,8 +891,8 @@ impl App {
         update::hold_reason(&update::Moment {
             fms_attached: live.fms_attached,
             match_pending: live.match_pending,
-            utility_mode: live.active_utility_mode.is_some()
-                || live.analyzing_utility_mode.is_some(),
+            utility_mode: self.effective_utility_mode(live).is_some()
+                || self.effective_analyzing_mode(live).is_some(),
             syncing: live.phase.starts_with("Syncing")
                 || live.phase.starts_with("Analyzing")
                 || live.cloud.state == sync::CloudState::BackingUp,
@@ -793,6 +963,22 @@ fn same_entry(a: &SessionEntry, b: &SessionEntry) -> bool {
     a.path == b.path && a.label == b.label && a.kind == b.kind
 }
 
+fn prematch_sig(session: Option<&SessionEntry>) -> Option<String> {
+    let s = session?;
+    let r = s.prematch.as_ref().or_else(|| s.latest_report())?;
+    let first_failure = r.failures.first().map(|f| f.detail.as_str()).unwrap_or("");
+    Some(format!(
+        "{}|{:?}|{}|{:?}|{}|{}|{}",
+        s.path.display(),
+        r.utility_mode,
+        r.verdict,
+        s.ended_unix,
+        r.failures.len(),
+        r.measurements.len(),
+        first_failure
+    ))
+}
+
 fn next_match_label(current: &str) -> Option<String> {
     let trimmed = current.trim();
     if let Ok(n) = trimmed.parse::<u32>() {
@@ -806,26 +992,36 @@ fn next_match_label(current: &str) -> Option<String> {
 
 struct WatchPanel {
     _alive: Arc<()>,
-    updates: std::sync::mpsc::Receiver<crate::live_watch::Snapshot>,
+    clear_handle: crate::live_watch::ClearHandle,
+    cleared_gen: u64,
+    updates: std::sync::mpsc::Receiver<(u64, crate::live_watch::Snapshot)>,
     current: crate::live_watch::Snapshot,
     toast: Option<(Instant, String)>,
 }
 
 impl WatchPanel {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
         let (tx, updates) = std::sync::mpsc::channel();
         let alive = Arc::new(());
         let owner = Arc::downgrade(&alive);
+        let clear_handle = crate::live_watch::ClearHandle::default();
+        let worker_clear = clear_handle.clone();
         let host = sync::default_robot_host();
+        let diag_port = if settings::load().live_watch_diag || settings::is_sandboxed() {
+            crate::phoenix::DIAG_PORT
+        } else {
+            0
+        };
         std::thread::spawn(move || {
             let mut last = crate::live_watch::Snapshot::default();
+            let mut last_gen = 0u64;
             let mut led: Option<tokio::task::JoinHandle<()>> = None;
-            crate::live_watch::watch(&host, crate::phoenix::DIAG_PORT, |state| {
+            crate::live_watch::watch_with_clear(&host, diag_port, worker_clear, |gen, state| {
                 if owner.upgrade().is_none() {
                     return false;
                 }
-                if *state != last {
-                    if !state.connected || state.fms != Some(false) {
+                if gen != last_gen || *state != last {
+                    if !state.connected || state.fms != Some(false) || state.failures.is_empty() {
                         if let Some(task) = led.take() {
                             task.abort();
                         }
@@ -858,30 +1054,48 @@ impl WatchPanel {
                             }
                         }));
                     }
+                    last_gen = gen;
                     last = state.clone();
-                    if tx.send(last.clone()).is_err() {
+                    if tx.send((gen, last.clone())).is_err() {
                         return false;
                     }
+                    ctx.request_repaint();
                 }
                 true
             });
         });
         Self {
             _alive: alive,
+            clear_handle,
+            cleared_gen: 0,
             updates,
             current: Default::default(),
             toast: None,
         }
     }
 
+    fn clear(&mut self) {
+        self.cleared_gen = self.clear_handle.request();
+        self.current.failures.clear();
+        self.toast = None;
+    }
+
     fn poll(&mut self) {
-        while let Ok(next) = self.updates.try_recv() {
-            if next.fms != self.current.fms {
+        while let Ok((gen, next)) = self.updates.try_recv() {
+            if gen < self.cleared_gen {
+                continue;
+            }
+            if next.fms != self.current.fms || next.failures.is_empty() {
                 self.toast = None;
             }
             let count = self.current.failures.len();
             if next.failures.len() > count {
-                self.toast = Some((Instant::now(), next.failures[count..].join("\n")));
+                let new_text = next.failures[count..].join("\n");
+                crate::diagnostics::record(
+                    "live_watch_fail",
+                    serde_json::json!({ "fms": next.fms, "failures": &next.failures[count..] }),
+                );
+                self.toast = Some((Instant::now(), new_text));
                 #[cfg(windows)]
                 {
                     #[link(name = "user32")]
@@ -954,17 +1168,17 @@ impl WatchPanel {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.sync_started {
-            self.start_sync();
+            self.start_sync(ctx.clone());
         }
         if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
             self.staged_at_launch = false;
             self.last_input = Instant::now();
         }
+        self.watch.poll();
         if self.last_scan.elapsed() > Duration::from_millis(600) || self.live_moved() {
             self.refresh();
             self.maybe_apply_update(ctx, false);
         }
-        self.watch.poll();
         update::mark_started(self.opened_at.elapsed());
         ctx.request_repaint_after(Duration::from_millis(300));
         resize_edges(ctx);
@@ -1058,6 +1272,9 @@ fn header(ui: &mut Ui, app: &mut App) {
 
             let watch_bad = !app.watch.current.failures.is_empty();
             let watch_live = app.watch.current.connected && !app.watch.current.observed.is_empty();
+            let active_utility = app.effective_utility_mode(&live);
+            let analyzing_utility = app.effective_analyzing_mode(&live);
+            let prematch_busy = active_utility.is_some() || analyzing_utility.is_some();
 
             for (v, label) in [
                 (View::Postmatch, "Postmatch"),
@@ -1084,6 +1301,7 @@ fn header(ui: &mut Ui, app: &mut App) {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let tab_dot = match v {
+                    View::Prematch if prematch_busy => Some(ICE),
                     View::Wiring if wiring_bad => Some(RED),
                     View::Live if watch_bad => Some(RED),
                     View::Live if watch_live => Some(GREEN),
@@ -1104,15 +1322,20 @@ fn header(ui: &mut Ui, app: &mut App) {
                     );
                     ui.painter().rect_filled(bar, 0.0, ICE);
                 }
-                if resp.clicked() {
+                if resp.clicked() && app.view != v {
                     app.view = v;
+                    crate::diagnostics::record("tab_view", serde_json::json!({ "tab": label }));
                 }
                 ui.add_space(10.0);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.scope(window_buttons);
-                ui.add_space(16.0);
+                if !cfg!(target_os = "macos") {
+                    ui.scope(window_buttons);
+                    ui.add_space(16.0);
+                } else {
+                    ui.add_space(20.0);
+                }
                 // Right to left: LEDs, logs, robot. Short on room: dots only, words on hover.
                 let cloud = app.live().cloud;
                 let (cloud_text, cloud_color) = settings_page::cloud_summary(&cloud);
@@ -1151,10 +1374,10 @@ fn header(ui: &mut Ui, app: &mut App) {
                 }
                 ui.add_space(14.0);
 
-                let robot_up = live.phase != "Waiting for robot";
-                if let Some(mode) = &live.active_utility_mode {
+                let robot_up = live.phase != "Waiting for robot" || app.watch.current.connected;
+                if let Some(mode) = &active_utility {
                     status_item(ui, Status::Pulse(ICE), &format!("Running {mode}"));
-                } else if let Some(mode) = &live.analyzing_utility_mode {
+                } else if let Some(mode) = &analyzing_utility {
                     status_item(ui, Status::Spin, &format!("Checking {mode}"));
                 } else if live.phase.starts_with("Syncing") || live.phase.starts_with("Analyzing") {
                     status_item(ui, Status::Spin, "Syncing logs");
@@ -1469,17 +1692,33 @@ fn ago(unix: i64) -> String {
 
 /// "CANCMP · Q17", "Q17", or the Utility Mode for a Prematch.
 fn match_name(r: &SavedReport) -> String {
-    let number = r.match_number.as_deref().map(|n| {
-        if n.chars().all(|c| c.is_ascii_digit()) {
-            format!("Q{n}")
-        } else {
-            n.to_string()
+    if r.kind == "prematch" {
+        if let Some(mode) = r
+            .utility_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return mode.to_string();
         }
-    });
-    match (&r.event, number) {
+    }
+    let event = r.event.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let number = r
+        .match_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(|n| {
+            if n.chars().all(|c| c.is_ascii_digit()) {
+                format!("Q{n}")
+            } else {
+                n.to_string()
+            }
+        });
+    match (event, number) {
         (Some(e), Some(n)) => format!("{n} · {e}"),
         (None, Some(n)) => n,
-        (Some(e), None) => e.clone(),
+        (Some(e), None) => e.to_string(),
         (None, None) => r.utility_mode.clone().unwrap_or_else(|| "Prematch".into()),
     }
 }
@@ -1529,7 +1768,7 @@ fn live_watch_check_note(check: &str) -> &'static str {
         "Device dropout" => "Devices that were answering and stopped mid-run",
         "Brownout" => "Controller voltage brownout or brownout fault count rose",
         "CAN bus off" => "CAN bus went bus-off or fault count rose",
-        "Comms disable" => "Driver Station comms disable count rose (roboRIO)",
+        "Comms disable" => "Driver Station comms lost while enabled",
         "Code crash" => "Unhandled exception or robot program quit unexpectedly",
         "Robot program restarted" => "Robot program started again while connected",
         "Mixed firmware" => "Devices of one model running different firmware (pit only)",
@@ -1641,7 +1880,11 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                         "Match mode (FMS attached): listening on read-only NT4 only, with no diagnostic scans."
                     }
                     (_, Some(false)) => {
-                        "Pit mode: watching NT4, robot console output, and Phoenix diagnostics."
+                        if app.settings.live_watch_diag || settings::is_sandboxed() {
+                            "Pit mode: watching NT4, robot console, and Phoenix diagnostics."
+                        } else {
+                            "Pit mode: watching NT4 and robot console (Phoenix diagnostics off)."
+                        }
                     }
                     _ => "Connected to robot NT4, waiting for FMS status.",
                 };
@@ -1660,10 +1903,30 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                 {
                     settings::save(&app.settings);
                 }
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut app.settings.live_watch_diag,
+                        RichText::new("Poll Phoenix diagnostics (:1250) in the pit")
+                            .color(TEXT)
+                            .size(13.5),
+                    )
+                    .changed()
+                {
+                    settings::save(&app.settings);
+                    app.watch = WatchPanel::new(ui.ctx().clone());
+                }
+                ui.label(
+                    RichText::new(
+                        "Off by default: Phoenix 26.70 alpha can crash the SystemCore JVM when port 1250 is polled.",
+                    )
+                    .color(DIM)
+                    .size(12.0),
+                );
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(
-                        "Zero-setup checks. Failures stay latched for the current run and clear when a Match starts or ends.",
+                        "Zero-setup checks. In the pit, a disabled restart or code deploy starts a fresh session; Match failures stay latched until the Match ends.",
                     )
                     .color(DIM)
                     .size(12.5),
@@ -1673,12 +1936,19 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
             if !s.failures.is_empty() {
                 card(RED_BG, RED_EDGE).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Active failures")
-                            .color(RED)
-                            .size(19.0)
-                            .strong(),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Active failures")
+                                .color(RED)
+                                .size(19.0)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary(ui, "Clear").clicked() {
+                                app.watch.clear();
+                            }
+                        });
+                    });
                     ui.add_space(10.0);
                     for (i, failure) in s.failures.iter().enumerate() {
                         if i > 0 {
@@ -1821,7 +2091,13 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
         if col == 0 {
             if !pending {
                 if let Some(session) = &app.postmatch_session {
-                    verdict_card(ui, session, session.latest_report(), app.deploy().is_some());
+                    verdict_card(
+                        ui,
+                        session,
+                        session.latest_report(),
+                        app.deploy().is_some(),
+                        false,
+                    );
                     ui.add_space(16.0);
                 }
             }
@@ -1938,6 +2214,7 @@ fn verdict_card(
     session: &SessionEntry,
     report: Option<&SavedReport>,
     has_deploy: bool,
+    just_updated: bool,
 ) {
     let (fill, edge, color, word, sub_color) = match report {
         Some(r) if r.is_red() => (
@@ -1967,7 +2244,13 @@ fn verdict_card(
         .unwrap_or_else(|| session.label.clone());
     card(fill, edge).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).color(sub_color).size(14.0).strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).color(sub_color).size(14.0).strong());
+            if just_updated {
+                ui.add_space(6.0);
+                badge(ui, "Updated just now", ICE, Color32::from_rgb(42, 35, 0));
+            }
+        });
         ui.add_space(4.0);
         let size = if word.len() > 5 { 44.0 } else { 88.0 };
         ui.label(
@@ -2918,6 +3201,14 @@ fn silences_card(
 
 fn prematch_view(ui: &mut Ui, app: &mut App) {
     let live = app.shown.clone();
+    let active_utility = app.effective_utility_mode(&live);
+    let active_prompt = app.effective_game_piece_prompt(&live);
+    let active_step = app.watch.current.utility_step.clone();
+    let analyzing_utility = app.effective_analyzing_mode(&live);
+    let analyzing_elapsed = app.pending_prematch.as_ref().map(|p| p.ended_at.elapsed());
+    let just_updated = app
+        .prematch_updated_at
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(12));
     let mut action = BodyAction::default();
     let side_w = 420.0;
     let utility_elapsed = app.utility_started.map(|t| t.elapsed());
@@ -2926,10 +3217,10 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
             checklist_card(ui, app);
             return;
         }
-        if let (Some(mode), Some(prompt)) = (&live.active_utility_mode, &live.game_piece_prompt) {
+        if let (Some(mode), Some(prompt)) = (&active_utility, &active_prompt) {
             game_piece_card(ui, mode, prompt, app.game_piece_sent, &mut action);
             ui.ctx().request_repaint_after(Duration::from_millis(250));
-        } else if let Some(mode) = &live.active_utility_mode {
+        } else if let Some(mode) = &active_utility {
             card(CARD, YELLOW_EDGE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -2944,18 +3235,34 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 ui.add_space(4.0);
                 let secs = utility_elapsed.map(|d| d.as_secs_f64()).unwrap_or(0.0);
                 ui.label(RichText::new(mmss(secs)).color(TEXT).size(64.0).strong());
+                if let Some(step) = &active_step {
+                    ui.label(
+                        RichText::new(format!("Step: {step}"))
+                            .color(ICE)
+                            .size(16.0)
+                            .strong(),
+                    );
+                    ui.add_space(2.0);
+                }
                 ui.label(RichText::new("Keep hands clear.").color(MUTED).size(15.0));
             });
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-        } else if let Some(mode) = &live.analyzing_utility_mode {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        } else if let Some(mode) = &analyzing_utility {
             card(CARD, YELLOW_EDGE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(44.0).color(ICE));
                     ui.add_space(10.0);
                     ui.vertical(|ui| {
+                        let sub = match analyzing_elapsed {
+                            Some(d) => format!(
+                                "{mode} finished · syncing & checking ({:.0}s)",
+                                d.as_secs_f64()
+                            ),
+                            None => format!("{mode} finished · checking the robot"),
+                        };
                         ui.label(
-                            RichText::new(format!("{mode} finished · checking the robot"))
+                            RichText::new(sub)
                                 .color(Color32::from_rgb(207, 198, 128))
                                 .size(14.0)
                                 .strong(),
@@ -2964,6 +3271,7 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                     });
                 });
             });
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
         } else if let Some(note) = &live.prematch_note {
             card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -2981,7 +3289,10 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 .prematch
                 .as_ref()
                 .or_else(|| session.latest_report());
-            verdict_card(ui, session, report, app.deploy().is_some());
+            verdict_card(ui, session, report, app.deploy().is_some(), just_updated);
+            if just_updated {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
             ui.add_space(18.0);
             if let Some(r) = report {
                 report_body(ui, r, &app.silences, "pre", &mut action);
@@ -3339,17 +3650,22 @@ mod tests {
         let (tx, updates) = std::sync::mpsc::channel();
         let mut panel = WatchPanel {
             _alive: Arc::new(()),
+            clear_handle: Default::default(),
+            cleared_gen: 0,
             updates,
             current: Default::default(),
             toast: None,
         };
         let ctx = egui::Context::default();
-        tx.send(crate::live_watch::Snapshot {
-            connected: true,
-            fms: Some(false),
-            failures: vec!["Brownout".into()],
-            ..Default::default()
-        })
+        tx.send((
+            0,
+            crate::live_watch::Snapshot {
+                connected: true,
+                fms: Some(false),
+                failures: vec!["Brownout".into()],
+                ..Default::default()
+            },
+        ))
         .unwrap();
         let rendered = ctx.run(Default::default(), |ctx| {
             panel.poll();
@@ -3360,11 +3676,42 @@ mod tests {
             panel.toast.as_ref().map(|(_, text)| text.as_str()),
             Some("Brownout")
         );
-        tx.send(crate::live_watch::Snapshot {
-            connected: true,
-            fms: Some(true),
-            ..Default::default()
-        })
+        panel.clear();
+        assert!(panel.toast.is_none());
+        assert!(panel.current.failures.is_empty());
+        // Pre-clear snapshots still in the channel are ignored.
+        tx.send((
+            0,
+            crate::live_watch::Snapshot {
+                connected: true,
+                fms: Some(false),
+                failures: vec!["Brownout".into()],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        panel.poll();
+        assert!(panel.current.failures.is_empty());
+        tx.send((
+            1,
+            crate::live_watch::Snapshot {
+                connected: true,
+                fms: Some(false),
+                failures: vec!["Brownout".into()],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        panel.poll();
+        assert_eq!(panel.current.failures, vec!["Brownout"]);
+        tx.send((
+            1,
+            crate::live_watch::Snapshot {
+                connected: true,
+                fms: Some(true),
+                ..Default::default()
+            },
+        ))
         .unwrap();
         let _ = ctx.run(Default::default(), |ctx| {
             panel.poll();
@@ -3405,5 +3752,23 @@ mod tests {
             "Auto 0:04, Teleop 0:45, 1:10"
         );
         assert_eq!(when_text(&clock, &[[133.5, 141.5]]), "Teleop 2:14 for 8 s");
+    }
+
+    #[test]
+    fn match_name_uses_utility_mode_for_prematch_even_with_empty_event_and_zero_match() {
+        let rep = SavedReport {
+            kind: "prematch".into(),
+            verdict: "green".into(),
+            event: Some(String::new()),
+            match_number: Some("0".into()),
+            utility_mode: Some("SelfTestFriction".into()),
+            failures: vec![],
+            silenced: vec![],
+            eval_ms: None,
+            wiring: None,
+            clock: None,
+            measurements: vec![],
+        };
+        assert_eq!(match_name(&rep), "SelfTestFriction");
     }
 }

@@ -47,6 +47,10 @@ fn backup_request_path() -> PathBuf {
     settings::app_data_dir().join("sync-backup-now")
 }
 
+fn sync_request_path() -> PathBuf {
+    settings::app_data_dir().join("sync-now")
+}
+
 pub fn log_path() -> PathBuf {
     settings::app_data_dir().join("sync.log")
 }
@@ -142,6 +146,28 @@ pub fn take_backup_request() -> bool {
     fs::remove_file(backup_request_path()).is_ok()
 }
 
+/// Wake Sync immediately (e.g. the instant a Utility Mode ends on live NT4).
+pub fn request_sync_now(utility_mode: Option<&str>) {
+    let path = sync_request_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, utility_mode.unwrap_or(""));
+}
+
+/// Returns `Some(mode)` if the app asked Sync to run immediately since the last check.
+pub fn take_sync_request() -> Option<Option<String>> {
+    let path = sync_request_path();
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let trimmed = text.trim();
+    Some((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
+pub fn sync_request_pending() -> bool {
+    sync_request_path().exists()
+}
+
 #[derive(Serialize, Deserialize)]
 struct StatusFile {
     pid: u32,
@@ -200,7 +226,7 @@ pub fn run(watch: impl FnOnce(Arc<Mutex<LiveStatus>>) -> Result<()>) -> Result<E
                     last = text;
                     last_write = Instant::now();
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(25));
             }
         });
     }
@@ -263,29 +289,68 @@ pub fn login_command(exe: &Path) -> String {
     )
 }
 
-/// Register the installed binary for this Windows user. Reinstall updates the same value.
+/// Register the installed binary to run background Sync at login.
 pub fn install(exe: &Path) -> Result<()> {
-    let output = std::process::Command::new("reg.exe")
-        .args([
-            "add",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-            "/v",
-            "PenguinQualitySync",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &login_command(exe),
-            "/f",
-        ])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "registering Sync at login: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("reg.exe")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "PenguinQualitySync",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &login_command(exe),
+                "/f",
+            ])
+            .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "registering Sync at login: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        install_macos_launch_agent(exe)?;
     }
     start(exe)
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_launch_agent(exe: &Path) -> Result<()> {
+    let home = std::env::var_os("HOME").ok_or("HOME not set")?;
+    let agents = PathBuf::from(home).join("Library").join("LaunchAgents");
+    fs::create_dir_all(&agents)?;
+    let plist_path = agents.join("org.team6238.penguinquality.sync.plist");
+    let exe_str = exe
+        .display()
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+           <key>Label</key><string>org.team6238.penguinquality.sync</string>\n\
+           <key>ProgramArguments</key>\n\
+           <array>\n\
+             <string>{exe_str}</string>\n\
+             <string>sync</string>\n\
+             <string>--background</string>\n\
+           </array>\n\
+           <key>RunAtLoad</key><true/>\n\
+         </dict>\n\
+         </plist>\n"
+    );
+    fs::write(&plist_path, plist)?;
+    Ok(())
 }
 
 /// Also used after replacing the installed executable. Never inherit the installer's pipes.
@@ -327,10 +392,17 @@ fn sync_exe() -> Option<PathBuf> {
 /// running. Fields the app sets itself (the LED word after it publishes) are kept until Sync
 /// reports a new one.
 pub fn attach(live: Arc<Mutex<LiveStatus>>) {
+    attach_with_notify(live, || {});
+}
+
+/// Like [`attach`], calling `on_update` whenever a fresher status arrives so the GUI repaints
+/// immediately instead of waiting for its idle timer.
+pub fn attach_with_notify(live: Arc<Mutex<LiveStatus>>, on_update: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let mut last_start: Option<Instant> = None;
         let mut sync_led: Option<String> = None;
         let mut update_pause = None;
+        let mut last_json: Option<String> = None;
         loop {
             let requested = live.lock().is_ok_and(|st| st.update_requested);
             if requested {
@@ -343,6 +415,7 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
                 if let Ok(mut st) = live.lock() {
                     st.update_paused = update_pause.is_some();
                 }
+                on_update();
                 // Keep the pause lock through the executable swap and startup trial.
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
@@ -351,8 +424,15 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
             if let Ok(mut st) = live.lock() {
                 st.update_paused = false;
             }
+            let mut fast_poll = sync_request_pending();
             match read_status() {
                 Some(fresh) => {
+                    let next_json = serde_json::to_string(&fresh).ok();
+                    let changed = next_json != last_json;
+                    fast_poll |= fresh.active_utility_mode.is_some()
+                        || fresh.analyzing_utility_mode.is_some()
+                        || fresh.phase.starts_with("Analyzing")
+                        || fresh.phase.starts_with("Syncing");
                     if let Ok(mut st) = live.lock() {
                         let led = if fresh.last_led != sync_led {
                             fresh.last_led.clone()
@@ -362,6 +442,10 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
                         sync_led = fresh.last_led.clone();
                         apply_sync_snapshot(&mut st, fresh);
                         st.last_led = led;
+                    }
+                    if changed {
+                        last_json = next_json;
+                        on_update();
                     }
                 }
                 None => {
@@ -380,7 +464,7 @@ pub fn attach(live: Arc<Mutex<LiveStatus>>) {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(if fast_poll { 30 } else { 250 }));
         }
     });
 }
@@ -486,5 +570,35 @@ mod tests {
             )),
             r#"conhost.exe --headless "C:\Users\Ryan Le\PenguinQuality\bin\penguin-quality.exe" sync --background"#
         );
+    }
+
+    #[test]
+    fn sync_request_round_trips_and_clears() {
+        const CHILD: &str = "PQ_SYNC_REQ_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir().join(format!("pq-sync-now-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&home);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "background::tests::sync_request_round_trips_and_clears",
+                ])
+                .env(CHILD, "1")
+                .env("PENGUIN_QUALITY_HOME", &home)
+                .status()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(take_sync_request(), None);
+        request_sync_now(Some("SelfTestFriction"));
+        assert_eq!(
+            take_sync_request(),
+            Some(Some("SelfTestFriction".to_string()))
+        );
+        assert_eq!(take_sync_request(), None);
+        request_sync_now(None);
+        assert_eq!(take_sync_request(), Some(None));
     }
 }

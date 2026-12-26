@@ -2,7 +2,7 @@
 
 use penguin_quality::report::{self, Result};
 use penguin_quality::{
-    backtest, migrate, nt, phoenix, settings, shortcut, sync, timeline, ui, update,
+    backtest, diagnostics, migrate, nt, phoenix, settings, shortcut, sync, timeline, ui, update,
 };
 use std::env;
 use std::path::PathBuf;
@@ -11,6 +11,12 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     report::enable_ansi();
     let args: Vec<String> = env::args().skip(1).collect();
+    let role = match args.first().map(String::as_str) {
+        Some("sync") => "sync",
+        None => "gui",
+        _ => "cli",
+    };
+    diagnostics::install_panic_hook(role);
     match args.first().map(String::as_str) {
         Some("sync") => match sync::run(&args[1..]) {
             Ok(code) => code,
@@ -65,6 +71,22 @@ fn main() -> ExitCode {
             println!("penguin-quality {}", update::VERSION);
             ExitCode::SUCCESS
         }
+        Some("--export-ico") => {
+            let Some(dest) = args.get(1) else {
+                eprintln!("usage: penguin-quality --export-ico <path.ico>");
+                return ExitCode::from(2);
+            };
+            match std::fs::write(
+                dest,
+                penguin_quality::icon::ico_bytes(penguin_quality::icon::Variant::App),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         Some("report") | Some("--help") | Some("-h") => match run_report(&args) {
             Ok(code) => code,
             Err(err) => {
@@ -80,6 +102,9 @@ fn main() -> ExitCode {
             }
         },
         None => {
+            if shortcut::maybe_auto_install_on_launch() {
+                return ExitCode::SUCCESS;
+            }
             match ui::run() {
                 // The app may have closed itself to restart into an update.
                 Ok(()) => update::after_ui(),

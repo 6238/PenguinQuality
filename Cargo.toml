@@ -1,6 +1,6 @@
 [package]
 name = "penguin-quality"
-version = "0.1.1-beta.1"
+version = "0.2.0"
 edition = "2021"
 description = "Pit-crew Prematch and Postmatch checker"
 
@@ -9,8 +9,7 @@ cel = "0.16"
 chrono = "0.4"
 chrono-tz = "0.10"
 eframe = { version = "0.31", features = ["wgpu"] }
-# Direct3D 12 backend for wgpu on Windows (eframe only brings Vulkan there).
-wgpu = { version = "24", default-features = false, features = ["dx12"] }
+flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rfd = "0.15"
 rmpv = "1"
@@ -28,5 +27,10 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
 [target.'cfg(windows)'.dependencies]
+# Direct3D 12 backend for wgpu on Windows (eframe only brings Vulkan there).
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["metal"] }

@@ -660,10 +660,7 @@ fn hoot_cache_wpilog(hoot: &Path) -> Option<PathBuf> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())?;
     let stem = hoot.file_stem()?.to_str()?;
-    let cache = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("PenguinQuality")
+    let cache = crate::settings::app_data_dir()
         .join("hoot-cache")
         .join(format!("{stem}-{stamp}.wpilog"));
     cache.is_file().then_some(cache)
@@ -855,10 +852,27 @@ fn read_uint(bytes: &[u8]) -> u64 {
     n
 }
 
+pub fn is_crash_dump_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("crash_")
+        || lower.starts_with("hs_err_pid")
+        || lower.starts_with("replay_pid")
+        || lower == "core"
+        || lower.starts_with("core.")
+        || lower.ends_with(".mdmp")
+        || lower.ends_with(".dmp")
+}
+
 pub fn log_kind(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".hoot") {
         return Some("hoot");
+    }
+    if lower.starts_with("systemcore-os_") && lower.ends_with(".log") {
+        return Some("os");
+    }
+    if is_crash_dump_name(&lower) {
+        return Some("crash");
     }
     if lower.ends_with(".log") && lower.contains("photon") {
         return Some("photon");

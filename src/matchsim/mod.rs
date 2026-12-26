@@ -1320,6 +1320,8 @@ impl SimApp {
                 if button(ui, "Open sandbox folder", false, true) {
                     let _ = Command::new(if cfg!(windows) {
                         "explorer"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
                     } else {
                         "xdg-open"
                     })

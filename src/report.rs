@@ -606,6 +606,11 @@ pub struct Rule {
     when_enabled: Option<bool>,
     #[serde(rename = "when", default)]
     applies: RuleWhen,
+    /// Only run this Prematch Rule for a matching Utility Mode (case-insensitive).
+    #[serde(default)]
+    utility_mode: Option<String>,
+    #[serde(default)]
+    utility_modes: Vec<String>,
     #[serde(default)]
     on_missing: OnMissing,
     note: Option<String>,
@@ -713,6 +718,30 @@ impl Rule {
             SampleWindow::Enabled
         } else {
             SampleWindow::Full
+        }
+    }
+
+    fn has_utility_mode_filter(&self) -> bool {
+        self.utility_mode.is_some() || !self.utility_modes.is_empty()
+    }
+
+    fn matches_utility_mode_name(&self, mode: &str) -> bool {
+        self.utility_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(mode))
+            || self
+                .utility_modes
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(mode))
+    }
+
+    fn matches_utility_mode(&self, active_mode: Option<&str>, log_modes: &[String]) -> bool {
+        if !self.has_utility_mode_filter() {
+            return true;
+        }
+        match active_mode {
+            Some(m) => self.matches_utility_mode_name(m),
+            None => log_modes.iter().any(|m| self.matches_utility_mode_name(m)),
         }
     }
 }
@@ -1555,8 +1584,16 @@ impl SavedReport {
             } else {
                 "green".into()
             },
-            event: report.event.clone(),
-            match_number: report.match_number.clone(),
+            event: if kind == ReportKind::Prematch {
+                None
+            } else {
+                report.event.clone()
+            },
+            match_number: if kind == ReportKind::Prematch {
+                None
+            } else {
+                report.match_number.clone()
+            },
             utility_mode,
             failures: report
                 .failures()
@@ -1640,7 +1677,8 @@ pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Rep
         }),
         _ => None,
     };
-    let mut report = evaluate_log_filtered(path, ruleset, names, None, None, tl_ctx.as_ref())?;
+    let mut report =
+        evaluate_log_filtered(path, ruleset, names, None, None, None, tl_ctx.as_ref())?;
     if let Some(ctx) = tl_ctx.filter(|_| ruleset.rules.iter().any(|r| r.check == CheckKind::CanIds))
     {
         ds_errors_from_logs(
@@ -1661,6 +1699,7 @@ fn evaluate_log_filtered(
     ruleset: &Ruleset,
     names: &Names,
     kind: Option<ReportKind>,
+    utility_mode: Option<&str>,
     range: Option<&[(u64, u64)]>,
     tl_ctx: Option<&TimelineEvalCtx<'_>>,
 ) -> Result<Report> {
@@ -1681,6 +1720,11 @@ fn evaluate_log_filtered(
     for rule in &ruleset.rules {
         if let Some(k) = kind {
             if !rule.applies.runs(k) {
+                continue;
+            }
+        }
+        if let Some(mode) = utility_mode {
+            if !rule.matches_utility_mode(Some(mode), &[]) {
                 continue;
             }
         }
@@ -1709,7 +1753,9 @@ fn evaluate_log_filtered(
         .and_then(|f| log.series.get(f))
         .map(|s| true_intervals(s))
         .unwrap_or_default();
-    let utility_windows: Vec<(u64, u64)> = prematch_spans(&log, ruleset)
+    let pre_spans = prematch_spans(&log, ruleset);
+    let log_modes: Vec<String> = pre_spans.iter().map(|p| p.mode.clone()).collect();
+    let utility_windows: Vec<(u64, u64)> = pre_spans
         .into_iter()
         .map(|p| (p.start_us, p.end_us))
         .collect();
@@ -1746,6 +1792,9 @@ fn evaluate_log_filtered(
             if !rule.applies.runs(k) {
                 continue;
             }
+        }
+        if !rule.matches_utility_mode(utility_mode, &log_modes) {
+            continue;
         }
         let mut result = eval_rule(
             rule,
@@ -1970,6 +2019,14 @@ pub fn ruleset_utility_mode_field(ruleset: &Ruleset) -> &str {
     ruleset.header.utility_mode_field()
 }
 
+/// Whether any Prematch Rule in `ruleset` reads `.hoot` files (`wiring` or `path_resistance`).
+pub fn ruleset_prematch_needs_hoot(ruleset: &Ruleset) -> bool {
+    ruleset.rules.iter().any(|r| {
+        r.applies.runs(ReportKind::Prematch)
+            && matches!(r.check, CheckKind::Wiring | CheckKind::PathResistance)
+    })
+}
+
 pub(crate) fn ruleset_rules(ruleset: &Ruleset) -> &[Rule] {
     &ruleset.rules
 }
@@ -2115,6 +2172,7 @@ pub fn maybe_write_session_reports(
         &ruleset,
         &names,
         Some(kind),
+        mode.as_deref(),
         range_arg,
         tl_ctx.as_ref(),
     )?;
@@ -2248,6 +2306,7 @@ pub(crate) fn evaluate_match_pieces(
             ruleset,
             names,
             Some(ReportKind::Postmatch),
+            None,
             Some(&range),
             tl_ctx.as_ref(),
         )?;
@@ -2888,6 +2947,18 @@ pub fn ruleset_enabled_field(ruleset: &Ruleset) -> &str {
 }
 
 pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<SavedReport>> {
+    maybe_write_day_reports_with_open(day, deploy, &HashSet::new())
+}
+
+/// Write any missing Postmatch/Prematch Reports in `day`. For `.wpilog` files listed in
+/// `open_wpilogs` (still actively being written by the live robot), trailing unclosed Utility Mode
+/// spans are skipped until the robot finishes the mode and clears `UtilityMode`, preventing a
+/// partial mid-run report from freezing on disk.
+pub fn maybe_write_day_reports_with_open(
+    day: &Path,
+    deploy: &Path,
+    open_wpilogs: &HashSet<String>,
+) -> Result<Option<SavedReport>> {
     let (ruleset, names) = load_deploy(deploy)?;
     let mut timeline = timeline::rebuild(day)?;
     let logs = discover_wpilogs(day)?;
@@ -2925,7 +2996,11 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
                 });
             }
         }
-        for pre in prematch_spans(&log, &ruleset) {
+        let include_unclosed = !wpilog
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| open_wpilogs.contains(n));
+        for pre in prematch_spans_opts(&log, &ruleset, include_unclosed) {
             prematches.push(FoundPrematch {
                 mode: pre.mode,
                 start_us: pre.start_us,
@@ -3010,6 +3085,7 @@ pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<Saved
             &ruleset,
             &names,
             Some(ReportKind::Prematch),
+            Some(&found.mode),
             Some(&range),
             tl_ctx.as_ref(),
         )?;
@@ -3259,6 +3335,14 @@ fn match_spans(log: &LogData, ruleset: &Ruleset) -> Vec<MatchSpan> {
 }
 
 fn prematch_spans(log: &LogData, ruleset: &Ruleset) -> Vec<PrematchSpan> {
+    prematch_spans_opts(log, ruleset, true)
+}
+
+fn prematch_spans_opts(
+    log: &LogData,
+    ruleset: &Ruleset,
+    include_unclosed: bool,
+) -> Vec<PrematchSpan> {
     let Some(series) = log
         .series
         .get(ruleset.header.utility_mode_field())
@@ -3299,12 +3383,14 @@ fn prematch_spans(log: &LogData, ruleset: &Ruleset) -> Vec<PrematchSpan> {
             (None, false) => {}
         }
     }
-    if let Some((t0, mode)) = cur {
-        out.push(PrematchSpan {
-            mode,
-            start_us: t0,
-            end_us: last_ts.max(t0 + 1),
-        });
+    if include_unclosed {
+        if let Some((t0, mode)) = cur {
+            out.push(PrematchSpan {
+                mode,
+                start_us: t0,
+                end_us: last_ts.max(t0 + 1),
+            });
+        }
     }
     out
 }
@@ -5856,6 +5942,8 @@ mod tests {
             window: None,
             when_enabled: Some(true),
             applies: RuleWhen::Both,
+            utility_mode: None,
+            utility_modes: Vec::new(),
             on_missing: OnMissing::Skip,
             note: None,
             min_amps: None,
@@ -5894,6 +5982,8 @@ mod tests {
             window: None,
             when_enabled: Some(true),
             applies: RuleWhen::Both,
+            utility_mode: None,
+            utility_modes: Vec::new(),
             on_missing: OnMissing::Skip,
             note: None,
             min_amps: None,
@@ -7292,5 +7382,76 @@ rules:
         println!(
             "parse+compile={parse_ms:.1}ms, eval_cold={eval_cold_ms:.1}ms, eval_warm_1000_cel={eval_warm_ms:.1}ms"
         );
+    }
+
+    #[test]
+    fn prematch_spans_skips_unclosed_span_when_log_is_open() {
+        let ruleset = parse_ruleset(
+            r#"
+name: test
+rules:
+  - id: dummy
+    title: Dummy
+    field: /X
+    check: last
+    op: gte
+    value: 0
+"#,
+        )
+        .unwrap();
+        let mut series = BTreeMap::new();
+        series.insert(
+            UTILITY_MODE_FIELD.to_string(),
+            Series::Text(vec![
+                (1_000_000, "SelfTestFeedforward".into()),
+                (5_000_000, "".into()),
+                (8_000_000, "SelfTestFriction".into()),
+                (10_000_000, "SelfTestFriction".into()),
+            ]),
+        );
+        let log = LogData {
+            leftover: 0,
+            series,
+        };
+        let open_spans = prematch_spans_opts(&log, &ruleset, false);
+        assert_eq!(open_spans.len(), 1);
+        assert_eq!(open_spans[0].mode, "SelfTestFeedforward");
+
+        let closed_spans = prematch_spans_opts(&log, &ruleset, true);
+        assert_eq!(closed_spans.len(), 2);
+        assert_eq!(closed_spans[1].mode, "SelfTestFriction");
+    }
+
+    #[test]
+    fn prematch_rule_utility_mode_filter_isolates_tests_in_same_log() {
+        let ruleset = parse_ruleset(
+            r#"
+name: test
+rules:
+  - id: ff_err
+    title: FF Error
+    field: /FF/Err
+    check: last
+    op: lte
+    value: 0.85
+    when: prematch
+    utility_mode: SelfTestFeedforward
+  - id: fric_r2
+    title: Friction R2
+    field: /Friction/R2
+    check: last
+    op: gte
+    value: 0.70
+    when: prematch
+    utility_mode: SelfTestFriction
+"#,
+        )
+        .unwrap();
+        assert!(ruleset.rules[0].matches_utility_mode(Some("SelfTestFeedforward"), &[]));
+        assert!(!ruleset.rules[0].matches_utility_mode(Some("SelfTestFriction"), &[]));
+        assert!(ruleset.rules[1].matches_utility_mode(Some("SelfTestFriction"), &[]));
+        assert!(!ruleset.rules[1].matches_utility_mode(Some("SelfTestFeedforward"), &[]));
+        assert!(ruleset.rules[1].matches_utility_mode(None, &["SelfTestFriction".into()]));
+        assert!(!ruleset.rules[0].matches_utility_mode(None, &["SelfTestFriction".into()]));
     }
 }

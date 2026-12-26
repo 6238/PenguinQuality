@@ -1,10 +1,10 @@
 //! Wiring Map drawing and the Wiring tab.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape,
@@ -48,7 +48,18 @@ pub struct WiringTab {
     live: Arc<Mutex<LiveState>>,
     stop: Option<Arc<AtomicBool>>,
     expanded: HashSet<String>,
-    layout: Option<(PathBuf, Result<Option<Layout>, String>)>,
+    /// The Deploy Directory, its newest file time when read, and the map drawn from it.
+    layout: Option<(PathBuf, Option<SystemTime>, Result<Option<Layout>, String>)>,
+    /// When the Deploy Directory was last checked for a newer Names File.
+    layout_checked: Option<Instant>,
+}
+
+/// Newest modified time of the files directly in `dir` (the Names File and Rules File live there).
+fn newest_file_time(dir: &Path) -> Option<SystemTime> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.metadata().ok()?.modified().ok())
+        .max()
 }
 
 impl WiringTab {
@@ -66,6 +77,7 @@ impl WiringTab {
             stop: None,
             expanded: HashSet::new(),
             layout: None,
+            layout_checked: None,
         }
     }
 
@@ -77,13 +89,29 @@ impl WiringTab {
         let Some(deploy) = deploy else {
             return Err("No Deploy Directory yet, so no Names File to draw.".into());
         };
-        if self.layout.as_ref().map(|(p, _)| p) != Some(&deploy) {
+        // Sync refreshes the Deploy Directory when the robot is deployed: pick up a new Names
+        // File without a restart. Checked at most every 2 s, not every frame.
+        let due = self
+            .layout_checked
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        let stale = match &self.layout {
+            Some((p, _, _)) if p != &deploy => true,
+            Some((_, seen, _)) if due => {
+                self.layout_checked = Some(Instant::now());
+                newest_file_time(&deploy) != *seen
+            }
+            Some(_) => false,
+            None => true,
+        };
+        if stale {
+            let seen = newest_file_time(&deploy);
             let loaded = report::load_deploy(&deploy)
                 .map(|(_, names)| names.wiring)
                 .map_err(|e| e.to_string());
-            self.layout = Some((deploy, loaded));
+            self.layout = Some((deploy, seen, loaded));
+            self.layout_checked = Some(Instant::now());
         }
-        self.layout.as_ref().unwrap().1.clone()
+        self.layout.as_ref().unwrap().2.clone()
     }
 
     fn connect(&mut self) {

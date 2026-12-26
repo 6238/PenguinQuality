@@ -23,6 +23,8 @@ pub(super) fn settings_view(ui: &mut Ui, app: &mut App) {
     robot_card(ui, app);
     ui.add_space(18.0);
     updates_card(ui, app);
+    ui.add_space(18.0);
+    diagnostics_card(ui, app);
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.label(
@@ -57,19 +59,34 @@ pub(super) fn cloud_summary(c: &CloudStatus) -> (String, Color32) {
             format!("{n} files")
         }
     };
+    let via_api = c.google_account.is_some();
     match c.state {
         CloudState::Checking => ("Backup: checking".into(), DIM),
         CloudState::Off => ("Backup off".into(), DIM),
         CloudState::BackingUp => (format!("Backing up {}", files(waiting)), ICE),
-        CloudState::UpToDate => match c.last_ok {
-            Some(t) => (format!("Copied to Drive folder · {}", ago(unix(t))), GREEN),
-            None => ("Copied to Drive folder".into(), GREEN),
-        },
+        CloudState::UpToDate => {
+            let verb = if via_api {
+                "Backed up to Google Drive"
+            } else {
+                "Copied to Drive folder"
+            };
+            match c.last_ok {
+                Some(t) => (format!("{verb} · {}", ago(unix(t))), GREEN),
+                None => (verb.into(), GREEN),
+            }
+        }
         CloudState::Offline if waiting > 0 => {
             (format!("Offline · {} waiting", files(waiting)), AMBER)
         }
-        CloudState::Offline => ("Offline · Drive handles uploads".into(), DIM),
-        CloudState::DriveMissing => ("Drive folder not found".into(), AMBER),
+        CloudState::Offline => (
+            if via_api {
+                "Offline · Drive up to date".into()
+            } else {
+                "Offline · Drive handles uploads".into()
+            },
+            DIM,
+        ),
+        CloudState::DriveMissing => ("Google Drive not set up".into(), AMBER),
         CloudState::Failed => ("Backup failed".into(), RED),
     }
 }
@@ -132,13 +149,14 @@ fn pick(title: &str, start: Option<&Path>) -> Option<PathBuf> {
 }
 
 pub(super) fn open_folder(path: &Path) {
-    let _ = Command::new(if cfg!(windows) {
+    let cmd = if cfg!(windows) {
         "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
     } else {
         "xdg-open"
-    })
-    .arg(path)
-    .spawn();
+    };
+    let _ = Command::new(cmd).arg(path).spawn();
 }
 
 fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
@@ -153,7 +171,8 @@ fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
                 ui.add(egui::Spinner::new().size(14.0).color(ICE));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can = c.folder.is_some() && c.state != CloudState::BackingUp;
+                let can = (c.folder.is_some() || crate::gdrive::is_signed_in())
+                    && c.state != CloudState::BackingUp;
                 let resp = ui.add_enabled(can, egui::Button::new(
                     RichText::new("Back up now").color(TEXT).size(14.0),
                 ).min_size(egui::Vec2::new(0.0, 32.0)));
@@ -177,33 +196,127 @@ fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
                 save_and_nudge(app);
             }
         });
+
+        let signed_in_email = crate::gdrive::signed_in_email();
+        let (auth_busy, auth_error) = app
+            .gdrive_auth
+            .lock()
+            .map(|a| (a.in_progress, a.error.clone()))
+            .unwrap_or((false, None));
         ui.horizontal(|ui| {
-            label_w(ui, "Drive folder");
-            let shown = sync::default_cloud_dir();
-            let is_default = !env_locked && app.settings.cloud_directory.is_none();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !env_locked {
-                    if app.settings.cloud_directory.is_some()
-                        && ui.link(RichText::new("Use team folder").color(MUTED).size(13.0)).clicked()
-                    {
-                        app.settings.cloud_directory = None;
+            label_w(ui, "Google account");
+            if let Some(email) = &signed_in_email {
+                ui.label(RichText::new(email).color(GREEN).size(14.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !env_locked && secondary(ui, "Sign out").clicked() {
+                        crate::gdrive::sign_out();
+                        if let Ok(mut a) = app.gdrive_auth.lock() {
+                            a.error = None;
+                        }
                         save_and_nudge(app);
                     }
-                    if secondary(ui, "Choose…").clicked() {
-                        if let Some(p) = pick("Back up the Library to this Drive folder", Some(&shown)) {
-                            app.settings.cloud_directory = Some(p);
-                            save_and_nudge(app);
+                });
+            } else if auth_busy {
+                ui.add(egui::Spinner::new().size(14.0).color(ICE));
+                ui.label(
+                    RichText::new("Finish signing in in your browser…")
+                        .color(MUTED)
+                        .size(14.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary(ui, "Cancel").clicked() {
+                        if let Ok(a) = app.gdrive_auth.lock() {
+                            if let Some(flag) = &a.cancel {
+                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                     }
+                });
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                let configured = crate::gdrive::is_configured();
+                let resp = ui
+                    .add_enabled(
+                        !env_locked && configured,
+                        egui::Button::new(
+                            RichText::new("Sign in with Google")
+                                .color(if configured {
+                                    Color32::from_rgb(16, 19, 23)
+                                } else {
+                                    MUTED
+                                })
+                                .size(14.0)
+                                .strong(),
+                        )
+                        .fill(if configured { ICE } else { LINE })
+                        .min_size(egui::Vec2::new(0.0, 30.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    start_google_sign_in(app, ui.ctx().clone());
                 }
-                if shown.is_dir() && secondary(ui, "Open").clicked() {
-                    open_folder(&shown);
+                if !configured {
+                    ui.label(
+                        RichText::new("Needs OAuth client (google-oauth.json or release build)")
+                            .color(DIM)
+                            .size(12.5),
+                    );
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    path_text(ui, &shown, is_default);
+            }
+        });
+        if let Some(err) = &auth_error {
+            ui.label(RichText::new(err).color(RED).size(13.0));
+        }
+
+        if signed_in_email.is_some() {
+            ui.horizontal(|ui| {
+                label_w(ui, "Shared Drive folder");
+                let resp = ui.add_enabled(
+                    !env_locked,
+                    egui::TextEdit::singleline(&mut app.gdrive_path_input)
+                        .hint_text(crate::gdrive::DEFAULT_DRIVE_PATH)
+                        .desired_width(ui.available_width().max(240.0)),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if resp.lost_focus() || enter {
+                    let trimmed = app.gdrive_path_input.trim().to_string();
+                    let next = (!trimmed.is_empty()).then_some(trimmed);
+                    if next != app.settings.google_drive_path {
+                        app.settings.google_drive_path = next;
+                        save_and_nudge(app);
+                    }
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                label_w(ui, "Mounted cloud folder");
+                let shown = sync::default_cloud_dir();
+                let is_default = !env_locked && app.settings.cloud_directory.is_none();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !env_locked {
+                        if app.settings.cloud_directory.is_some()
+                            && ui.link(RichText::new("Use team folder").color(MUTED).size(13.0)).clicked()
+                        {
+                            app.settings.cloud_directory = None;
+                            save_and_nudge(app);
+                        }
+                        if secondary(ui, "Choose…").clicked() {
+                            if let Some(p) = pick("Back up the Library to this Drive folder", Some(&shown)) {
+                                app.settings.cloud_directory = Some(p);
+                                save_and_nudge(app);
+                            }
+                        }
+                    }
+                    if shown.is_dir() && secondary(ui, "Open").clicked() {
+                        open_folder(&shown);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        path_text(ui, &shown, is_default);
+                    });
                 });
             });
-        });
+        }
         if env_locked {
             env_note(ui, "PENGUIN_QUALITY_CLOUD");
         }
@@ -214,7 +327,7 @@ fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
         if c.state == CloudState::DriveMissing {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Google Drive for desktop has to be running and signed in, with the shared drive available.")
+                RichText::new("Sign in with your team Google account above, or choose a mounted Google Drive / OneDrive / Dropbox folder.")
                     .color(AMBER)
                     .size(13.0),
             );
@@ -371,7 +484,7 @@ fn robot_card(ui: &mut Ui, app: &mut App) {
                 if new != app.settings.robot_host {
                     app.settings.robot_host = new;
                     settings::save(&app.settings);
-                    app.watch = super::WatchPanel::new();
+                    app.watch = super::WatchPanel::new(ui.ctx().clone());
                 }
             }
         });
@@ -620,6 +733,206 @@ fn updates_card(ui: &mut Ui, app: &mut App) {
                 );
             });
         }
+    });
+}
+
+fn diagnostics_card(ui: &mut Ui, app: &mut App) {
+    let (mut include_day, busy, message, last_exported) = app
+        .diag_ui
+        .lock()
+        .map(|d| {
+            (
+                d.include_latest_day,
+                d.busy,
+                d.message.clone(),
+                d.last_exported.clone(),
+            )
+        })
+        .unwrap_or((true, false, None, None));
+    let crashes = crate::diagnostics::crash_count();
+
+    card(CARD, LINE).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Diagnostics & bug reports")
+                    .color(TEXT)
+                    .size(19.0)
+                    .strong(),
+            );
+            if crashes > 0 {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{crashes} crash report{} recorded",
+                        if crashes == 1 { "" } else { "s" }
+                    ))
+                    .color(RED)
+                    .size(13.5)
+                    .strong(),
+                );
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Bundles local activity, Sync logs, crash reports, and cached Rules into one .zip (never includes Google sign-in tokens or raw .wpilog files).")
+                .color(MUTED)
+                .size(13.5),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            label_w(ui, "Latest Day summary");
+            if ui
+                .checkbox(&mut include_day, "Include latest Day's Timeline & Reports")
+                .changed()
+            {
+                if let Ok(mut d) = app.diag_ui.lock() {
+                    d.include_latest_day = include_day;
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(RichText::new("Export diagnostics (.zip)").color(TEXT).size(14.0))
+                        .min_size(egui::Vec2::new(0.0, 32.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let default_name = crate::diagnostics::default_bundle_filename();
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title("Save Penguin Quality diagnostics bundle")
+                    .set_file_name(&default_name)
+                    .add_filter("ZIP archive", &["zip"]);
+                if let Some(desktop) = std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("Desktop"))
+                    .filter(|p| p.is_dir())
+                {
+                    dialog = dialog.set_directory(desktop);
+                }
+                if let Some(dest) = dialog.save_file() {
+                    let res = crate::diagnostics::export_bundle(&dest, include_day);
+                    if let Ok(mut d) = app.diag_ui.lock() {
+                        match res {
+                            Ok(bytes) => {
+                                d.message = Some((
+                                    true,
+                                    format!(
+                                        "Saved {} ({:.0} KB)",
+                                        dest.display(),
+                                        (bytes as f64 / 1024.0).max(1.0)
+                                    ),
+                                ));
+                                d.last_exported = Some(dest);
+                            }
+                            Err(e) => {
+                                d.message = Some((false, format!("Export failed: {e}")));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let cloud_ready = !app.settings.cloud_off
+                && (crate::gdrive::is_signed_in() || sync::resolve_cloud().is_some_and(|p| p.is_dir()));
+            if ui
+                .add_enabled(
+                    !busy && cloud_ready,
+                    egui::Button::new(RichText::new("Send to team Drive").color(TEXT).size(14.0))
+                        .min_size(egui::Vec2::new(0.0, 32.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Upload a diagnostics .zip to _diagnostics/ in your team Drive")
+                .clicked()
+            {
+                let state = std::sync::Arc::clone(&app.diag_ui);
+                let ctx = ui.ctx().clone();
+                if let Ok(mut d) = state.lock() {
+                    d.busy = true;
+                    d.message = Some((true, "Sending diagnostics to team Drive…".into()));
+                }
+                std::thread::spawn(move || {
+                    let res = crate::diagnostics::send_bundle_to_team_drive(include_day);
+                    if let Ok(mut d) = state.lock() {
+                        d.busy = false;
+                        d.message = Some(match res {
+                            Ok(msg) => (true, msg),
+                            Err(e) => (false, format!("Couldn't send diagnostics: {e}")),
+                        });
+                    }
+                    ctx.request_repaint();
+                });
+            }
+
+            if secondary(ui, "Open GitHub Issue").clicked() {
+                crate::diagnostics::open_github_issue();
+            }
+
+            if busy {
+                ui.add(egui::Spinner::new().size(16.0).color(ICE));
+            }
+        });
+
+        if let Some((ok, text)) = &message {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(text)
+                        .color(if *ok { GREEN } else { RED })
+                        .size(13.0),
+                );
+                if let Some(p) = &last_exported {
+                    if let Some(parent) = p.parent() {
+                        if ui
+                            .link(RichText::new("Open folder").color(MUTED).size(13.0))
+                            .clicked()
+                        {
+                            open_folder(parent);
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn start_google_sign_in(app: &mut App, ctx: egui::Context) {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(mut a) = app.gdrive_auth.lock() {
+        if a.in_progress {
+            return;
+        }
+        a.in_progress = true;
+        a.cancel = Some(std::sync::Arc::clone(&cancel));
+        a.error = None;
+    }
+    let auth_ui = std::sync::Arc::clone(&app.gdrive_auth);
+    let live = std::sync::Arc::clone(&app.live);
+    std::thread::spawn(move || {
+        let res = crate::gdrive::sign_in_interactive(cancel);
+        if let Ok(mut a) = auth_ui.lock() {
+            a.in_progress = false;
+            a.cancel = None;
+            a.error = match &res {
+                Ok(_) => None,
+                Err(e) => Some(e.to_string()),
+            };
+        }
+        if res.is_ok() {
+            if let Ok(mut st) = live.lock() {
+                if settings::is_sandboxed() {
+                    st.backup_now = true;
+                } else {
+                    crate::background::request_backup_now();
+                }
+                st.cloud.state = CloudState::Checking;
+                st.cloud.days.clear();
+            }
+        }
+        ctx.request_repaint();
     });
 }
 

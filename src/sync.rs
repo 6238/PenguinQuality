@@ -1,7 +1,7 @@
 //! Sync: pull Log Files off SystemCore (rio), Driver Station, and PhotonVision
 //! into Pacific-Time Day folders, then rebuild each Day's Timeline and write Reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use russh::client::{self, Handle};
 use russh_sftp::client::SftpSession;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,11 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const ROBOT_USER: &str = "systemcore";
 const ROBOT_PASS: &str = "systemcore";
+const ROBOT_HOME: &str = "/home/systemcore";
 const ROBOT_LOGS: &str = "/home/systemcore/logs";
+const ROBOT_PSTORE_DIR: &str = "/var/lib/systemd/pstore";
+const ROBOT_COREDUMP_DIR: &str = "/var/lib/systemd/coredump";
+const ROBOT_PERIWATCHDOG_DIR: &str = "/var/lib/periwatchdog";
 const ROBOT_DEPLOY_DIRS: &[&str] = &["/home/systemcore/deploy", "/home/lvuser/deploy"];
 const PHOTON_HOST: &str = "photonvision.local";
 const PHOTON_USER: &str = "photon";
@@ -33,9 +37,16 @@ const PHOTON_LEGACY_USER: &str = "pi";
 const PHOTON_LEGACY_PASS: &str = "raspberry";
 const PHOTON_LOGS: &str = "/opt/photonvision/photonvision_config/logs";
 const CONNECT_TIMEOUT_SECS: u64 = 4;
+const SSH_LIST_TIMEOUT_SECS: u64 = 10;
+const SSH_STREAM_TIMEOUT_SECS: u64 = 60;
+const OS_CURRENT_REFRESH_SECS: i64 = 30;
 const POLL_SECS: u64 = 4;
 const IDLE_SECS: u64 = 12;
+/// Don't keep stalling Sync on an unreachable PhotonVision coprocessor every cycle.
+const PHOTON_BACKOFF_SECS: u64 = 60;
+const WAKE_POLL_MS: u64 = 10;
 pub const DEFAULT_CLOUD: &str = r"G:\Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
+const DEFAULT_CLOUD_REL: &str = r"Shared drives\Popcorn Penguins\RobotLogs\2026-Offseason";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,6 +107,8 @@ pub struct CloudDay {
 pub struct CloudStatus {
     pub state: CloudState,
     pub folder: Option<PathBuf>,
+    /// Signed-in Google Workspace email when using direct Google Drive API backup.
+    pub google_account: Option<String>,
     /// When the Drive folder last matched the Library.
     pub last_ok: Option<SystemTime>,
     /// Files copied by the last backup that copied anything, and when.
@@ -150,7 +163,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     if cfg.background {
         return crate::background::run(move |status| {
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(watch(&cfg, Some(status)))
+            rt.block_on(watch(&cfg, Some(status), None, None))
         });
     }
     let rt = tokio::runtime::Runtime::new()?;
@@ -163,18 +176,30 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 std::time::Instant::now(),
             )
         };
-        rt.block_on(sync_once(&cfg, None, &mut done))?;
+        rt.block_on(sync_once(&cfg, None, None, &mut done, true, false))?;
     } else {
-        rt.block_on(watch(&cfg, None))?;
+        rt.block_on(watch(&cfg, None, None, None))?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
 pub fn run_sandbox_watch(status: Arc<Mutex<LiveStatus>>) -> Result<()> {
+    run_sandbox_watch_with_wake(
+        status,
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(|| {}),
+    )
+}
+
+pub fn run_sandbox_watch_with_wake(
+    status: Arc<Mutex<LiveStatus>>,
+    wake: Arc<tokio::sync::Notify>,
+    on_update: Arc<dyn Fn() + Send + Sync>,
+) -> Result<()> {
     let _lock = crate::background::SyncLock::acquire()?;
     let cfg = parse_args(&[])?;
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(watch(&cfg, Some(status)))
+    rt.block_on(watch(&cfg, Some(status), Some(wake), Some(on_update)))
 }
 
 // Only acknowledge a restart between copies, after polling the robot. The UI
@@ -189,11 +214,18 @@ async fn pause_for_update(status: Option<&Arc<Mutex<LiveStatus>>>) {
     }
 }
 
-fn update_status(status: Option<&Arc<Mutex<LiveStatus>>>, f: impl FnOnce(&mut LiveStatus)) {
+fn update_status(
+    status: Option<&Arc<Mutex<LiveStatus>>>,
+    on_update: Option<&Arc<dyn Fn() + Send + Sync>>,
+    f: impl FnOnce(&mut LiveStatus),
+) {
     if let Some(s) = status {
         if let Ok(mut guard) = s.lock() {
             f(&mut guard);
         }
+    }
+    if let Some(cb) = on_update {
+        cb();
     }
 }
 
@@ -510,6 +542,63 @@ pub fn cloud_env() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Locate the team Shared Drive folder across mounted Drive for Desktop locations (`G:` then
+/// `D:`–`Z:` on Windows, `~/Library/CloudStorage/GoogleDrive-*` on macOS), falling back to
+/// [`DEFAULT_CLOUD`].
+fn detect_team_drive_folder() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let mut letters = vec!['G'];
+        for c in 'D'..='Z' {
+            if c != 'G' {
+                letters.push(c);
+            }
+        }
+        for drive in letters {
+            let candidate = PathBuf::from(format!(r"{drive}:\{DEFAULT_CLOUD_REL}"));
+            if candidate.is_dir() || candidate.parent().is_some_and(Path::is_dir) {
+                return candidate;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let cloud_storage = PathBuf::from(home).join("Library").join("CloudStorage");
+            if let Ok(entries) = fs::read_dir(&cloud_storage) {
+                let mut mounts: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("GoogleDrive"))
+                    })
+                    .collect();
+                mounts.sort();
+                for mount in mounts {
+                    let candidate = mount
+                        .join("Shared drives")
+                        .join("Popcorn Penguins")
+                        .join("RobotLogs")
+                        .join("2026-Offseason");
+                    if candidate.is_dir() || candidate.parent().is_some_and(Path::is_dir) {
+                        return candidate;
+                    }
+                }
+            }
+            return cloud_storage
+                .join("GoogleDrive")
+                .join("Shared drives")
+                .join("Popcorn Penguins")
+                .join("RobotLogs")
+                .join("2026-Offseason");
+        }
+    }
+    PathBuf::from(DEFAULT_CLOUD)
+}
+
 /// Where the Library is backed up, or `None` when backup is off:
 /// `PENGUIN_QUALITY_CLOUD` > Settings > the team Drive folder.
 pub fn resolve_cloud() -> Option<PathBuf> {
@@ -525,7 +614,7 @@ pub fn resolve_cloud() -> Option<PathBuf> {
         saved
             .cloud_directory
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_CLOUD)),
+            .unwrap_or_else(detect_team_drive_folder),
     )
 }
 
@@ -537,7 +626,7 @@ pub fn default_cloud_dir() -> PathBuf {
         }
         _ => settings::load()
             .cloud_directory
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_CLOUD)),
+            .unwrap_or_else(detect_team_drive_folder),
     }
 }
 
@@ -592,6 +681,8 @@ enum FileKind {
     Hoot,
     DriverStation,
     Photon,
+    SystemCoreOs,
+    CrashDump,
 }
 
 #[derive(Debug, Clone)]
@@ -609,8 +700,30 @@ struct IncomingFile {
 #[derive(Debug, Clone)]
 enum FileSource {
     RobotRemote(String),
-    PhotonRemote { target_idx: usize, path: String },
+    /// Remote crash dump that may require `sudo -n cat` if SFTP open hits permission denied.
+    RobotCrashRemote(String),
+    PhotonRemote {
+        target_idx: usize,
+        path: String,
+    },
     Local(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OsBootLog {
+    index: i64,
+    boot_id: String,
+    start_secs: i64,
+    last_entry_secs: i64,
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JournalBootJson {
+    index: i64,
+    boot_id: String,
+    first_entry: i64,
+    last_entry: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -639,7 +752,12 @@ impl SyncConfig {
     }
 }
 
-async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Result<()> {
+async fn watch(
+    base: &SyncConfig,
+    status: Option<Arc<Mutex<LiveStatus>>>,
+    wake: Option<Arc<tokio::sync::Notify>>,
+    on_update: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<()> {
     let cfg = base;
     let mut done = Finished::load(
         &crate::background::open_files_path(),
@@ -674,9 +792,14 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
     let mut last_ds = tokio::time::Instant::now() - Duration::from_secs(IDLE_SECS);
     let mut clock_synced_at: Option<tokio::time::Instant> = None;
     let mut utility_unconfirmed = false;
+    let mut photon_backoff: HashMap<String, tokio::time::Instant> = HashMap::new();
+    let mut pending_sync_req: Option<Option<String>> = None;
     loop {
         if crate::background::update_pending() {
             return Ok(());
+        }
+        if pending_sync_req.is_none() {
+            pending_sync_req = crate::background::take_sync_request();
         }
         // Settings may have changed (Library, Drive folder, robot address, DS folder).
         let fresh = base.refreshed();
@@ -700,10 +823,25 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
         };
         let now = std::time::Instant::now();
         done.source_reachable(finished::RIO, rio_up, now);
+        done.source_reachable(finished::SYSTEMCORE_OS, rio_up, now);
         done.source_reachable(finished::DS, rio_up, now);
         let mut any_photon_up = false;
+        let skip_photon_probe = pending_sync_req.is_some() && rio_up;
         for target in &cfg.photons {
-            let up = host_reachable(&target.host).await;
+            let backed_off = photon_backoff
+                .get(&target.host)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(PHOTON_BACKOFF_SECS));
+            let up = if backed_off || skip_photon_probe {
+                false
+            } else {
+                let ok = host_reachable(&target.host).await;
+                if ok {
+                    photon_backoff.remove(&target.host);
+                } else {
+                    photon_backoff.insert(target.host.clone(), tokio::time::Instant::now());
+                }
+                ok
+            };
             done.source_reachable(
                 &finished::photon_source(&target.host),
                 up,
@@ -740,10 +878,14 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             }
             if seen {
                 println!("robot/coprocessor disconnected, waiting …");
+                crate::diagnostics::record(
+                    "robot_disconnect",
+                    serde_json::json!({ "host": cfg.robot }),
+                );
                 seen = false;
                 active_utility = None;
             }
-            update_status(status.as_ref(), |st| {
+            update_status(status.as_ref(), on_update.as_ref(), |st| {
                 st.phase = "Waiting for robot".into();
                 st.active_utility_mode = None;
                 st.game_piece_prompt = None;
@@ -752,18 +894,19 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             if !utility_unconfirmed {
                 pause_for_update(status.as_ref()).await;
             }
-            tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+            pending_sync_req = sleep_or_wake(Duration::from_secs(POLL_SECS), wake.as_deref()).await;
             continue;
         }
         done.robot_seen();
         if blocked && !rio_up {
-            tokio::time::sleep(Duration::from_secs(POLL_SECS)).await;
+            pending_sync_req = sleep_or_wake(Duration::from_secs(POLL_SECS), wake.as_deref()).await;
             continue;
         }
         if !seen {
             println!("connected");
+            crate::diagnostics::record("robot_connect", serde_json::json!({ "host": cfg.robot }));
             seen = true;
-            update_status(status.as_ref(), |st| {
+            update_status(status.as_ref(), on_update.as_ref(), |st| {
                 st.phase = "Connected".into();
             });
         }
@@ -787,13 +930,16 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
 
         let mut immediate_sync = false;
         let mut ended_utility: Option<String> = None;
-        if rio_up {
+        // Fast path: Live Watch already saw the Utility Mode end on its persistent NT4 socket.
+        // Skip re-opening a second NT4 read when we know FMS isn't attached.
+        let fast_live_end = pending_sync_req.as_ref().is_some_and(|m| m.is_some()) && !blocked;
+        if rio_up && !fast_live_end {
             let state = nt::read_robot_state(&cfg.robot, &utility_field).await;
             // An event today: the app won't update itself until tomorrow (ADR 0007).
             if state.fms == FmsState::Attached || state.event_name.is_some() {
                 crate::update::note_event_day();
             }
-            update_status(status.as_ref(), |st| {
+            update_status(status.as_ref(), on_update.as_ref(), |st| {
                 if state.fms != FmsState::Unknown {
                     st.fms_attached = state.fms == FmsState::Attached;
                 }
@@ -804,7 +950,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                         println!("FMS attached — not syncing until the Match ends");
                         blocked = true;
                     }
-                    update_status(status.as_ref(), |st| {
+                    update_status(status.as_ref(), on_update.as_ref(), |st| {
                         st.phase = "In Match (FMS)".into();
                         st.active_utility_mode = None;
                         st.game_piece_prompt = None;
@@ -843,7 +989,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             match (&active_utility, state.utility_mode) {
                 (None, Some(mode)) => {
                     println!("Utility Mode '{mode}' active — waiting for it to finish");
-                    update_status(status.as_ref(), |st| {
+                    update_status(status.as_ref(), on_update.as_ref(), |st| {
                         st.phase = format!("Running {mode}");
                         st.active_utility_mode = Some(mode.clone());
                         st.game_piece_prompt = state.game_piece_prompt.clone();
@@ -851,17 +997,19 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                         st.prematch_note = None;
                     });
                     active_utility = Some(mode);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    pending_sync_req =
+                        sleep_or_wake(Duration::from_millis(250), wake.as_deref()).await;
                     continue;
                 }
                 (Some(_), Some(mode)) => {
-                    update_status(status.as_ref(), |st| {
+                    update_status(status.as_ref(), on_update.as_ref(), |st| {
                         st.phase = format!("Running {mode}");
                         st.active_utility_mode = Some(mode.clone());
                         st.game_piece_prompt = state.game_piece_prompt.clone();
                     });
                     active_utility = Some(mode);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    pending_sync_req =
+                        sleep_or_wake(Duration::from_millis(250), wake.as_deref()).await;
                     continue;
                 }
                 (Some(prev), None) => {
@@ -874,6 +1022,27 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             }
         }
 
+        if let Some(req_mode) = pending_sync_req.take() {
+            if ended_utility.is_none() {
+                ended_utility = req_mode;
+            }
+            active_utility = None;
+            utility_unconfirmed = false;
+            if let Some(mode) = &ended_utility {
+                println!("Utility Mode '{mode}' ended (live) — syncing immediately");
+            }
+            immediate_sync = true;
+        }
+
+        // Skip coprocessors that recently timed out (and skip slow photon probes during an
+        // immediate Prematch sync so the pit crew gets the verdict right away).
+        live_cfg.photons.retain(|p| {
+            !photon_backoff
+                .get(&p.host)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(PHOTON_BACKOFF_SECS))
+                && ended_utility.is_none()
+        });
+
         if rio_up
             && !live_cfg.photons.is_empty()
             && clock_synced_at.map_or(true, |t| t.elapsed() >= CLOCK_RESYNC)
@@ -885,17 +1054,17 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
         }
 
         if !immediate_sync && last_sync.elapsed() < Duration::from_secs(IDLE_SECS) {
-            update_status(status.as_ref(), |st| {
+            update_status(status.as_ref(), on_update.as_ref(), |st| {
                 st.phase = "Watching".into();
                 st.active_utility_mode = None;
                 st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            pending_sync_req = sleep_or_wake(Duration::from_secs(2), wake.as_deref()).await;
             continue;
         }
 
-        update_status(status.as_ref(), |st| {
+        update_status(status.as_ref(), on_update.as_ref(), |st| {
             st.phase = if let Some(m) = &ended_utility {
                 format!("Analyzing {m}…")
             } else {
@@ -906,20 +1075,48 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             st.analyzing_utility_mode = ended_utility.clone();
         });
 
-        if ended_utility.is_some() {
-            // Give AdvantageKit WPILOGWriter a brief moment to flush the final samples.
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
-
         let report_before = report_key(status.as_ref());
-        let result = sync_once(&live_cfg, status.as_ref(), &mut done).await;
-        // Only the app tracks Reports in LiveStatus; the CLI prints each Report itself.
-        if let (Some(mode), Some(_)) = (&ended_utility, status.as_ref()) {
-            let got_prematch = status
+        let prematch_fast = ended_utility.is_some();
+        let force_os_current = immediate_sync && !prematch_fast;
+        let mut result = sync_once(
+            &live_cfg,
+            status.as_ref(),
+            on_update.as_ref(),
+            &mut done,
+            force_os_current,
+            prematch_fast,
+        )
+        .await;
+        // If AdvantageKit on a real robot hadn't flushed its final sample yet when we ran at 0 ms,
+        // give it one brief 200 ms retry before reporting no Prematch.
+        let mut got_prematch = status
+            .as_ref()
+            .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+            .is_some_and(|(_, r)| r.kind == "prematch")
+            && report_key(status.as_ref()) != report_before;
+        if ended_utility.is_some() && !got_prematch && live_cfg.deploy.is_some() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            result = sync_once(
+                &live_cfg,
+                status.as_ref(),
+                on_update.as_ref(),
+                &mut done,
+                force_os_current,
+                prematch_fast,
+            )
+            .await;
+            got_prematch = status
                 .as_ref()
                 .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
                 .is_some_and(|(_, r)| r.kind == "prematch")
                 && report_key(status.as_ref()) != report_before;
+        }
+        // Only the app tracks Reports in LiveStatus; the CLI prints each Report itself.
+        if let (Some(mode), Some(_)) = (&ended_utility, status.as_ref()) {
+            if got_prematch {
+                // Consume any duplicate live sync-now written by the GUI for this same Utility Mode.
+                let _ = crate::background::take_sync_request();
+            }
             let note = if got_prematch {
                 None
             } else if live_cfg.deploy.is_none() {
@@ -934,7 +1131,9 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             if let Some(n) = &note {
                 println!("{n}");
             }
-            update_status(status.as_ref(), |st| st.prematch_note = note);
+            update_status(status.as_ref(), on_update.as_ref(), |st| {
+                st.prematch_note = note
+            });
         }
         // The first Sync after a Match settles it: a Postmatch, or a note saying why not.
         if let Some(st) = status
@@ -956,7 +1155,7 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                         "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
                     }
                 });
-                update_status(status.as_ref(), |st| {
+                update_status(status.as_ref(), on_update.as_ref(), |st| {
                     st.match_pending = false;
                     st.postmatch_note = note;
                 });
@@ -967,9 +1166,15 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
                 println!("idle — watching for new Log Files");
             }
             Ok(_) => {}
-            Err(err) => println!("sync failed: {err}"),
+            Err(err) => {
+                println!("sync failed: {err}");
+                crate::diagnostics::record(
+                    "sync_error",
+                    serde_json::json!({ "error": err.to_string() }),
+                );
+            }
         }
-        update_status(status.as_ref(), |st| {
+        update_status(status.as_ref(), on_update.as_ref(), |st| {
             st.phase = "Watching".into();
             st.analyzing_utility_mode = None;
         });
@@ -979,7 +1184,36 @@ async fn watch(base: &SyncConfig, status: Option<Arc<Mutex<LiveStatus>>>) -> Res
             &mut cloud_offline,
         );
         last_cloud = tokio::time::Instant::now();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        pending_sync_req = sleep_or_wake(Duration::from_secs(2), wake.as_deref()).await;
+    }
+}
+
+/// Sleep up to `dur`, returning early if the GUI requests an immediate Sync or an update pauses Sync.
+async fn sleep_or_wake(
+    dur: Duration,
+    wake: Option<&tokio::sync::Notify>,
+) -> Option<Option<String>> {
+    let deadline = tokio::time::Instant::now() + dur;
+    loop {
+        if let Some(req) = crate::background::take_sync_request() {
+            return Some(req);
+        }
+        if crate::background::update_pending() {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let step = (deadline - now).min(Duration::from_millis(WAKE_POLL_MS));
+        if let Some(notify) = wake {
+            tokio::select! {
+                _ = notify.notified() => {}
+                _ = tokio::time::sleep(step) => {}
+            }
+        } else {
+            tokio::time::sleep(step).await;
+        }
     }
 }
 
@@ -1025,13 +1259,75 @@ fn record_listing(cfg: &SyncConfig, done: &mut Finished, source: &str, files: &[
         .filter(|f| f.kind == FileKind::Hoot && done.is_open(&f.name))
         .map(|f| f.name.clone())
         .collect();
-    let listing: Vec<_> = files.iter().map(|f| (f.name.clone(), f.start)).collect();
+    // Crash dumps are complete static snapshots, never open growing log streams.
+    let listing: Vec<_> = files
+        .iter()
+        .filter(|f| f.kind != FileKind::CrashDump)
+        .map(|f| (f.name.clone(), f.start))
+        .collect();
     done.listed(source, &listing, std::time::Instant::now());
     for file in files.iter().filter(|f| f.kind == FileKind::Hoot) {
         if previous_hoots.contains(&file.name) || done.is_open(&file.name) {
             done.require_refresh(&file.name, file.size);
         }
     }
+}
+
+fn os_boot_dest(out: &Path, boot: &OsBootLog) -> PathBuf {
+    out.join(crate::timeline::pacific_day(boot.start_secs))
+        .join(&boot.name)
+}
+
+fn os_boot_needs_pull(
+    dest: &Path,
+    last_entry_secs: i64,
+    is_current: bool,
+    force_current: bool,
+) -> bool {
+    let Ok(meta) = dest.metadata() else {
+        return true;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return true;
+    }
+    let local_mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if !is_current {
+        return local_mtime < last_entry_secs;
+    }
+    if force_current {
+        local_mtime < last_entry_secs
+    } else {
+        last_entry_secs >= local_mtime.saturating_add(OS_CURRENT_REFRESH_SECS)
+    }
+}
+
+fn record_os_boot_listing(
+    cfg: &SyncConfig,
+    done: &mut Finished,
+    boots: &[OsBootLog],
+    force_current: bool,
+) {
+    if cfg.dry_run || boots.is_empty() {
+        return;
+    }
+    for boot in boots {
+        let dest = os_boot_dest(&cfg.out, boot);
+        let needs = os_boot_needs_pull(&dest, boot.last_entry_secs, boot.index == 0, force_current);
+        if needs {
+            if boot.index < 0 && done.is_open(&boot.name) {
+                done.require_refresh(&boot.name, 1);
+            } else {
+                done.require_sizes(std::iter::once((boot.name.clone(), 1)));
+            }
+        }
+    }
+    let listing: Vec<_> = boots.iter().map(|b| (b.name.clone(), b.index)).collect();
+    done.listed(finished::SYSTEMCORE_OS, &listing, std::time::Instant::now());
 }
 
 fn source_copy_dest(day_dir: &Path, file: &IncomingFile, done: &Finished) -> Option<PathBuf> {
@@ -1052,7 +1348,7 @@ fn source_copy_dest(day_dir: &Path, file: &IncomingFile, done: &Finished) -> Opt
     needs_copy(day_dir, &file.name, file.size)
 }
 
-fn confirm_received(out: &Path, done: &mut Finished, days: &[DayPlan]) {
+fn confirm_received(out: &Path, done: &mut Finished, days: &[DayPlan], os_boots: &[OsBootLog]) {
     let paths: HashMap<_, _> = days
         .iter()
         .flat_map(|d| {
@@ -1061,7 +1357,12 @@ fn confirm_received(out: &Path, done: &mut Finished, days: &[DayPlan]) {
                 .map(move |f| (f.name.as_str(), out.join(&d.day)))
         })
         .collect();
+    let os_map: HashMap<_, _> = os_boots.iter().map(|b| (b.name.as_str(), b)).collect();
     done.received(|name, size| {
+        if let Some(boot) = os_map.get(name) {
+            let dest = os_boot_dest(out, boot);
+            return !os_boot_needs_pull(&dest, boot.last_entry_secs, false, false);
+        }
         paths
             .get(name)
             .is_some_and(|dir| needs_copy(dir, name, size).is_none())
@@ -1086,22 +1387,26 @@ fn refresh_ds(cfg: &SyncConfig, done: &mut Finished) -> Result<()> {
             }
         }
     }
-    confirm_received(&cfg.out, done, &days);
+    confirm_received(&cfg.out, done, &days, &[]);
     Ok(())
 }
 
 async fn sync_once(
     cfg: &SyncConfig,
     status: Option<&Arc<Mutex<LiveStatus>>>,
+    on_update: Option<&Arc<dyn Fn() + Send + Sync>>,
     done: &mut Finished,
+    force_os_current: bool,
+    prematch_fast: bool,
 ) -> Result<usize> {
     if let Err(err) = rehome_store(&cfg.out) {
         println!("rehome skipped: {err}");
     }
     let mut incoming = Vec::new();
+    let mut os_boots = Vec::new();
     let mut rio_ok = false;
 
-    // 1. Robot / SystemCore (Log Files + Deploy Directory cache)
+    // 1. Robot / SystemCore (Log Files + OS journals + Crash dumps + Deploy Directory cache)
     let deploy_cache = settings::robot_deploy_cache_dir();
     if let Some(from) = &cfg.from {
         println!("reading robot Log Files from {}", from.display());
@@ -1134,11 +1439,13 @@ async fn sync_once(
     } else {
         println!("connecting to rio ({}) …", cfg.robot);
         match collect_remote_robot(&cfg.robot, &cfg.robot_logs).await {
-            Ok(files) => {
+            Ok((files, boots)) => {
                 rio_ok = true;
                 done.robot_seen();
                 record_listing(cfg, done, finished::RIO, &files);
+                record_os_boot_listing(cfg, done, &boots, force_os_current);
                 incoming.extend(files);
+                os_boots = boots;
             }
             Err(err) => println!("rio ({}) did not answer ({err}) — Gap", cfg.robot),
         }
@@ -1208,7 +1515,7 @@ async fn sync_once(
         }
     }
 
-    if incoming.is_empty() {
+    if incoming.is_empty() && os_boots.is_empty() {
         println!("no Log Files found");
         return Ok(0);
     }
@@ -1243,7 +1550,9 @@ async fn sync_once(
                         copied += 1;
                     }
                 }
-                FileSource::RobotRemote(_) | FileSource::PhotonRemote { .. } => {
+                FileSource::RobotRemote(_)
+                | FileSource::RobotCrashRemote(_)
+                | FileSource::PhotonRemote { .. } => {
                     if let Some(_target) = source_copy_dest(&dest, file, done) {
                         if cfg.dry_run {
                             println!("    {}", file.name);
@@ -1255,9 +1564,45 @@ async fn sync_once(
         }
     }
 
+    if cfg.dry_run {
+        for boot in &os_boots {
+            let dest = os_boot_dest(&cfg.out, boot);
+            if os_boot_needs_pull(
+                &dest,
+                boot.last_entry_secs,
+                boot.index == 0,
+                force_os_current,
+            ) {
+                println!("    {}", boot.name);
+                copied += 1;
+            }
+        }
+    }
+
     if !cfg.dry_run {
         if rio_ok && cfg.from.is_none() {
-            match pull_robot_remote_files(&cfg.robot, &cfg.out, &days, done).await {
+            let skip_heavy_for_prematch = prematch_fast
+                && !settings::resolve_deploy_dir(cfg.cli_deploy.as_deref())
+                    .or_else(|| cfg.deploy.clone())
+                    .as_deref()
+                    .and_then(report::rules_path_in_deploy)
+                    .and_then(|p| report::load_ruleset(&p).ok())
+                    .is_some_and(|r| report::ruleset_prematch_needs_hoot(&r));
+            match pull_robot_remote_files(
+                &cfg.robot,
+                &cfg.out,
+                &days,
+                if skip_heavy_for_prematch {
+                    &[]
+                } else {
+                    &os_boots
+                },
+                force_os_current,
+                skip_heavy_for_prematch,
+                done,
+            )
+            .await
+            {
                 Ok(n) => copied += n,
                 Err(err) => println!("rio download failed ({err}) — Gap"),
             }
@@ -1276,7 +1621,7 @@ async fn sync_once(
     }
 
     if !cfg.dry_run {
-        confirm_received(&cfg.out, done, &days);
+        confirm_received(&cfg.out, done, &days, &os_boots);
         // Resolve Deploy Directory AFTER caching from the robot so the very first Sync uses it.
         let active_deploy =
             settings::resolve_deploy_dir(cfg.cli_deploy.as_deref()).or_else(|| cfg.deploy.clone());
@@ -1284,6 +1629,12 @@ async fn sync_once(
         // Rebuild each Day, moving robot logs into the Day their robot clock says; Days that
         // gained files get Reports too.
         let mut day_dirs: Vec<PathBuf> = days.iter().map(|d| cfg.out.join(&d.day)).collect();
+        for boot in &os_boots {
+            let dir = cfg.out.join(crate::timeline::pacific_day(boot.start_secs));
+            if dir.is_dir() && !day_dirs.contains(&dir) {
+                day_dirs.push(dir);
+            }
+        }
         let mut i = 0;
         while i < day_dirs.len() {
             match crate::timeline::settle_day(&day_dirs[i]) {
@@ -1298,11 +1649,23 @@ async fn sync_once(
             }
             i += 1;
         }
+        // Only hold back unclosed Utility Mode spans on live SFTP robot logs that are still
+        // actively being written; local `--from` simulator drops complete static files.
+        let open_wpilogs: HashSet<String> = if cfg.from.is_none() {
+            incoming
+                .iter()
+                .filter(|f| f.kind == FileKind::RobotWpilog && done.is_open(&f.name))
+                .map(|f| f.name.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         day_dirs.sort();
         for day_dir in &day_dirs {
             if let Some(deploy) = &active_deploy {
                 if deploy.is_dir() {
-                    match report::maybe_write_day_reports(day_dir, deploy) {
+                    match report::maybe_write_day_reports_with_open(day_dir, deploy, &open_wpilogs)
+                    {
                         Ok(Some(saved)) => newest_report = Some((day_dir.clone(), saved)),
                         Ok(None) => {}
                         Err(err) => println!("report {}: {err}", day_dir.display()),
@@ -1311,41 +1674,76 @@ async fn sync_once(
             }
         }
         if let Some((day_dir, saved)) = newest_report {
-            update_status(status, |st| {
+            let failed_rules: Vec<&str> = saved
+                .failures
+                .iter()
+                .filter_map(|f| f.rule_id.as_deref())
+                .collect();
+            crate::diagnostics::record(
+                "report_written",
+                serde_json::json!({
+                    "kind": saved.kind,
+                    "verdict": saved.verdict,
+                    "utility_mode": saved.utility_mode,
+                    "match_number": saved.match_number,
+                    "eval_ms": saved.eval_ms,
+                    "failures": failed_rules,
+                }),
+            );
+            update_status(status, on_update, |st| {
                 st.last_report = Some((day_dir.clone(), saved.clone()));
                 st.report_seq += 1;
+                st.analyzing_utility_mode = None;
+                st.prematch_note = None;
+                st.phase = "Watching".into();
                 if saved.kind == "postmatch" {
                     st.match_pending = false;
                     st.postmatch_note = None;
                 }
             });
-            if rio_ok && nt4_reachable(&cfg.robot).await {
+            if rio_ok {
+                let robot = cfg.robot.clone();
                 let payload = VerdictPayload::from_saved(&saved);
-                match nt::publish_verdict(&cfg.robot, &payload).await {
-                    Ok(()) => {
-                        let word = payload.verdict.to_ascii_uppercase();
-                        println!("published {word} ({}) to {}", payload.kind, cfg.robot);
-                        update_status(status, |st| {
-                            st.last_led = Some(word);
-                        });
+                let st_bg = status.cloned();
+                let cb_bg = on_update.cloned();
+                let publish = async move {
+                    if nt4_reachable(&robot).await {
+                        match nt::publish_verdict(&robot, &payload).await {
+                            Ok(()) => {
+                                let word = payload.verdict.to_ascii_uppercase();
+                                println!("published {word} ({}) to {}", payload.kind, robot);
+                                update_status(st_bg.as_ref(), cb_bg.as_ref(), |st| {
+                                    st.last_led = Some(word);
+                                });
+                            }
+                            Err(err) => {
+                                println!("verdict publish skipped ({err})");
+                                update_status(st_bg.as_ref(), cb_bg.as_ref(), |st| {
+                                    st.last_led = Some("offline".into());
+                                });
+                            }
+                        }
                     }
-                    Err(err) => {
-                        println!("verdict publish skipped ({err})");
-                        update_status(status, |st| {
-                            st.last_led = Some("offline".into());
-                        });
-                    }
+                };
+                if cfg.once {
+                    publish.await;
+                } else {
+                    // Don't block the Prematch UI / Sync loop on the 80 ms LED publish settle.
+                    tokio::spawn(publish);
                 }
             }
         }
     }
 
     if copied == 0 {
-        println!("up to date ({} Log File(s) already stored)", incoming.len());
+        println!(
+            "up to date ({} Log File(s) already stored)",
+            incoming.len() + os_boots.len()
+        );
     } else {
         println!(
             "synced {copied} Log File(s) into {} Day(s) → {}",
-            days.len(),
+            days.len().max(1),
             cfg.out.display()
         );
     }
@@ -1495,6 +1893,12 @@ fn classify_name(name: &str, force_ds: bool) -> Option<FileKind> {
     if lower.ends_with(".hoot") {
         return Some(FileKind::Hoot);
     }
+    if lower.starts_with("systemcore-os_") && lower.ends_with(".log") {
+        return Some(FileKind::SystemCoreOs);
+    }
+    if crate::timeline::is_crash_dump_name(&lower) {
+        return Some(FileKind::CrashDump);
+    }
     if lower.ends_with(".log") && lower.contains("photon") {
         return Some(FileKind::Photon);
     }
@@ -1620,10 +2024,20 @@ async fn push_cloud(
     status: Option<&Arc<Mutex<LiveStatus>>>,
     done: &mut Finished,
 ) -> Result<CloudPush> {
+    let saved_settings = settings::load();
+    let use_gdrive_api = !cfg.cli_cloud
+        && cloud_env().is_none()
+        && !saved_settings.cloud_off
+        && crate::gdrive::is_signed_in();
+    if use_gdrive_api {
+        return push_cloud_gdrive(cfg, &saved_settings, status, done).await;
+    }
+
     let set = |state: CloudState, f: &dyn Fn(&mut CloudStatus)| {
-        update_status(status, |st| {
+        update_status(status, None, |st| {
             st.cloud.state = state;
             st.cloud.folder = cfg.cloud.clone();
+            st.cloud.google_account = None;
             f(&mut st.cloud);
         });
     };
@@ -1692,6 +2106,160 @@ async fn push_cloud(
                 c.error = Some(msg.clone());
             });
             Err(err)
+        }
+    }
+}
+
+async fn push_cloud_gdrive(
+    cfg: &SyncConfig,
+    saved: &settings::Settings,
+    status: Option<&Arc<Mutex<LiveStatus>>>,
+    done: &mut Finished,
+) -> Result<CloudPush> {
+    let email = crate::gdrive::signed_in_email();
+    let target_path = saved
+        .google_drive_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::gdrive::DEFAULT_DRIVE_PATH)
+        .to_string();
+    let folder_id_override = saved.google_drive_folder_id.clone();
+
+    let set = |state: CloudState, f: &dyn Fn(&mut CloudStatus)| {
+        update_status(status, None, |st| {
+            st.cloud.state = state;
+            st.cloud.folder = Some(PathBuf::from(&target_path));
+            st.cloud.google_account = email.clone();
+            f(&mut st.cloud);
+        });
+    };
+
+    let open_names: HashSet<String> = {
+        let mut s = HashSet::new();
+        if let Ok(days) = fs::read_dir(&cfg.out) {
+            for d in days.flatten().filter(|e| e.path().is_dir()) {
+                if let Ok(files) = fs::read_dir(d.path()) {
+                    for f in files.flatten() {
+                        let name = f.file_name().to_string_lossy().into_owned();
+                        if done.is_open(&name) {
+                            s.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        s
+    };
+    let dirty_names: HashSet<String> = {
+        let mut s = HashSet::new();
+        if let Ok(days) = fs::read_dir(&cfg.out) {
+            for d in days.flatten().filter(|e| e.path().is_dir()) {
+                if let Ok(files) = fs::read_dir(d.path()) {
+                    for f in files.flatten() {
+                        let name = f.file_name().to_string_lossy().into_owned();
+                        if done.cloud_dirty(&name) {
+                            s.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        s
+    };
+
+    let open_fn = |name: &str| open_names.contains(name);
+    let dirty_fn = |name: &str| dirty_names.contains(name);
+    let mirror_fn = |name: &str| should_mirror(name);
+
+    if !internet_up().await {
+        let days = crate::gdrive::offline_backlog(&cfg.out, &open_fn, &dirty_fn, &mirror_fn);
+        set(CloudState::Offline, &|c| {
+            c.days = days.clone();
+            c.error = None;
+        });
+        return Ok(CloudPush::UpToDate);
+    }
+
+    let out = cfg.out.clone();
+    let dry_run = cfg.dry_run;
+    let status_bg = status.cloned();
+    let target_bg = target_path.clone();
+    let email_bg = email.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let open_cb = |name: &str| open_names.contains(name);
+        let dirty_cb = |name: &str| dirty_names.contains(name);
+        let mirror_cb = |name: &str| should_mirror(name);
+        let mut on_backing_up = |days: Vec<CloudDay>| {
+            update_status(status_bg.as_ref(), None, |st| {
+                st.cloud.state = CloudState::BackingUp;
+                st.cloud.folder = Some(PathBuf::from(&target_bg));
+                st.cloud.google_account = email_bg.clone();
+                st.cloud.days = days;
+                st.cloud.error = None;
+            });
+        };
+        crate::gdrive::sync_library(
+            &out,
+            &target_bg,
+            folder_id_override.as_deref(),
+            dry_run,
+            &open_cb,
+            &dirty_cb,
+            &mirror_cb,
+            &mut on_backing_up,
+        )
+    })
+    .await
+    .map_err(|e| format!("gdrive task panicked: {e}"))?;
+
+    match res {
+        Ok((copied, days)) => {
+            let now = SystemTime::now();
+            set(CloudState::UpToDate, &|c| {
+                c.days = days.clone();
+                c.last_ok = Some(now);
+                if copied > 0 {
+                    c.last_copied = Some((copied, now));
+                }
+                c.error = None;
+            });
+            if !cfg.dry_run {
+                done.cloud_received();
+            }
+            Ok(if copied == 0 {
+                CloudPush::UpToDate
+            } else {
+                CloudPush::Copied(copied)
+            })
+        }
+        Err(crate::gdrive::SyncError::Offline(_)) => {
+            let days = crate::gdrive::offline_backlog(
+                &cfg.out,
+                &|n| done.is_open(n),
+                &|n| done.cloud_dirty(n),
+                &should_mirror,
+            );
+            set(CloudState::Offline, &|c| {
+                c.days = days.clone();
+                c.error = None;
+            });
+            Ok(CloudPush::UpToDate)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let days = crate::gdrive::offline_backlog(
+                &cfg.out,
+                &|n| done.is_open(n),
+                &|n| done.cloud_dirty(n),
+                &should_mirror,
+            );
+            set(CloudState::Failed, &|c| {
+                c.days = days.clone();
+                c.error = Some(msg.clone());
+            });
+            Err(Box::new(err))
         }
     }
 }
@@ -2154,8 +2722,12 @@ async fn connect_ssh(host: &str, creds: &[(String, String)]) -> Result<Handle<Ac
         .into())
 }
 
-/// Run `cmd` over SSH; its stdout, or an error if it exits non-zero.
-async fn ssh_exec(handle: &Handle<AcceptAll>, cmd: &str) -> Result<String> {
+/// Run `cmd` over SSH; its stdout bytes, or an error if it exits non-zero.
+async fn ssh_exec_bytes(
+    handle: &Handle<AcceptAll>,
+    cmd: &str,
+    timeout_secs: u64,
+) -> Result<Vec<u8>> {
     let mut channel = handle
         .channel_open_session()
         .await
@@ -2175,14 +2747,19 @@ async fn ssh_exec(handle: &Handle<AcceptAll>, cmd: &str) -> Result<String> {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS), read)
+    tokio::time::timeout(Duration::from_secs(timeout_secs), read)
         .await
         .map_err(|_| format!("`{cmd}` timed out"))?;
-    let out = String::from_utf8_lossy(&out).trim().to_string();
     match status {
         Some(0) | None => Ok(out),
         Some(code) => Err(format!("`{cmd}` exited {code}").into()),
     }
+}
+
+/// Run `cmd` over SSH; its stdout, or an error if it exits non-zero.
+async fn ssh_exec(handle: &Handle<AcceptAll>, cmd: &str) -> Result<String> {
+    let out = ssh_exec_bytes(handle, cmd, CONNECT_TIMEOUT_SECS).await?;
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 /// Robot clocks before this are unset (2025-01-01 UTC).
@@ -2290,12 +2867,163 @@ async fn connect_photon(target: &PhotonTarget) -> Result<(Handle<AcceptAll>, Sft
     connect_sftp(&target.host, &creds).await
 }
 
-async fn collect_remote_robot(host: &str, remote_dir: &str) -> Result<Vec<IncomingFile>> {
-    let (_handle, sftp) = connect_robot(host).await?;
+async fn collect_remote_robot(
+    host: &str,
+    remote_dir: &str,
+) -> Result<(Vec<IncomingFile>, Vec<OsBootLog>)> {
+    let (handle, sftp) = connect_robot(host).await?;
     let mut out = Vec::new();
     list_remote_robot(&sftp, remote_dir, remote_dir, &mut out).await?;
-    println!("found {} robot Log Files on {host}", out.len());
-    Ok(out)
+    let before_crash = out.len();
+    collect_remote_crash_dumps(&sftp, &mut out).await;
+    let crash_count = out.len() - before_crash;
+    let os_boots = list_remote_os_boots(&handle).await;
+    println!(
+        "found {} robot Log Files ({} crash dump(s), {} OS boot log(s)) on {host}",
+        out.len(),
+        crash_count,
+        os_boots.len()
+    );
+    Ok((out, os_boots))
+}
+
+fn parse_journal_boots(json: &str) -> Vec<OsBootLog> {
+    let Ok(rows) = serde_json::from_str::<Vec<JournalBootJson>>(json) else {
+        return Vec::new();
+    };
+    let mut boots = Vec::new();
+    for row in rows {
+        if row.boot_id.is_empty() || !row.boot_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let first_s = row.first_entry.div_euclid(1_000_000);
+        let last_s = row.last_entry.div_euclid(1_000_000);
+        // SystemCore boots with the image build date until DS/NTP sets the clock; if the clock
+        // jumped forward by more than a week during the boot, anchor to `last_s`.
+        let start_secs = if (first_s < SANE_CLOCK_UNIX as i64
+            || last_s.saturating_sub(first_s) > 7 * 86_400)
+            && last_s > 0
+        {
+            last_s
+        } else {
+            first_s
+        };
+        if start_secs <= 0 {
+            continue;
+        }
+        let boot8 = &row.boot_id[..row.boot_id.len().min(8)];
+        let name = format!(
+            "systemcore-os_{}_{}.log",
+            crate::timeline::stamp_label(start_secs),
+            boot8
+        );
+        boots.push(OsBootLog {
+            index: row.index,
+            boot_id: row.boot_id,
+            start_secs,
+            last_entry_secs: last_s.max(start_secs),
+            name,
+        });
+    }
+    boots
+}
+
+async fn list_remote_os_boots(handle: &Handle<AcceptAll>) -> Vec<OsBootLog> {
+    let Ok(bytes) = ssh_exec_bytes(
+        handle,
+        "journalctl --list-boots --output=json",
+        SSH_LIST_TIMEOUT_SECS,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    parse_journal_boots(&text)
+}
+
+fn is_raw_crash_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("hs_err_pid")
+        || lower.starts_with("replay_pid")
+        || lower == "core"
+        || lower.starts_with("core.")
+        || lower.ends_with(".mdmp")
+        || lower.ends_with(".dmp")
+}
+
+fn crash_dest_name(prefix: &str, raw_name: &str, mtime_secs: i64) -> String {
+    let safe_raw: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let lower = safe_raw.to_ascii_lowercase();
+    let with_ext = if safe_raw.contains('.') {
+        safe_raw
+    } else {
+        format!("{safe_raw}.log")
+    };
+    if lower.starts_with("crash_") && crate::timeline::parse_stamp(&lower).is_some() {
+        return with_ext;
+    }
+    let stamp = crate::timeline::stamp_label(mtime_secs);
+    format!("crash_{stamp}_{prefix}{with_ext}")
+}
+
+async fn collect_remote_crash_dumps(sftp: &SftpSession, out: &mut Vec<IncomingFile>) {
+    let fallback_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // (remote dir, filename prefix, include all files vs crash-named only)
+    let dirs: &[(&str, &str, bool)] = &[
+        (ROBOT_HOME, "", false),
+        (ROBOT_PSTORE_DIR, "", true),
+        (ROBOT_COREDUMP_DIR, "", true),
+        (ROBOT_PERIWATCHDOG_DIR, "periwatchdog-", true),
+    ];
+    for &(dir, prefix, include_all) in dirs {
+        let Ok(entries) = sftp.read_dir(dir).await else {
+            continue;
+        };
+        for entry in entries {
+            let raw_name = entry.file_name();
+            if raw_name == "." || raw_name == ".." || entry.file_type().is_dir() {
+                continue;
+            }
+            if !include_all && !is_raw_crash_file_name(&raw_name) {
+                continue;
+            }
+            let attrs = entry.metadata();
+            let size = attrs.size.unwrap_or(0);
+            if size == 0 {
+                continue;
+            }
+            let mtime = attrs
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .filter(|&t| t > 0)
+                .unwrap_or(fallback_now);
+            let path = format!("{dir}/{raw_name}");
+            let name = crash_dest_name(prefix, &raw_name, mtime);
+            out.push(IncomingFile {
+                name,
+                kind: FileKind::CrashDump,
+                start: mtime,
+                stamped: true,
+                size,
+                source: FileSource::RobotCrashRemote(path),
+            });
+        }
+    }
 }
 
 fn is_deploy_yaml(name: &str) -> bool {
@@ -2610,24 +3338,172 @@ async fn pull_robot_remote_files(
     host: &str,
     out: &Path,
     days: &[DayPlan],
+    os_boots: &[OsBootLog],
+    force_os_current: bool,
+    wpilog_only: bool,
     done: &mut Finished,
 ) -> Result<usize> {
-    let needed: Vec<(String, PathBuf, u64, i64)> = days
+    let needed: Vec<(String, PathBuf, u64, i64, bool)> = days
         .iter()
         .flat_map(|d| {
-            d.files.iter().filter_map(|f| match &f.source {
-                FileSource::RobotRemote(remote) => source_copy_dest(&out.join(&d.day), f, done)
-                    .map(|dest| (remote.clone(), dest, f.size, f.start)),
-                _ => None,
+            d.files.iter().filter_map(|f| {
+                if wpilog_only && f.kind != FileKind::RobotWpilog {
+                    return None;
+                }
+                match &f.source {
+                    FileSource::RobotRemote(remote) => source_copy_dest(&out.join(&d.day), f, done)
+                        .map(|dest| (remote.clone(), dest, f.size, f.start, false)),
+                    FileSource::RobotCrashRemote(remote) => {
+                        source_copy_dest(&out.join(&d.day), f, done)
+                            .map(|dest| (remote.clone(), dest, f.size, f.start, true))
+                    }
+                    _ => None,
+                }
             })
         })
         .collect();
-    if needed.is_empty() {
+    let needed_boots: Vec<(&OsBootLog, PathBuf)> = os_boots
+        .iter()
+        .filter_map(|b| {
+            let dest = os_boot_dest(out, b);
+            os_boot_needs_pull(&dest, b.last_entry_secs, b.index == 0, force_os_current)
+                .then_some((b, dest))
+        })
+        .collect();
+    if needed.is_empty() && needed_boots.is_empty() {
         return Ok(0);
     }
-    println!("downloading {} file(s) from {host} …", needed.len());
-    let (_handle, sftp) = connect_robot(host).await?;
-    pull_needed(&sftp, needed, done).await
+    println!(
+        "downloading {} file(s) from {host} …",
+        needed.len() + needed_boots.len()
+    );
+    let (handle, sftp) = connect_robot(host).await?;
+    let mut copied = 0usize;
+    for (remote, dest, size, start, allow_sudo) in needed {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let label = dest.file_name().unwrap().to_string_lossy();
+        if dest.exists() {
+            println!("    replace {label} ← {remote}");
+        } else {
+            println!("    {label} ← {remote}");
+        }
+        let res = match download_file(&sftp, &remote, &dest, size, start).await {
+            Ok(()) => Ok(()),
+            Err(_) if allow_sudo => download_file_sudo(&handle, &remote, &dest, size, start).await,
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(()) => {
+                if let Some(name) = dest.file_name().and_then(|n| n.to_str()) {
+                    done.copied(name, dest.metadata()?.len());
+                }
+                copied += 1;
+            }
+            Err(err) if allow_sudo => {
+                println!("    crash dump skipped ({remote}): {err}");
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    for (boot, dest) in needed_boots {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            println!("    replace {} ← journalctl -b {}", boot.name, boot.boot_id);
+        } else {
+            println!("    {} ← journalctl -b {}", boot.name, boot.boot_id);
+        }
+        match download_os_boot(&handle, boot, &dest).await {
+            Ok(written) => {
+                done.copied(&boot.name, written);
+                copied += 1;
+            }
+            Err(err) => {
+                println!("    OS log skipped ({}): {err}", boot.name);
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    dest.with_file_name(name)
+}
+
+async fn download_file_sudo(
+    handle: &Handle<AcceptAll>,
+    remote: &str,
+    dest: &Path,
+    size: u64,
+    mtime: i64,
+) -> Result<()> {
+    let cmd = format!("sudo -n cat -- {}", shell_single_quote(remote));
+    let bytes = ssh_exec_bytes(handle, &cmd, SSH_STREAM_TIMEOUT_SECS).await?;
+    if (bytes.len() as u64) < size {
+        return Err(format!(
+            "short sudo download of {remote}: {} of {size} bytes",
+            bytes.len()
+        )
+        .into());
+    }
+    let tmp = part_path(dest);
+    let write_res = fs::write(&tmp, &bytes).and_then(|()| fs::rename(&tmp, dest));
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res.map_err(|e| format!("writing {}: {e}", dest.display()))?;
+    set_mtime(dest, mtime);
+    Ok(())
+}
+
+async fn download_os_boot(
+    handle: &Handle<AcceptAll>,
+    boot: &OsBootLog,
+    dest: &Path,
+) -> Result<u64> {
+    if boot.boot_id.is_empty() || !boot.boot_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid boot id".into());
+    }
+    let cmd = format!(
+        "journalctl -b {} --no-pager -o short-iso | gzip -1",
+        boot.boot_id
+    );
+    let gz = ssh_exec_bytes(handle, &cmd, SSH_STREAM_TIMEOUT_SECS).await?;
+    let tmp = part_path(dest);
+    let written = (|| -> std::io::Result<u64> {
+        let mut decoder = flate2::read::GzDecoder::new(gz.as_slice());
+        let mut out = fs::File::create(&tmp)?;
+        let n = std::io::copy(&mut decoder, &mut out)?;
+        out.sync_data()?;
+        drop(out);
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "empty OS journal",
+            ));
+        }
+        fs::rename(&tmp, dest)?;
+        Ok(n)
+    })();
+    match written {
+        Ok(n) => {
+            set_mtime(dest, boot.last_entry_secs);
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("writing {}: {e}", dest.display()).into())
+        }
+    }
 }
 
 async fn pull_photon_remote_files(
@@ -2699,6 +3575,17 @@ async fn download_file(
     size: u64,
     mtime: i64,
 ) -> Result<()> {
+    // `.wpilog` files are strictly append-only. When we already have a prefix on disk whose
+    // header and trailing bytes match the remote file, stream only the newly appended tail
+    // instead of re-downloading tens of MB over SFTP on every cycle.
+    if dest
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("wpilog"))
+    {
+        if let Ok(true) = try_append_wpilog(sftp, remote, dest, size, mtime).await {
+            return Ok(());
+        }
+    }
     let mut src = sftp
         .open(remote)
         .await
@@ -2721,6 +3608,56 @@ async fn download_file(
     Ok(())
 }
 
+/// Fast incremental tail-append for growing `.wpilog` files. Returns `Ok(true)` if the tail
+/// was verified and appended, or `Ok(false)` to fall back to a full download.
+async fn try_append_wpilog(
+    sftp: &SftpSession,
+    remote: &str,
+    dest: &Path,
+    size: u64,
+    mtime: i64,
+) -> Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHECK_TAIL: usize = 32;
+    let Ok(meta) = fs::metadata(dest) else {
+        return Ok(false);
+    };
+    let existing = meta.len();
+    if existing < CHECK_TAIL as u64 || existing >= size {
+        return Ok(false);
+    }
+    let mut local = fs::File::open(dest)?;
+    let mut magic = [0u8; 6];
+    if local.read_exact(&mut magic).is_err() || &magic != b"WPILOG" {
+        return Ok(false);
+    }
+    let mut local_tail = [0u8; CHECK_TAIL];
+    local.seek(SeekFrom::Start(existing - CHECK_TAIL as u64))?;
+    local.read_exact(&mut local_tail)?;
+    drop(local);
+
+    let mut src = sftp.open(remote).await?;
+    src.seek(SeekFrom::Start(existing - CHECK_TAIL as u64))
+        .await?;
+    let mut remote_tail = [0u8; CHECK_TAIL];
+    if src.read_exact(&mut remote_tail).await.is_err() || remote_tail != local_tail {
+        return Ok(false);
+    }
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(dest)
+        .await?;
+    let added = tokio::io::copy(&mut src, &mut file).await?;
+    file.flush().await?;
+    drop(file);
+    if existing + added < size {
+        return Ok(false);
+    }
+    set_mtime(dest, mtime);
+    Ok(true)
+}
+
 fn set_mtime(path: &Path, unix: i64) {
     if unix <= 0 {
         return;
@@ -2738,7 +3675,9 @@ fn apply_mtimes(out: &Path, files: &[IncomingFile]) -> Result<usize> {
     }
     let mut by_name = HashMap::new();
     for file in files {
-        by_name.insert(file.name.clone(), file.start);
+        if file.kind != FileKind::SystemCoreOs {
+            by_name.insert(file.name.clone(), file.start);
+        }
     }
     Ok(apply_mtimes_walk(out, &by_name))
 }
@@ -3053,7 +3992,7 @@ mod tests {
         record_listing(&cfg, &mut done, finished::RIO, &[f.clone()]);
         let mut done = Finished::load(&state, t);
         // Equal length alone cannot confirm that the final header was fetched.
-        confirm_received(&library, &mut done, &group_days(&[f.clone()]));
+        confirm_received(&library, &mut done, &group_days(&[f.clone()]), &[]);
         done.robot_missing(t + finished::GONE_AFTER);
         assert!(done.is_open(name));
         let target = source_copy_dest(&dir, &f, &done).unwrap();
@@ -3270,7 +4209,9 @@ rules:
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut done = Finished::gone(std::time::Instant::now());
-        let copied = rt.block_on(sync_once(&cfg, None, &mut done)).unwrap();
+        let copied = rt
+            .block_on(sync_once(&cfg, None, None, &mut done, true, false))
+            .unwrap();
         assert_eq!(copied, 3);
 
         let day = out.join("2026-11-05");
@@ -3280,6 +4221,106 @@ rules:
         assert!(kinds.contains(&"ds"), "kinds={kinds:?}");
         assert!(kinds.contains(&"photon"), "kinds={kinds:?}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_systemcore_journal_boots_and_clock_jumps() {
+        let json = r#"[
+            {"index":-2,"boot_id":"ac41df53ff9742718ad845b42f625932","first_entry":1760371545775991,"last_entry":1798062661392901},
+            {"index":-1,"boot_id":"b9c74a1f39164c29b5b34b579e7ece63","first_entry":1798154300050739,"last_entry":1798154382522336},
+            {"index":0,"boot_id":"b46f20d52772408c8ea5dc8bb140e962","first_entry":1798154362934391,"last_entry":1798157470526592},
+            {"index":1,"boot_id":"bad;rm -rf /","first_entry":1798154362934391,"last_entry":1798157470526592}
+        ]"#;
+        let boots = parse_journal_boots(json);
+        assert_eq!(boots.len(), 3);
+        // Boot -2 jumped from Oct 2025 to Dec 2026 -> anchored to last_entry (2026-12-23).
+        assert_eq!(
+            crate::timeline::pacific_day(boots[0].start_secs),
+            "2026-12-23"
+        );
+        assert!(boots[0].name.starts_with("systemcore-os_2026-12-23_"));
+        assert!(boots[0].name.ends_with("_ac41df53.log"));
+        // Boot -1 and 0 stay on 2026-12-24 and share the same Finished series key.
+        assert_eq!(
+            crate::timeline::pacific_day(boots[2].start_secs),
+            "2026-12-24"
+        );
+        assert_eq!(
+            classify_name(&boots[2].name, false),
+            Some(FileKind::SystemCoreOs)
+        );
+        assert!(should_mirror(&boots[2].name));
+        assert_eq!(crate::timeline::log_kind(&boots[2].name), Some("os"));
+        assert_eq!(
+            finished::series_key(&boots[0].name),
+            finished::series_key(&boots[2].name)
+        );
+    }
+
+    #[test]
+    fn os_boot_pull_throttles_current_and_freezes_past_boots() {
+        let root = std::env::temp_dir().join("pq-os-boot-pull");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("systemcore-os_2026-12-24_15-19-22_b46f20d5.log");
+
+        // Missing -> always pull.
+        assert!(os_boot_needs_pull(&dest, 1_798_157_000, false, false));
+
+        fs::write(&dest, b"journal lines").unwrap();
+        set_mtime(&dest, 1_798_157_000);
+
+        // Past boot with mtime >= last_entry -> never pull again.
+        assert!(!os_boot_needs_pull(&dest, 1_798_157_000, false, false));
+        // Past boot with newer last_entry (e.g. just rebooted) -> pull once more.
+        assert!(os_boot_needs_pull(&dest, 1_798_157_005, false, false));
+
+        // Current boot throttled until OS_CURRENT_REFRESH_SECS elapsed, unless forced.
+        assert!(!os_boot_needs_pull(&dest, 1_798_157_010, true, false));
+        assert!(os_boot_needs_pull(&dest, 1_798_157_010, true, true));
+        assert!(os_boot_needs_pull(
+            &dest,
+            1_798_157_000 + OS_CURRENT_REFRESH_SECS,
+            true,
+            false
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crash_dumps_are_named_classified_mirrored_and_never_held_open() {
+        let t = crate::timeline::ymd_hms_to_unix(2026, 12, 24, 15, 18, 19, false).unwrap();
+        let pstore = crash_dest_name("", "console-ramoops-0", t);
+        assert_eq!(pstore, "crash_2026-12-24_15-18-19_console-ramoops-0.log");
+        let hs = crash_dest_name("", "hs_err_pid18369.log", t);
+        assert_eq!(hs, "crash_2026-12-24_15-18-19_hs_err_pid18369.log");
+        let wd = crash_dest_name("periwatchdog-", "events.log", t);
+        assert_eq!(wd, "crash_2026-12-24_15-18-19_periwatchdog-events.log");
+
+        for name in [&pstore, &hs, &wd] {
+            assert_eq!(classify_name(name, false), Some(FileKind::CrashDump));
+            assert_eq!(crate::timeline::log_kind(name), Some("crash"));
+            assert!(should_mirror(name));
+            assert!(crate::timeline::parse_stamp(name).is_some());
+        }
+
+        let root = std::env::temp_dir().join("pq-crash-finished");
+        let _ = fs::remove_dir_all(&root);
+        let out = root.join("library");
+        let cloud = root.join("cloud");
+        fs::create_dir_all(out.join("2026-12-24")).unwrap();
+        let cfg = cloud_cfg(out.clone(), cloud);
+        let mut done = Finished::gone(std::time::Instant::now());
+        done.robot_seen();
+        let mut crash = file(&pstore, FileKind::CrashDump, t);
+        crash.size = 42;
+        record_listing(&cfg, &mut done, finished::RIO, &[crash]);
+        // Held while downloading (pending size), immediately finished once copied.
+        assert!(done.is_open(&pstore));
+        done.copied(&pstore, 42);
+        assert!(!done.is_open(&pstore));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3316,5 +4357,212 @@ rules:
             .contains("v2-updated"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prematch_simulator_checks_finish_under_200ms() {
+        use crate::matchsim::nt_server::{NtServer, Val};
+        use crate::matchsim::synth;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Run in an isolated child process so PENGUIN_QUALITY_HOME never collides with other tests.
+        const CHILD: &str = "PQ_PREMATCH_LATENCY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home =
+                std::env::temp_dir().join(format!("pq-prematch-latency-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&home);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sync::tests::prematch_simulator_checks_finish_under_200ms",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PENGUIN_QUALITY_HOME", &home)
+                .env("PENGUIN_QUALITY_CLOUD", "off")
+                .env("PENGUIN_QUALITY_SANDBOX", "1")
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            print!("{stdout}");
+            eprint!("{stderr}");
+            assert!(
+                output.status.success(),
+                "child test failed:\n{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("PENGUIN_QUALITY_HOME").unwrap());
+        let robot_logs = home.join("robot").join("logs");
+        let deploy = home.join("robot").join("src").join("main").join("deploy");
+        let ds = home.join("ds");
+        let out = home.join("sessions");
+        for d in [&robot_logs, &deploy, &ds, &out] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let rules_yaml = r#"
+name: sim
+version: 1
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: cameras
+    title: Cameras Connected
+    fields: [/Vision/Camera0/Connected]
+    check: always_true
+  - id: battery
+    title: Battery
+    field: /SystemStats/BatteryVoltage
+    check: min
+    op: gte
+    value: 12.0
+"#;
+        fs::write(deploy.join("rules.yaml"), rules_yaml).unwrap();
+        let ruleset = report::load_ruleset(&deploy.join("rules.yaml")).unwrap();
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr = format!("127.0.0.1:{port}");
+        let nt_srv = NtServer::start(port);
+        nt_srv.set("/FMSInfo/FMSControlData", Val::Int(32));
+        nt_srv.set("/FMSInfo/EventName", Val::Str(String::new()));
+        nt_srv.set("/DriverStation/FMSAttached", Val::Bool(false));
+        nt_srv.set("/DriverStation/Enabled", Val::Bool(false));
+        nt_srv.set(report::UTILITY_MODE_FIELD, Val::Str(String::new()));
+        nt_srv.set(nt::GAME_PIECE_PROMPT_FIELD, Val::Str(String::new()));
+
+        let live = Arc::new(Mutex::new(LiveStatus::default()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<std::time::Instant>();
+        let live_cb = Arc::clone(&live);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let ready = live_cb.lock().is_ok_and(|st| {
+                st.analyzing_utility_mode.is_none()
+                    && st
+                        .last_report
+                        .as_ref()
+                        .is_some_and(|(_, r)| r.kind == "prematch" && r.verdict == "green")
+            });
+            if ready && !fired_cb.swap(true, Ordering::SeqCst) {
+                let _ = done_tx.send(std::time::Instant::now());
+            }
+        });
+
+        let cfg = SyncConfig {
+            robot: addr.clone(),
+            robot_logs: ROBOT_LOGS.into(),
+            robot_deploy: None,
+            from: Some(robot_logs.clone()),
+            cli_from: false,
+            photons: vec![],
+            photon_logs: PHOTON_LOGS.into(),
+            photon_from: None,
+            cli_photon_from: false,
+            no_photon: true,
+            cli_photons: vec![],
+            ds,
+            out,
+            cloud: None,
+            deploy: Some(deploy.clone()),
+            cli_deploy: Some(deploy.clone()),
+            cli_robot: true,
+            cli_ds: true,
+            cli_out: true,
+            cli_cloud: true,
+            dry_run: false,
+            once: false,
+            background: false,
+            help: false,
+        };
+
+        let live_bg = Arc::clone(&live);
+        let wake_bg = Arc::clone(&wake);
+        let on_upd_bg = Arc::clone(&on_update);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _ = rt.block_on(watch(&cfg, Some(live_bg), Some(wake_bg), Some(on_upd_bg)));
+        });
+
+        // Start Live Watch just like the GUI does, and trigger wake when UtilityMode clears.
+        let (saw_running_tx, saw_running_rx) = std::sync::mpsc::channel::<()>();
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let stop_watch_bg = Arc::clone(&stop_watch);
+        let wake_lw = Arc::clone(&wake);
+        let addr_lw = addr.clone();
+        std::thread::spawn(move || {
+            let mut prev_mode: Option<String> = None;
+            let mut announced_running = false;
+            crate::live_watch::watch(&addr_lw, 0, |snap| {
+                if stop_watch_bg.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if snap.utility_mode.as_deref() == Some("PitCheck") && !announced_running {
+                    announced_running = true;
+                    let _ = saw_running_tx.send(());
+                }
+                if prev_mode.is_some() && snap.utility_mode.is_none() {
+                    if let Some(prev) = &prev_mode {
+                        crate::background::request_sync_now(Some(prev));
+                        wake_lw.notify_one();
+                    }
+                }
+                prev_mode = snap.utility_mode.clone();
+                true
+            });
+        });
+
+        // Wait until Sync is connected and settled, then start Utility Mode "PitCheck".
+        let wait_conn = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < wait_conn {
+            if live.lock().unwrap().phase == "Watching" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        nt_srv.set("/DriverStation/Enabled", Val::Bool(true));
+        nt_srv.set(report::UTILITY_MODE_FIELD, Val::Str("PitCheck".into()));
+        saw_running_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Live Watch saw PitCheck running");
+        // Let Sync also settle into its running loop.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // Finish Utility Mode exactly as Match Simulator's finish_utility() does:
+        // write the wpilog, then clear UtilityMode on NT4, and start the timer.
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        synth::write_prematch_log(&robot_logs, &ruleset, "PitCheck", now_unix - 8, 6, true)
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        nt_srv.set("/DriverStation/Enabled", Val::Bool(false));
+        nt_srv.set(report::UTILITY_MODE_FIELD, Val::Str(String::new()));
+
+        let finished_at = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Prematch verdict did not arrive");
+        stop_watch.store(true, Ordering::Relaxed);
+        let elapsed = finished_at.saturating_duration_since(t0);
+        println!(
+            "Prematch simulator end-to-end latency: {} ms",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "Prematch check took {} ms (expected < 200 ms)",
+            elapsed.as_millis()
+        );
     }
 }

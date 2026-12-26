@@ -24,14 +24,26 @@ pub struct Settings {
     /// Opt in to a red LED alert outside FMS only.
     #[serde(default)]
     pub live_watch_led: bool,
+    /// Opt in to polling Phoenix Diagnostic Server (port 1250) in the pit for Live Watch.
+    /// Off by default: CTRE Phoenix 26.70.0-alpha-2 `JsonServer` on SystemCore can corrupt the
+    /// robot JVM heap (`libCTRE_PhoenixTools.so`) when polled.
+    #[serde(default)]
+    pub live_watch_diag: bool,
     #[serde(default)]
     pub local_robot_logs: Option<PathBuf>,
     /// Where synced Days are kept. `None` = `<app data>\sessions`.
     #[serde(default)]
     pub library_directory: Option<PathBuf>,
-    /// The Drive folder the Library is backed up to. `None` = the team's default folder.
+    /// Where the Library is backed up. `None` = the team's default folder.
     #[serde(default)]
     pub cloud_directory: Option<PathBuf>,
+    /// Shared Drive path (e.g. `Popcorn Penguins/RobotLogs/2026-Offseason`) used when signed in
+    /// directly with Google Workspace OAuth (no Drive for Desktop needed).
+    #[serde(default)]
+    pub google_drive_path: Option<String>,
+    /// Optional explicit Google Drive folder ID override.
+    #[serde(default)]
+    pub google_drive_folder_id: Option<String>,
     /// Cloud backup switched off in Settings.
     #[serde(default)]
     pub cloud_off: bool,
@@ -49,16 +61,45 @@ pub enum DeploySource {
     RobotCache,
 }
 
-/// `%LOCALAPPDATA%\PenguinQuality`, or `PENGUIN_QUALITY_HOME` when set (the Match Simulator
-/// uses this to run Penguin Quality in a sandbox with its own Library, settings, and silences).
+/// Real OS user data directory (ignoring `PENGUIN_QUALITY_HOME`).
+fn os_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(base) = env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(base).join("PenguinQuality");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("PenguinQuality");
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("PenguinQuality");
+        }
+        if let Some(home) = env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("PenguinQuality");
+        }
+    }
+    env::temp_dir().join("PenguinQuality")
+}
+
+/// `%LOCALAPPDATA%\PenguinQuality` on Windows, `~/Library/Application Support/PenguinQuality`
+/// on macOS, or `PENGUIN_QUALITY_HOME` when set (used by the Match Simulator sandbox).
 pub fn app_data_dir() -> PathBuf {
     if let Some(home) = env::var_os("PENGUIN_QUALITY_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(home);
     }
-    if let Some(base) = env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(base).join("PenguinQuality");
-    }
-    env::temp_dir().join("PenguinQuality")
+    os_data_dir()
 }
 
 /// Started by the Match Simulator (`PENGUIN_QUALITY_SANDBOX=1`), so the window says so.
@@ -66,13 +107,27 @@ pub fn is_sandboxed() -> bool {
     env::var("PENGUIN_QUALITY_SANDBOX").is_ok_and(|v| v.trim() == "1")
 }
 
-/// Where `penguin-quality install` copies the exe(s). Always the real app data folder.
+/// Where the installed executable lives: `%LOCALAPPDATA%\PenguinQuality\bin` on Windows, or
+/// `<Penguin Quality.app>/Contents/MacOS` when running from a macOS `.app` bundle.
 pub fn install_dir() -> PathBuf {
-    env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("PenguinQuality")
-        .join("bin")
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = env::current_exe() {
+            if let Some(macos_dir) = exe.parent() {
+                if macos_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+                    && macos_dir
+                        .parent()
+                        .and_then(|c| c.parent())
+                        .and_then(|a| a.extension())
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                {
+                    return macos_dir.to_path_buf();
+                }
+            }
+        }
+    }
+    os_data_dir().join("bin")
 }
 
 pub fn settings_path() -> PathBuf {

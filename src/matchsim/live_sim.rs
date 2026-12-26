@@ -172,7 +172,8 @@ mod tests {
         };
         wait(&|s| s.observed.contains("Comms disable"));
         assert_eq!(sim.diag.requests.load(Ordering::Relaxed), 0);
-        nt.set("/FMSInfo/FMSControlData", Val::Int(0));
+        // Pit + enabled so a timestamp reset triggers "Robot program restarted".
+        nt.set("/FMSInfo/FMSControlData", Val::Int(1));
         let clean = wait(&|s| s.observed.contains("Mixed firmware"));
         assert!(clean.failures.is_empty());
         for (i, label) in ACTIONS.iter().enumerate() {
@@ -180,6 +181,18 @@ mod tests {
             wait(&|s| s.failures.iter().any(|f| f.starts_with(label)));
         }
         sim.restore(&nt);
+        // A disabled restart in the pit auto-clears failures.
+        nt.set("/FMSInfo/FMSControlData", Val::Int(0));
+        nt.set(
+            "/AdvantageKit/RealMetadata/BuildDate",
+            Val::Str("build-1".into()),
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        nt.set(
+            "/AdvantageKit/RealMetadata/BuildDate",
+            Val::Str("build-2".into()),
+        );
+        wait(&|s| s.fms == Some(false) && s.failures.is_empty());
         nt.set("/FMSInfo/FMSControlData", Val::Int(16));
         wait(&|s| s.fms == Some(true) && s.failures.is_empty());
         let requests = sim.diag.requests.load(Ordering::Relaxed);

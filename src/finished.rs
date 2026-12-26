@@ -23,6 +23,7 @@ pub const GONE_AFTER: Duration = Duration::from_secs(30);
 /// Source names used by Sync.
 pub const RIO: &str = "rio";
 pub const DS: &str = "ds";
+pub const SYSTEMCORE_OS: &str = "systemcore-os";
 
 pub fn photon_source(host: &str) -> String {
     format!("photon:{host}")
@@ -30,6 +31,13 @@ pub fn photon_source(host: &str) -> String {
 
 /// The file name with its timestamp digits removed: files of one series share it.
 pub fn series_key(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("systemcore-os_") && lower.ends_with(".log") {
+        return "systemcore-os.log".into();
+    }
+    if lower.starts_with("akit_") && lower.ends_with(".wpilog") {
+        return "akit.wpilog".into();
+    }
     // Preserve numbered bus, camera, and device identities before the date.
     // Timestamp digits may differ between files from the same writer.
     let date = name
@@ -230,7 +238,10 @@ impl Finished {
         {
             self.pending.remove(name);
             self.refresh.remove(name);
-            if name.to_ascii_lowercase().ends_with(".hoot") {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".hoot")
+                || (lower.starts_with("systemcore-os_") && lower.ends_with(".log"))
+            {
                 self.cloud_dirty.insert(name.to_string());
             }
             self.save();

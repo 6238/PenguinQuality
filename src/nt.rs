@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const NT4_PORT: u16 = 5810;
 const NT4_SUBPROTOCOL: &str = "networktables.first.wpi.edu";
+const ENABLED_BIT: i64 = 1 << 0;
 const FMS_ATTACHED_BIT: i64 = 1 << 4;
 
 const NT4_TYPE_BOOLEAN: i64 = 0;
@@ -92,6 +93,10 @@ impl VerdictPayload {
     pub fn is_red(&self) -> bool {
         self.verdict.eq_ignore_ascii_case("red")
     }
+}
+
+pub fn enabled_from_control_word(word: i64) -> bool {
+    word & ENABLED_BIT != 0
 }
 
 pub fn fms_from_control_word(word: i64) -> bool {
@@ -174,9 +179,11 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
             "topics": [
                 "/FMSInfo/FMSControlData",
                 "/DriverStation/FMSAttached",
+                "/AdvantageKit/DriverStation/FMSAttached",
                 utility_field,
                 GAME_PIECE_PROMPT_FIELD,
-                EVENT_NAME_FIELD
+                EVENT_NAME_FIELD,
+                "/AdvantageKit/DriverStation/EventName"
             ],
             "subuid": 1,
             "options": { "periodic": 0.05 }
@@ -196,6 +203,7 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
     let mut saw_event = false;
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    let mut got_binary = false;
     while tokio::time::Instant::now() < deadline {
         // The prompt only matters while a Utility Mode runs; don't wait for it otherwise.
         if fms != FmsState::Unknown
@@ -206,7 +214,16 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let next = tokio::time::timeout(remaining, ws.next())
+        // Once the server's initial burst has delivered FMS state, drain briefly for any
+        // remaining announced topics rather than sitting until the full 900 ms deadline when
+        // optional topics like EventName or GamePiecePrompt aren't published.
+        let wait = if got_binary && fms != FmsState::Unknown {
+            let drain = if saw_utility { 40 } else { 80 };
+            remaining.min(Duration::from_millis(drain))
+        } else {
+            remaining
+        };
+        let next = tokio::time::timeout(wait, ws.next())
             .await
             .ok()
             .and_then(|m| m);
@@ -218,29 +235,39 @@ async fn read_robot_state_inner(host: &str, utility_field: &str) -> Result<Robot
                 parse_announcements(&text, &mut topic_names);
             }
             Message::Binary(data) => {
+                got_binary = true;
                 for (id, ty, val) in decode_nt4_frames(&data) {
                     let topic = topic_names.get(&id).map(String::as_str);
                     match (topic, ty) {
                         (Some("/FMSInfo/FMSControlData"), NT4_TYPE_INT) | (None, NT4_TYPE_INT) => {
                             if let Some(word) = mp_as_i64(&val) {
-                                fms = if fms_from_control_word(word) {
-                                    FmsState::Attached
-                                } else {
-                                    FmsState::Clear
-                                };
+                                if fms_from_control_word(word) {
+                                    fms = FmsState::Attached;
+                                } else if fms != FmsState::Attached {
+                                    fms = FmsState::Clear;
+                                }
                             }
                         }
-                        (Some("/DriverStation/FMSAttached"), NT4_TYPE_BOOLEAN)
+                        (
+                            Some(
+                                "/DriverStation/FMSAttached"
+                                | "/AdvantageKit/DriverStation/FMSAttached",
+                            ),
+                            NT4_TYPE_BOOLEAN,
+                        )
                         | (None, NT4_TYPE_BOOLEAN) => {
                             if let Some(attached) = val.as_bool() {
-                                fms = if attached {
-                                    FmsState::Attached
-                                } else {
-                                    FmsState::Clear
-                                };
+                                if attached {
+                                    fms = FmsState::Attached;
+                                } else if fms != FmsState::Attached {
+                                    fms = FmsState::Clear;
+                                }
                             }
                         }
-                        (Some(EVENT_NAME_FIELD), NT4_TYPE_STRING) => {
+                        (
+                            Some(EVENT_NAME_FIELD | "/AdvantageKit/DriverStation/EventName"),
+                            NT4_TYPE_STRING,
+                        ) => {
                             saw_event = true;
                             event_name = event_name.or_else(|| {
                                 val.as_str()

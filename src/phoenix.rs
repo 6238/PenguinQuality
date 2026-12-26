@@ -212,10 +212,11 @@ fn http_get(host: &str, port: u16, path: &str) -> Result<String> {
     })?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
-    )?;
+    // Send the whole request in a single write: `write!(stream, ...)` fragments the
+    // request line across separate TCP segments, which crashes Phoenix's diagnostic server
+    // on SystemCore (and takes the robot program down with it).
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
     // The server keeps the connection open even when asked to close it, so stop reading
     // once the whole body is in rather than waiting for the other end to hang up.
     let mut raw = Vec::new();

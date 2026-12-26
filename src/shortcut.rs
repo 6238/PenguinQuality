@@ -49,6 +49,10 @@ pub fn run_cli(args: &[String]) -> Result<ExitCode> {
 
 /// Install and return (shortcut name, .lnk path) for each shortcut made.
 pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
+    install_inner(copy, sim, false)
+}
+
+fn install_inner(copy: bool, sim: bool, launch_app: bool) -> Result<Vec<(String, PathBuf)>> {
     if !cfg!(windows) {
         return Err("Desktop shortcuts are only supported on Windows".into());
     }
@@ -115,6 +119,9 @@ pub fn install(copy: bool, sim: bool) -> Result<Vec<(String, PathBuf)>> {
     drop(pause);
     if copy {
         crate::background::install(&app_target)?;
+    }
+    if launch_app && !reopen.iter().any(|p| p == &app_target) {
+        reopen.push(app_target);
     }
     reopen_all(&bin, &reopen);
     Ok(made)
@@ -266,6 +273,54 @@ fn create_shortcut(
         .collect())
 }
 
+/// When a teammate downloads `penguin-quality.exe` (e.g. into `Downloads`) and double-clicks it,
+/// copy it into `%LOCALAPPDATA%\PenguinQuality\bin`, create Desktop + Start Menu shortcuts,
+/// register background Sync at login, launch the installed copy, and return `true` so the
+/// downloaded copy can exit cleanly.
+///
+/// Skipped for installed runs, Cargo `target\` dev builds, sandbox runs, and non-Windows.
+pub fn maybe_auto_install_on_launch() -> bool {
+    if !cfg!(windows)
+        || settings::is_sandboxed()
+        || std::env::var_os("PENGUIN_QUALITY_NO_AUTO_INSTALL")
+            .is_some_and(|v| v == "1" || v == "true")
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let bin = settings::install_dir();
+    if exe.parent().is_some_and(|p| {
+        p.to_string_lossy()
+            .eq_ignore_ascii_case(&bin.to_string_lossy())
+    }) {
+        return false;
+    }
+    if is_cargo_dev_build(&exe) {
+        return false;
+    }
+    match install_inner(true, false, true) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("first-run install skipped ({err})");
+            false
+        }
+    }
+}
+
+fn is_cargo_dev_build(exe: &Path) -> bool {
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    lower.contains(r"\target\debug\")
+        || lower.contains(r"\target\release\")
+        || lower.contains("/target/debug/")
+        || lower.contains("/target/release/")
+        || exe
+            .ancestors()
+            .take(4)
+            .any(|dir| dir.join("Cargo.toml").is_file())
+}
+
 /// Single-quoted PowerShell literal.
 fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
@@ -278,5 +333,15 @@ mod tests {
     #[test]
     fn ps_quote_escapes_single_quotes() {
         assert_eq!(ps_quote("Ryan's PC"), "'Ryan''s PC'");
+    }
+
+    #[test]
+    fn cargo_dev_builds_do_not_auto_install() {
+        assert!(is_cargo_dev_build(Path::new(
+            r"C:\Users\ryan\Dev\PenguinQuality\target\release\penguin-quality.exe"
+        )));
+        assert!(!is_cargo_dev_build(Path::new(
+            r"C:\Users\ryan\Downloads\penguin-quality.exe"
+        )));
     }
 }

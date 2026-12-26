@@ -121,10 +121,25 @@ pub fn candidates() -> Vec<Owlet> {
     if let Some(p) = env::var_os("PENGUIN_QUALITY_OWLET") {
         push(PathBuf::from(p));
     }
-    let local = env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("PenguinQuality"));
-    let advantage = env::var_os("APPDATA").map(|b| PathBuf::from(b).join("AdvantageScope"));
+    let local = Some(crate::settings::app_data_dir());
+    let advantage = if cfg!(windows) {
+        env::var_os("APPDATA").map(|b| PathBuf::from(b).join("AdvantageScope"))
+    } else if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("AdvantageScope")
+        })
+    } else {
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("AdvantageScope"))
+    };
+    let beside_exe = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("owlet")));
     for dir in [
         local.as_ref().map(|l| l.join("owlet")),
+        beside_exe,
         advantage.as_ref().map(|a| a.join("owlet")),
     ]
     .into_iter()
@@ -158,6 +173,13 @@ pub fn candidates() -> Vec<Owlet> {
     }
     if let Some(l) = &local {
         push(l.join("owlet.exe"));
+        push(l.join("owlet"));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            push(dir.join("owlet.exe"));
+            push(dir.join("owlet"));
+        }
     }
     if let Ok(path) = env::var("PATH") {
         for dir in env::split_paths(&path) {
@@ -165,7 +187,11 @@ pub fn candidates() -> Vec<Owlet> {
             push(dir.join("owlet"));
         }
     }
-    push(PathBuf::from("owlet.exe"));
+    push(PathBuf::from(if cfg!(windows) {
+        "owlet.exe"
+    } else {
+        "owlet"
+    }));
     out
 }
 
@@ -266,11 +292,7 @@ pub fn convert(hoot: &Path) -> Result<PathBuf, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| hoot.display().to_string());
-    let cache = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("PenguinQuality")
-        .join("hoot-cache");
+    let cache = crate::settings::app_data_dir().join("hoot-cache");
     fs::create_dir_all(&cache).map_err(|e| format!("making {}: {e}", cache.display()))?;
     let stamp = hoot
         .metadata()

@@ -3289,12 +3289,13 @@ dependencies = [
 
 [[package]]
 name = "penguin-quality"
-version = "0.1.1-beta.1"
+version = "0.2.0"
 dependencies = [
  "cel",
  "chrono",
  "chrono-tz",
  "eframe",
+ "flate2",
  "futures-util",
  "raw-window-handle",
  "rfd",

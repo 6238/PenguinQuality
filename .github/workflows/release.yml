@@ -1,5 +1,6 @@
-# Pushing a v* tag builds Penguin Quality on Windows and publishes a GitHub Release with the
-# bare exes and SHA256SUMS.txt. The installed app updates itself from these Releases (ADR 0007).
+# Pushing a v* tag builds Penguin Quality for Windows (Setup installer + bare exes) and macOS
+# (Apple Silicon .dmg + bare binaries), then publishes a single GitHub Release with SHA256SUMS.txt.
+# Installed apps update themselves from these Releases (ADR 0007).
 #
 #   v0.2.0         → a normal Release (everyone gets it)
 #   v0.3.0-beta.1  → a pre-release (only laptops on the beta channel get it)
@@ -20,63 +21,147 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="$(grep -E '^version\s*=\s*"' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ -z "$VERSION" ]]; then
+            echo "::error::no version in Cargo.toml"
+            exit 1
+          fi
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${VERSION} (expected v${VERSION})."
+            exit 1
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            PRE="true"
+          else
+            PRE="false"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRE}" >> "$GITHUB_OUTPUT"
+          echo "Releasing ${VERSION} (prerelease: ${PRE})"
+
+  build-windows:
+    needs: meta
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Tag matches Cargo.toml version
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $line = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-          if (-not $line) { Write-Error "no version in Cargo.toml"; exit 1 }
-          $version = $line.Matches[0].Groups[1].Value
-          if ($tag -cne "v$version") {
-            Write-Error "Tag $tag does not match Cargo.toml version $version (expected v$version)."
-            exit 1
-          }
-          $pre = if ($version -match '^\d+\.\d+\.\d+-') { 'true' } else { 'false' }
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "PRERELEASE=$pre" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Output "Releasing $version (prerelease: $pre)"
-
       - uses: dtolnay/rust-toolchain@stable
-
       - uses: Swatinem/rust-cache@v2
 
       - name: Test
         run: cargo test --release --locked
 
       - name: Build
+        env:
+          PENGUIN_QUALITY_GOOGLE_CLIENT_ID: ${{ secrets.PENGUIN_QUALITY_GOOGLE_CLIENT_ID }}
+          PENGUIN_QUALITY_GOOGLE_CLIENT_SECRET: ${{ secrets.PENGUIN_QUALITY_GOOGLE_CLIENT_SECRET }}
         run: cargo build --release --locked --bins
 
       - name: The exe reports the tag's version
         shell: pwsh
         run: |
           $out = & .\target\release\penguin-quality.exe --version
-          if ($out.Trim() -cne "penguin-quality $env:VERSION") {
-            Write-Error "built exe says '$out', expected 'penguin-quality $env:VERSION'"
+          if ($out.Trim() -cne "penguin-quality ${{ needs.meta.outputs.version }}") {
+            Write-Error "built exe says '$out', expected 'penguin-quality ${{ needs.meta.outputs.version }}'"
             exit 1
           }
 
-      - name: Collect assets and checksums
+      - name: Build Windows installer (Inno Setup)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\penguin-quality.exe, target\release\pq-matchsim.exe dist\
-          # sha256sum format ("<hash>  <name>", LF) so the app and sha256sum -c both read it.
-          $lines = Get-ChildItem dist\*.exe | Sort-Object Name | ForEach-Object {
-            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
-          }
-          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS.txt", (($lines -join "`n") + "`n"))
-          Get-Content dist\SHA256SUMS.txt
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) { Write-Error "Inno Setup (ISCC.exe) not found"; exit 1 }
+          & $iscc "/DMyAppVersion=${{ needs.meta.outputs.version }}" installer\penguin-quality.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+
+  build-macos:
+    needs: meta
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        env:
+          PENGUIN_QUALITY_GOOGLE_CLIENT_ID: ${{ secrets.PENGUIN_QUALITY_GOOGLE_CLIENT_ID }}
+          PENGUIN_QUALITY_GOOGLE_CLIENT_SECRET: ${{ secrets.PENGUIN_QUALITY_GOOGLE_CLIENT_SECRET }}
+        run: cargo build --release --locked --bins
+
+      - name: The binary reports the tag's version
+        shell: bash
+        run: |
+          OUT="$(./target/release/penguin-quality --version)"
+          if [[ "$OUT" != "penguin-quality ${{ needs.meta.outputs.version }}" ]]; then
+            echo "::error::built binary says '$OUT', expected 'penguin-quality ${{ needs.meta.outputs.version }}'"
+            exit 1
+          fi
+
+      - name: Package macOS .app and .dmg
+        shell: bash
+        run: bash installer/macos-bundle.sh "${{ needs.meta.outputs.version }}" arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/*
+
+  publish:
+    needs: [meta, build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          (cd dist && sha256sum * | sort -k2) > SHA256SUMS.txt
+          mv SHA256SUMS.txt dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
       - name: Publish Release
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $flags = @('--generate-notes', '--title', "Penguin Quality $env:VERSION")
-          if ($env:PRERELEASE -eq 'true') { $flags += '--prerelease' } else { $flags += '--latest' }
-          gh release create --verify-tag $env:GITHUB_REF_NAME dist\penguin-quality.exe dist\pq-matchsim.exe dist\SHA256SUMS.txt @flags
+          VER="${{ needs.meta.outputs.version }}"
+          FLAGS=(--generate-notes --title "Penguin Quality ${VER}")
+          if [[ "${{ needs.meta.outputs.prerelease }}" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
+          fi
+          gh release create --verify-tag "${GITHUB_REF_NAME}" \
+            "dist/PenguinQuality-Setup-${VER}.exe" \
+            "dist/PenguinQuality-${VER}-macOS-arm64.dmg" \
+            "dist/penguin-quality.exe" \
+            "dist/pq-matchsim.exe" \
+            "dist/penguin-quality-macos-arm64" \
+            "dist/pq-matchsim-macos-arm64" \
+            "dist/SHA256SUMS.txt" \
+            "${FLAGS[@]}"

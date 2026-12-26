@@ -46,6 +46,29 @@ pub const APP_EXE: &str = if cfg!(windows) {
     "penguin-quality"
 };
 
+/// The GitHub Release asset name matching a local binary (`APP_EXE` or `SIM_EXE`).
+fn release_asset_name(local_name: &str) -> &str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        if local_name == APP_EXE {
+            return "penguin-quality-macos-arm64";
+        }
+        if local_name == shortcut::SIM_EXE {
+            return "pq-matchsim-macos-arm64";
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        if local_name == APP_EXE {
+            return "penguin-quality-macos-x86_64";
+        }
+        if local_name == shortcut::SIM_EXE {
+            return "pq-matchsim-macos-x86_64";
+        }
+    }
+    local_name
+}
+
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(15);
 const CHECK_EVERY: Duration = Duration::from_secs(4 * 3600);
 /// After a failed check (usually: no internet on the robot radio), try again sooner.
@@ -265,13 +288,10 @@ pub fn is_event_day() -> bool {
 
 // --- state on disk ---------------------------------------------------------------------------
 
-/// `%LOCALAPPDATA%\PenguinQuality\updates`, next to `bin`.
+/// `<app_data_dir>\updates` (`%LOCALAPPDATA%\PenguinQuality\updates` on Windows,
+/// `~/Library/Application Support/PenguinQuality/updates` on macOS).
 pub fn updates_dir() -> PathBuf {
-    let bin = settings::install_dir();
-    bin.parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(bin)
-        .join("updates")
+    settings::app_data_dir().join("updates")
 }
 
 fn staging_dir(version: &str) -> PathBuf {
@@ -338,8 +358,8 @@ pub fn blocked_reason() -> Option<String> {
     if settings::is_sandboxed() {
         return Some("The Match Simulator sandbox doesn't update.".into());
     }
-    if !cfg!(windows) {
-        return Some("Updates are Windows-only.".into());
+    if !cfg!(windows) && !cfg!(target_os = "macos") {
+        return Some("Auto-updates are supported on Windows and macOS.".into());
     }
     let installed = settings::install_dir().join(APP_EXE);
     let me = std::env::current_exe().ok();
@@ -585,25 +605,30 @@ fn stage(release: &GhRelease, version: &str) -> Result<()> {
     let part = staging.join(format!("{version}.part"));
     let _ = fs::remove_dir_all(&part);
     fs::create_dir_all(&part)?;
+    let mut kept_lines = Vec::new();
     for name in &wanted {
+        let remote_name = release_asset_name(name);
         let asset = release
-            .asset(name)
-            .ok_or_else(|| format!("{} has no {name}", release.tag_name))?;
+            .asset(remote_name)
+            .ok_or_else(|| format!("{} has no {remote_name}", release.tag_name))?;
         let expected = sums
-            .get(*name)
-            .ok_or_else(|| format!("{SUMS_ASSET} doesn't list {name}"))?;
+            .get(remote_name)
+            .ok_or_else(|| format!("{SUMS_ASSET} doesn't list {remote_name}"))?;
         let dest = part.join(name);
         download(&agent, &asset.browser_download_url, &dest)?;
         if let Err(e) = verify_file(&dest, expected) {
             let _ = fs::remove_dir_all(&part);
             return Err(e);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        }
+        kept_lines.push(format!("{expected}  {name}\n"));
     }
     // Keep only the lines for what was downloaded, to check again just before applying.
-    let kept: String = wanted
-        .iter()
-        .map(|n| format!("{}  {n}\n", sums[*n]))
-        .collect();
+    let kept: String = kept_lines.concat();
     fs::write(part.join(SUMS_ASSET), kept)?;
 
     // One staged build at a time.
@@ -714,10 +739,12 @@ pub fn swap_in() -> Result<Swap> {
         return Err("event day".into());
     }
     fs::rename(&app, &old)?;
-    if let Err(e) = fs::rename(staged.join(APP_EXE), &app) {
+    if let Err(e) = move_executable(&staged.join(APP_EXE), &app) {
         let _ = fs::rename(&old, &app);
         return Err(format!("installing {version}: {e}").into());
     }
+    #[cfg(target_os = "macos")]
+    resign_macos_bundle(&bin);
     let staged_sim = staged.join(shortcut::SIM_EXE);
     if staged_sim.is_file() && sim.is_file() {
         let mut reopen = Vec::new();
@@ -734,6 +761,45 @@ pub fn swap_in() -> Result<Swap> {
 
 fn old_path(bin: &Path) -> PathBuf {
     bin.join(format!("{APP_EXE}.old"))
+}
+
+/// Move a staged executable into `dest`, falling back to copy + delete when `src` and `dest`
+/// live on different volumes (e.g. `~/Library/Application Support` -> `/Applications` on macOS).
+fn move_executable(src: &Path, dest: &Path) -> io::Result<()> {
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dest)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
+            }
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+/// After replacing the binary inside `Penguin Quality.app/Contents/MacOS`, refresh the ad-hoc
+/// bundle signature so Apple Silicon macOS launches it without complaint.
+#[cfg(target_os = "macos")]
+fn resign_macos_bundle(bin: &Path) {
+    if let Some(app_bundle) = bin.parent().and_then(|c| c.parent()) {
+        if app_bundle
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            let _ = Command::new("codesign")
+                .args(["--force", "--deep", "--sign", "-"])
+                .arg(app_bundle)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 /// Delete `.old` exes left by an earlier update (they're free once that process exited).
