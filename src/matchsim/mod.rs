@@ -762,14 +762,52 @@ impl SimApp {
     }
 
     fn pq_exe() -> Option<PathBuf> {
-        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
         let name = if cfg!(windows) {
             "penguin-quality.exe"
         } else {
             "penguin-quality"
         };
-        let p = dir.join(name);
-        p.is_file().then_some(p)
+        let beside = dir.join(name);
+        if beside.is_file() {
+            return Some(beside);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // When running inside `PQ Match Simulator.app/Contents/MacOS/pq-matchsim`,
+            // check a sibling `Penguin Quality.app` in the same folder (e.g. /Applications),
+            // then /Applications and ~/Applications.
+            let mut candidates = Vec::new();
+            if let Some(apps_dir) = dir.parent().and_then(|c| c.parent()).and_then(|a| a.parent()) {
+                candidates.push(
+                    apps_dir
+                        .join("Penguin Quality.app")
+                        .join("Contents")
+                        .join("MacOS")
+                        .join(name),
+                );
+            }
+            candidates.push(PathBuf::from(
+                "/Applications/Penguin Quality.app/Contents/MacOS/penguin-quality",
+            ));
+            if let Some(home) = std::env::var_os("HOME") {
+                candidates.push(
+                    PathBuf::from(home)
+                        .join("Applications")
+                        .join("Penguin Quality.app")
+                        .join("Contents")
+                        .join("MacOS")
+                        .join(name),
+                );
+            }
+            for c in candidates {
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        None
     }
 
     fn launch_pq(&mut self) {
@@ -777,9 +815,11 @@ impl SimApp {
             return;
         }
         let Some(exe) = Self::pq_exe() else {
-            self.say(
-                "penguin-quality.exe not found next to the simulator — run `cargo build --release`",
-            );
+            self.say(if cfg!(target_os = "macos") {
+                "Penguin Quality.app not found — install Penguin Quality.app in /Applications (or place penguin-quality next to pq-matchsim)"
+            } else {
+                "penguin-quality.exe not found next to the simulator — run `cargo build --release`"
+            });
             return;
         };
         self.sandbox.ensure();

@@ -78,13 +78,15 @@ fn main() -> ExitCode {
         }
         Some("--export-ico") => {
             let Some(dest) = args.get(1) else {
-                eprintln!("usage: penguin-quality --export-ico <path.ico>");
+                eprintln!("usage: penguin-quality --export-ico <path.ico> [--sim]");
                 return ExitCode::from(2);
             };
-            match std::fs::write(
-                dest,
-                penguin_quality::icon::ico_bytes(penguin_quality::icon::Variant::App),
-            ) {
+            let variant = if args.iter().skip(2).any(|a| a == "--sim") {
+                penguin_quality::icon::Variant::MatchSim
+            } else {
+                penguin_quality::icon::Variant::App
+            };
+            match std::fs::write(dest, penguin_quality::icon::ico_bytes(variant)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("error: {err}");

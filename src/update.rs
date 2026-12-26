@@ -597,7 +597,7 @@ fn stage(release: &GhRelease, version: &str) -> Result<()> {
     let sums = parse_sums(&sums_text);
 
     let mut wanted = vec![APP_EXE];
-    if settings::install_dir().join(shortcut::SIM_EXE).is_file() {
+    if installed_sim_path().is_some() {
         wanted.push(shortcut::SIM_EXE);
     }
 
@@ -721,9 +721,9 @@ pub fn swap_in() -> Result<Swap> {
     let _ = fs::remove_dir_all(&prev);
     fs::create_dir_all(&prev)?;
     fs::copy(&app, prev.join(APP_EXE))?;
-    let sim = bin.join(shortcut::SIM_EXE);
-    if sim.is_file() {
-        fs::copy(&sim, prev.join(shortcut::SIM_EXE))?;
+    let sim = installed_sim_path();
+    if let Some(sim_path) = &sim {
+        let _ = fs::copy(sim_path, prev.join(shortcut::SIM_EXE));
     }
     fs::write(prev.join("version.txt"), VERSION)?;
 
@@ -746,17 +746,67 @@ pub fn swap_in() -> Result<Swap> {
     #[cfg(target_os = "macos")]
     resign_macos_bundle(&bin);
     let staged_sim = staged.join(shortcut::SIM_EXE);
-    if staged_sim.is_file() && sim.is_file() {
-        let mut reopen = Vec::new();
-        match shortcut::copy_exe(&staged_sim, &bin, &mut reopen) {
-            Ok(_) => shortcut::reopen_all(&bin, &reopen),
-            Err(e) => eprintln!("update: Match Simulator not updated: {e}"),
+    if staged_sim.is_file() {
+        if let Some(sim_path) = &sim {
+            update_sim_binary(&staged_sim, sim_path);
         }
     }
     Ok(Swap {
         version,
         previous: VERSION.to_string(),
     })
+}
+
+/// Where `pq-matchsim` is installed on this machine, if at all.
+fn installed_sim_path() -> Option<PathBuf> {
+    let bin = settings::install_dir();
+    let beside = bin.join(shortcut::SIM_EXE);
+    if beside.is_file() {
+        return Some(beside);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(apps_dir) = bin.parent().and_then(|c| c.parent()).and_then(|a| a.parent()) {
+            let sibling = apps_dir
+                .join("PQ Match Simulator.app")
+                .join("Contents")
+                .join("MacOS")
+                .join(shortcut::SIM_EXE);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        let global = PathBuf::from(
+            "/Applications/PQ Match Simulator.app/Contents/MacOS/pq-matchsim",
+        );
+        if global.is_file() {
+            return Some(global);
+        }
+    }
+    None
+}
+
+fn update_sim_binary(src: &Path, dest: &Path) {
+    let Some(dest_dir) = dest.parent() else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        let mut reopen = Vec::new();
+        match shortcut::copy_exe(src, dest_dir, &mut reopen) {
+            Ok(_) => shortcut::reopen_all(dest_dir, &reopen),
+            Err(e) => eprintln!("update: Match Simulator not updated: {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = move_executable(src, dest) {
+            eprintln!("update: Match Simulator not updated: {e}");
+        } else {
+            #[cfg(target_os = "macos")]
+            resign_macos_bundle(dest_dir);
+        }
+    }
 }
 
 fn old_path(bin: &Path) -> PathBuf {

@@ -159,6 +159,7 @@ jobs:
           gh release create --verify-tag "${GITHUB_REF_NAME}" \
             "dist/PenguinQuality-Setup-${VER}.exe" \
             "dist/PenguinQuality-${VER}-macOS-arm64.dmg" \
+            "dist/PQMatchSimulator-${VER}-macOS-arm64.dmg" \
             "dist/penguin-quality.exe" \
             "dist/pq-matchsim.exe" \
             "dist/penguin-quality-macos-arm64" \
