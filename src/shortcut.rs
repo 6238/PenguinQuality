@@ -315,10 +315,11 @@ fn is_cargo_dev_build(exe: &Path) -> bool {
         || lower.contains(r"\target\release\")
         || lower.contains("/target/debug/")
         || lower.contains("/target/release/")
-        || exe
-            .ancestors()
-            .take(4)
-            .any(|dir| dir.join("Cargo.toml").is_file())
+        || (exe.is_absolute()
+            && exe
+                .ancestors()
+                .take(4)
+                .any(|dir| !dir.as_os_str().is_empty() && dir.join("Cargo.toml").is_file()))
 }
 
 /// Single-quoted PowerShell literal.
@@ -340,8 +341,14 @@ mod tests {
         assert!(is_cargo_dev_build(Path::new(
             r"C:\Users\ryan\Dev\PenguinQuality\target\release\penguin-quality.exe"
         )));
+        assert!(is_cargo_dev_build(Path::new(
+            "/Users/ryan/Dev/PenguinQuality/target/release/penguin-quality"
+        )));
         assert!(!is_cargo_dev_build(Path::new(
             r"C:\Users\ryan\Downloads\penguin-quality.exe"
+        )));
+        assert!(!is_cargo_dev_build(Path::new(
+            "/Users/ryan/Downloads/penguin-quality"
         )));
     }
 }
