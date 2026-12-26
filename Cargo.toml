@@ -13,7 +13,7 @@ flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rfd = "0.15"
 rmpv = "1"
-russh = "0.54"
+russh = "0.60"
 russh-sftp = "2"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
