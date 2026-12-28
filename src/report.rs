@@ -1702,6 +1702,8 @@ pub struct Report {
     pub(crate) version_inventory: VersionInventory,
     /// First-enable timestamp on the primary `.wpilog` clock (seconds), for AdvantageScope.
     pub first_enable_log_s: Option<f64>,
+    /// Code/deploy identity read from `/RealMetadata/*`, if present in the log.
+    pub deploy: Option<crate::deploy::DeployInfo>,
 }
 
 impl Report {
@@ -1792,6 +1794,9 @@ pub struct SavedReport {
     /// Basenames of the Log Files this Report was evaluated from (for "Open in AdvantageScope").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log_files: Vec<String>,
+    /// Code/deploy identity for this session (informational only; never affects PASS/FAIL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<crate::deploy::DeployInfo>,
 }
 
 /// One measured number from one Rule, e.g. `friction` / "Hopper indexer i_static_a".
@@ -2011,6 +2016,7 @@ impl SavedReport {
                 }
                 files
             },
+            deploy: report.deploy.clone(),
         }
     }
 
@@ -2286,6 +2292,11 @@ fn evaluate_log_filtered(
     wanted.insert(REAL_OUTPUTS_UTILITY_MODE_FIELD.into());
     wanted.insert(FMS_ATTACHED_FIELD.into());
     wanted.insert(AUTONOMOUS_FIELD.into());
+    wanted.insert(GIT_SHA_FIELD.into());
+    wanted.insert(GIT_BRANCH_FIELD.into());
+    wanted.insert(GIT_DIRTY_FIELD.into());
+    wanted.insert(BUILD_DATE_FIELD.into());
+    wanted.insert(PROJECT_NAME_FIELD.into());
     if let Some(f) = &ruleset.enabled_field {
         wanted.insert(f.clone());
     }
@@ -2375,6 +2386,13 @@ fn evaluate_log_filtered(
 
     let event = last_text(&log, ruleset.header.event.as_deref());
     let match_number = last_text(&log, ruleset.header.match_field());
+    let deploy = crate::deploy::DeployInfo::from_akit_metadata(
+        last_text(&log, Some(GIT_SHA_FIELD)).as_deref(),
+        last_text(&log, Some(GIT_BRANCH_FIELD)).as_deref(),
+        last_text(&log, Some(GIT_DIRTY_FIELD)).as_deref(),
+        last_text(&log, Some(BUILD_DATE_FIELD)).as_deref(),
+        last_text(&log, Some(PROJECT_NAME_FIELD)).as_deref(),
+    );
 
     let clock = LogClock::of(path, tl_ctx.map(|c| c.timeline));
     let auto_windows = log
@@ -2468,6 +2486,7 @@ fn evaluate_log_filtered(
         auto_unix: clock.spans(&auto_windows),
         version_inventory: cache.version_inventory,
         first_enable_log_s,
+        deploy,
     })
 }
 
@@ -3043,6 +3062,10 @@ pub(crate) fn evaluate_match_pieces(
 }
 
 const GIT_SHA_FIELD: &str = "/RealMetadata/GitSHA";
+const GIT_BRANCH_FIELD: &str = "/RealMetadata/GitBranch";
+const GIT_DIRTY_FIELD: &str = "/RealMetadata/GitDirty";
+const BUILD_DATE_FIELD: &str = "/RealMetadata/BuildDate";
+const PROJECT_NAME_FIELD: &str = "/RealMetadata/ProjectName";
 
 /// Fill in what only the PhotonVision coprocessor's logs know: why a vision Rule failed
 /// (`explain: photon`), and whether its PhotonVision version matches the robot's PhotonLib.
@@ -3857,6 +3880,8 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
     }
 
     let mut latest_written: Option<(i64, SavedReport)> = None;
+    let archived_deploys = deploys_near_day(day);
+    let active_deploy_info = crate::deploy::read_deploy_dir_info(deploy);
 
     for found in split_plays(matches, &timeline) {
         let file = report_file_name(
@@ -3874,6 +3899,12 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
         let (report, unix_start, unix_end) =
             evaluate_match_pieces(&found, &timeline, &ruleset, &names)?;
         let mut saved = SavedReport::from_eval(ReportKind::Postmatch, &report, None);
+        enrich_report_deploy(
+            &mut saved,
+            unix_start,
+            &archived_deploys,
+            active_deploy_info.as_ref(),
+        );
         let day_name = day.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let mut match_key = format!(
             "{day_name}|{}|{}",
@@ -3953,6 +3984,12 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
         );
         let mut saved =
             SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
+        enrich_report_deploy(
+            &mut saved,
+            unix_start,
+            &archived_deploys,
+            active_deploy_info.as_ref(),
+        );
         crate::silence::apply(&mut saved, None, unix_end);
         saved.eval_ms = Some(started.elapsed().as_millis() as u64);
         saved.write(&dest)?;
@@ -4181,6 +4218,11 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
         a.enabled_s = b.enabled_s;
     } else if let (Some(x), Some(y)) = (a.enabled_s, b.enabled_s) {
         a.enabled_s = Some(x + y);
+    }
+    match (&mut a.deploy, &b.deploy) {
+        (Some(cur), Some(other)) => cur.merge_from(other),
+        (None, Some(other)) => a.deploy = Some(other.clone()),
+        _ => {}
     }
     a
 }
@@ -4537,13 +4579,26 @@ pub fn is_day_folder(dir: &Path) -> bool {
 /// Every Report in a Day, newest first.
 pub fn scan_day(day: &Path) -> Vec<SessionEntry> {
     let mut out = Vec::new();
+    let day_deploys = crate::deploy::scan_day_deploys(day);
     if let Some(tl) = Timeline::load(day) {
         for report in tl.reports.iter().rev() {
             let tl_end = report
                 .end
                 .filter(|&t| t > 0)
                 .or_else(|| (report.start > 0).then_some(report.start));
-            if let Some(entry) = entry_from_report_file(day, &report.file, tl_end) {
+            if let Some(mut entry) = entry_from_report_file(day, &report.file, tl_end) {
+                let fallback_deploy = tl.deploy_at(report.start, report.end);
+                let run_unix = if report.start > 0 {
+                    report.start
+                } else {
+                    entry.ended_unix.unwrap_or(0)
+                };
+                backfill_entry_deploy(
+                    &mut entry,
+                    run_unix,
+                    fallback_deploy.as_ref(),
+                    &day_deploys,
+                );
                 out.push(entry);
             }
         }
@@ -4568,11 +4623,78 @@ pub fn scan_day(day: &Path) -> Vec<SessionEntry> {
         {
             continue;
         }
-        if let Some(entry) = entry_from_report_file(day, name, None) {
+        if let Some(mut entry) = entry_from_report_file(day, name, None) {
+            let run_unix = entry.ended_unix.unwrap_or(0);
+            backfill_entry_deploy(&mut entry, run_unix, None, &day_deploys);
             out.push(entry);
         }
     }
     out
+}
+
+fn deploys_near_day(day: &Path) -> Vec<crate::deploy::ArchivedDeploy> {
+    let mut out = crate::deploy::scan_day_deploys(day);
+    for neighbor in timeline::neighbor_days(day) {
+        if neighbor.is_dir() {
+            out.extend(crate::deploy::scan_day_deploys(&neighbor));
+        }
+    }
+    out
+}
+
+fn enrich_report_deploy(
+    saved: &mut SavedReport,
+    run_unix: i64,
+    archived: &[crate::deploy::ArchivedDeploy],
+    active_deploy_info: Option<&crate::deploy::DeployInfo>,
+) {
+    if let Some(arch) =
+        crate::deploy::match_archived_deploy(saved.deploy.as_ref(), run_unix, archived)
+    {
+        match &mut saved.deploy {
+            Some(cur) => cur.merge_from(&arch.info),
+            None => saved.deploy = Some(arch.info.clone()),
+        }
+    } else if let Some(active) = active_deploy_info {
+        let compatible = match &saved.deploy {
+            Some(cur) => cur.same_commit(active) || cur.git_sha.is_none(),
+            None => active
+                .deployed_at_unix
+                .is_none_or(|t| run_unix == 0 || t <= run_unix + 60),
+        };
+        if compatible {
+            match &mut saved.deploy {
+                Some(cur) => cur.merge_from(active),
+                None => saved.deploy = Some(active.clone()),
+            }
+        }
+    }
+}
+
+fn backfill_entry_deploy(
+    entry: &mut SessionEntry,
+    run_unix: i64,
+    timeline_deploy: Option<&crate::deploy::DeployInfo>,
+    day_deploys: &[crate::deploy::ArchivedDeploy],
+) {
+    let target = entry.postmatch.as_mut().or(entry.prematch.as_mut());
+    let Some(rep) = target else {
+        return;
+    };
+    if let Some(tl_d) = timeline_deploy {
+        match &mut rep.deploy {
+            Some(cur) => cur.merge_from(tl_d),
+            None => rep.deploy = Some(tl_d.clone()),
+        }
+    }
+    if let Some(arch) =
+        crate::deploy::match_archived_deploy(rep.deploy.as_ref(), run_unix, day_deploys)
+    {
+        match &mut rep.deploy {
+            Some(cur) => cur.merge_from(&arch.info),
+            None => rep.deploy = Some(arch.info.clone()),
+        }
+    }
 }
 
 fn scan_legacy_times(day: &Path) -> Vec<SessionEntry> {
@@ -7817,6 +7939,7 @@ rules:
             auto_unix: vec![(1000.0, 1020.0)],
             version_inventory: VersionInventory::default(),
             first_enable_log_s: Some(42.5),
+            deploy: None,
         };
         let clock = report.clock().unwrap();
         assert_eq!(clock.length_s, 160.0);
@@ -8096,7 +8219,7 @@ rules:
 "#;
         let ruleset = parse_ruleset(yaml).unwrap();
         let tl = Timeline {
-            clock: 2,
+            clock: 3,
             day: "2026-11-05".into(),
             files: vec![
                 timeline::TimelineFile {
@@ -8107,6 +8230,7 @@ rules:
                     size: 10,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
                 timeline::TimelineFile {
                     name: "akit_2.wpilog".into(),
@@ -8116,6 +8240,7 @@ rules:
                     size: 10,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
                 timeline::TimelineFile {
                     name: "FIRST_DS_1.wpilog".into(),
@@ -8125,9 +8250,11 @@ rules:
                     size: 10,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
             ],
             reports: vec![],
+            deploys: vec![],
         };
         let tl_ctx = TimelineEvalCtx {
             timeline: &tl,
@@ -8200,13 +8327,15 @@ rules:
             size: 10,
             name_zone_s: None,
             shifted_s: None,
+            deploy: None,
         };
         let eval = |second_start: i64| {
             let tl = Timeline {
-                clock: 2,
+                clock: 3,
                 day: "2026-04-10".into(),
                 files: vec![akit("a", 1000, 1040), akit("b", second_start, 1400)],
                 reports: vec![],
+                deploys: vec![],
             };
             let ctx = TimelineEvalCtx {
                 timeline: &tl,
@@ -9375,5 +9504,114 @@ rules:
             &mut EvalCache::default(),
         );
         assert_eq!(r_fail.verdict, Verdict::Fail);
+    }
+
+    #[test]
+    fn report_attaches_deploy_metadata_and_archived_diff_without_affecting_verdict() {
+        let root = std::env::temp_dir().join("pq-report-deploy-enrich");
+        let _ = fs::remove_dir_all(&root);
+        let day = root.join("2026-04-10");
+        let deploy_dir = root.join("deploy");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&deploy_dir).unwrap();
+
+        fs::write(
+            deploy_dir.join("rules.yaml"),
+            r#"
+name: test
+enabled_field: /DriverStation/Enabled
+rules:
+  - id: batt
+    title: Battery Voltage
+    field: /SystemStats/BatteryVoltage
+    check: min
+    op: gte
+    value: 9.0
+    when: prematch
+"#,
+        )
+        .unwrap();
+
+        let deployed_unix = timeline::parse_stamp("akit_2026-04-10_14-30-00.wpilog").unwrap();
+        fs::write(
+            deploy_dir.join(crate::deploy::DEPLOY_META_FILE),
+            serde_json::json!({
+                "schema": 1,
+                "deploy_id": "2026-04-10-a1b2c3d-dirty",
+                "git_sha": "a1b2c3d4e5f67890",
+                "git_branch": "feat/shooter",
+                "git_dirty": true,
+                "deployed_at_unix": deployed_unix,
+                "commit_subject": "Tune shooter"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            deploy_dir.join(crate::deploy::DEPLOY_DIFF_FILE),
+            "diff --git a/Shooter.java b/Shooter.java\n-1\n+2\n",
+        )
+        .unwrap();
+        crate::deploy::archive_from_deploy_dir(&deploy_dir, &root).unwrap();
+
+        // Build a tiny passing prematch wpilog with /RealMetadata/*
+        let mut bytes = b"WPILOG".to_vec();
+        bytes.extend_from_slice(&0x0100u16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let enc = |id: u32, ts: u64, payload: &[u8]| {
+            let mut r = vec![0x3F];
+            r.extend_from_slice(&id.to_le_bytes());
+            r.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            r.extend_from_slice(&(ts as u32).to_le_bytes());
+            r.extend_from_slice(payload);
+            r
+        };
+        let start = |id: u32, name: &str, ty: &str| {
+            let mut p = vec![0u8];
+            p.extend_from_slice(&id.to_le_bytes());
+            for s in [name, ty, ""] {
+                p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                p.extend_from_slice(s.as_bytes());
+            }
+            enc(0, 0, &p)
+        };
+        bytes.extend(start(1, "/DriverStation/Enabled", "boolean"));
+        bytes.extend(start(2, UTILITY_MODE_FIELD, "string"));
+        bytes.extend(start(3, "/SystemStats/BatteryVoltage", "double"));
+        bytes.extend(start(4, GIT_SHA_FIELD, "string"));
+        bytes.extend(start(5, GIT_BRANCH_FIELD, "string"));
+        bytes.extend(start(6, GIT_DIRTY_FIELD, "string"));
+
+        bytes.extend(enc(4, 100_000, b"a1b2c3d4e5f67890"));
+        bytes.extend(enc(5, 100_000, b"feat/shooter"));
+        bytes.extend(enc(6, 100_000, b"Uncommitted changes"));
+        bytes.extend(enc(2, 1_000_000, b"SelfTest"));
+        bytes.extend(enc(1, 1_000_000, &[1]));
+        bytes.extend(enc(3, 1_500_000, &12.4f64.to_le_bytes()));
+        bytes.extend(enc(1, 3_000_000, &[0]));
+        bytes.extend(enc(2, 3_000_000, b""));
+
+        fs::write(day.join("akit_2026-04-10_14-35-00.wpilog"), &bytes).unwrap();
+
+        let saved = maybe_write_day_reports(&day, &deploy_dir)
+            .unwrap()
+            .expect("prematch report written");
+        // Dirty working tree MUST NOT affect PASS/FAIL verdict.
+        assert_eq!(saved.verdict, "green");
+        let info = saved.deploy.as_ref().expect("deploy attached to report");
+        assert_eq!(info.deploy_id.as_deref(), Some("2026-04-10-a1b2c3d-dirty"));
+        assert_eq!(info.git_dirty, Some(true));
+        assert!(info.diff_file.is_some());
+        assert!(day.join(info.diff_file.as_ref().unwrap()).is_file());
+
+        let entries = scan_day(&day);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            crate::deploy::session_deploy_info(&entries[0])
+                .and_then(|d| d.commit_subject.as_deref()),
+            Some("Tune shooter")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

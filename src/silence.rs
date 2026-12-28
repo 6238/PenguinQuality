@@ -223,6 +223,7 @@ mod tests {
             measurements: Vec::new(),
             using_builtin_rules: false,
             log_files: Vec::new(),
+            deploy: None,
         }
     }
 
