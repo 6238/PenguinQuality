@@ -12,7 +12,9 @@ pub const TIMELINE_FILE: &str = "timeline.json";
 /// 1: wpilog times come from the robot clock (`SystemStats/EpochTimeMicros`), not the filename,
 ///    and robot filenames (hoot, unanchored akit) are shifted by the zone the akit logs reveal.
 /// 2: `SystemStats/EpochTimeValid` also gates the clock; a clock 14 h+ off its filename is ignored.
-const CLOCK_VERSION: u32 = 2;
+/// 3: akit files also record deploy metadata (`/RealMetadata/GitSHA`, `GitBranch`, `GitDirty`,
+///    `BuildDate`, `ProjectName`).
+const CLOCK_VERSION: u32 = 3;
 
 /// Filename zone offsets are whole quarter hours.
 const ZONE_STEP_S: i64 = 15 * 60;
@@ -26,6 +28,9 @@ pub struct Timeline {
     pub files: Vec<TimelineFile>,
     #[serde(default)]
     pub reports: Vec<TimelineReport>,
+    /// Archived deploy snapshots (`deploy-*.json`) present in this Day folder.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deploys: Vec<crate::deploy::DeployInfo>,
     /// `CLOCK_VERSION` the file times were computed with.
     #[serde(default)]
     pub clock: u32,
@@ -46,6 +51,9 @@ pub struct TimelineFile {
     /// Robot-named file without a clock: the zone shift already subtracted from start/end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shifted_s: Option<i64>,
+    /// Code/deploy metadata extracted from AdvantageKit `/RealMetadata/*` in this log, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<crate::deploy::DeployInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +218,30 @@ impl Timeline {
             max_gap_s: cov.max_gap_s,
         }
     }
+
+    /// Best-known deploy metadata for a run spanning `[unix_start, unix_end]`.
+    pub fn deploy_at(&self, unix_start: i64, unix_end: Option<i64>) -> Option<crate::deploy::DeployInfo> {
+        let end = unix_end.unwrap_or(unix_start).max(unix_start);
+        if unix_start > 0 {
+            if let Some(f) = self.files.iter().find(|f| {
+                f.kind == "akit"
+                    && f.deploy.is_some()
+                    && f.end.unwrap_or(f.start) >= unix_start - 5
+                    && f.start <= end + 5
+            }) {
+                return f.deploy.clone();
+            }
+            if let Some(d) = self
+                .deploys
+                .iter()
+                .filter(|d| d.deployed_at_unix.is_some_and(|t| t <= unix_start + 60))
+                .max_by_key(|d| d.deployed_at_unix.unwrap_or(0))
+            {
+                return Some(d.clone());
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -257,6 +289,10 @@ pub fn scan_dir_readonly(dir: &Path) -> Timeline {
         day,
         files: scan_log_files(dir, &prev),
         reports: Vec::new(),
+        deploys: crate::deploy::scan_day_deploys(dir)
+            .into_iter()
+            .map(|a| a.info)
+            .collect(),
         clock: CLOCK_VERSION,
     }
 }
@@ -344,6 +380,10 @@ pub fn rebuild(day_dir: &Path) -> Result<Timeline> {
         };
     timeline.clock = CLOCK_VERSION;
     timeline.files = scan_log_files(day_dir, &prev);
+    timeline.deploys = crate::deploy::scan_day_deploys(day_dir)
+        .into_iter()
+        .map(|a| a.info)
+        .collect();
     let on_disk: std::collections::HashSet<String> = fs::read_dir(day_dir)
         .map(|entries| {
             entries
@@ -471,6 +511,7 @@ fn scan_log_files(
             name_zone_s: cov.name_zone_s,
             // Unshifted for now; `apply_name_zone` sets it.
             shifted_s: (robot_named && cov.name_zone_s.is_none() && !cov.anchored).then_some(0),
+            deploy: cov.deploy,
         });
     }
     apply_name_zone(&mut files);
@@ -509,6 +550,7 @@ struct Coverage {
     /// Times came from a clock inside the file, not the filename.
     anchored: bool,
     name_zone_s: Option<i64>,
+    deploy: Option<crate::deploy::DeployInfo>,
 }
 
 fn file_coverage(path: &Path, name: &str, fallback_start: i64, stamped: bool) -> Coverage {
@@ -517,6 +559,7 @@ fn file_coverage(path: &Path, name: &str, fallback_start: i64, stamped: bool) ->
         end,
         anchored: false,
         name_zone_s: None,
+        deploy: None,
     };
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".log") && lower.contains("photon") {
@@ -544,6 +587,7 @@ fn file_coverage(path: &Path, name: &str, fallback_start: i64, stamped: bool) ->
     let Some(times) = wpilog_times(&wpilog) else {
         return plain(fallback_start, None);
     };
+    let deploy = times.deploy.clone();
     // The robot clock beats the filename: AdvantageKit names the file when the clock is
     // first set (often a minute after boot), not when logging starts.
     match (times.unix_at(times.min_ts), times.anchor) {
@@ -556,30 +600,37 @@ fn file_coverage(path: &Path, name: &str, fallback_start: i64, stamped: bool) ->
             // No time zone is more than 14 h off: a clock that far from its own filename
             // was never really set, so the filename wins.
             if zone.is_some_and(|z| z.abs() > 14 * 3600) {
-                return plain(
-                    fallback_start,
-                    Some(end_from_timestamps(
+                return Coverage {
+                    start: fallback_start,
+                    end: Some(end_from_timestamps(
                         fallback_start,
                         times.min_ts,
                         times.max_ts,
                     )),
-                );
+                    anchored: false,
+                    name_zone_s: None,
+                    deploy,
+                };
             }
             Coverage {
                 start,
                 end: times.unix_at(times.max_ts),
                 anchored: true,
                 name_zone_s: zone,
+                deploy,
             }
         }
-        _ => plain(
-            fallback_start,
-            Some(end_from_timestamps(
+        _ => Coverage {
+            start: fallback_start,
+            end: Some(end_from_timestamps(
                 fallback_start,
                 times.min_ts,
                 times.max_ts,
             )),
-        ),
+            anchored: false,
+            name_zone_s: None,
+            deploy,
+        },
     }
 }
 
@@ -671,6 +722,8 @@ struct WpilogTimes {
     max_ts: u64,
     /// First trusted robot-clock sample: (log timestamp µs, unix µs).
     anchor: Option<(u64, i64)>,
+    /// Code/deploy metadata from `/RealMetadata/*`, if present in the log.
+    deploy: Option<crate::deploy::DeployInfo>,
 }
 
 impl WpilogTimes {
@@ -709,6 +762,8 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
     // before `SystemTimeValid` turns true are a stale clock (e.g. last year's date) and skipped.
     let mut epoch_ids: std::collections::HashMap<u32, bool> = Default::default();
     let mut valid_ids = std::collections::HashSet::new();
+    let mut meta_ids: std::collections::HashMap<u32, u8> = Default::default();
+    let mut meta_vals: [Option<String>; 5] = Default::default();
     let mut time_valid: Option<bool> = None;
     // First sample after `SystemTimeValid` said true, and first plausible sample at all
     // (used only when the log has no validity flag).
@@ -732,6 +787,16 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
                     || name.ends_with("/SystemStats/EpochTimeValid")
                 {
                     valid_ids.insert(id);
+                } else if name == "/RealMetadata/GitSHA" {
+                    meta_ids.insert(id, 0);
+                } else if name == "/RealMetadata/GitBranch" {
+                    meta_ids.insert(id, 1);
+                } else if name == "/RealMetadata/GitDirty" {
+                    meta_ids.insert(id, 2);
+                } else if name == "/RealMetadata/BuildDate" {
+                    meta_ids.insert(id, 3);
+                } else if name == "/RealMetadata/ProjectName" {
+                    meta_ids.insert(id, 4);
                 }
             }
             continue;
@@ -745,6 +810,13 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
         any = true;
         min_ts = min_ts.min(ts);
         max_ts = max_ts.max(ts);
+        if let Some(&slot) = meta_ids.get(&entry_id) {
+            let text = String::from_utf8_lossy(payload).into_owned();
+            if !text.trim().is_empty() {
+                meta_vals[slot as usize] = Some(text);
+            }
+            continue;
+        }
         if valid_ids.contains(&entry_id) {
             time_valid = payload.first().map(|&b| b != 0);
         } else if anchor_valid.is_none() {
@@ -777,10 +849,18 @@ fn wpilog_times(path: &Path) -> Option<WpilogTimes> {
     } else {
         anchor_valid
     };
+    let deploy = crate::deploy::DeployInfo::from_akit_metadata(
+        meta_vals[0].as_deref(),
+        meta_vals[1].as_deref(),
+        meta_vals[2].as_deref(),
+        meta_vals[3].as_deref(),
+        meta_vals[4].as_deref(),
+    );
     any.then_some(WpilogTimes {
         min_ts,
         max_ts,
         anchor,
+        deploy,
     })
 }
 
@@ -1287,6 +1367,7 @@ mod tests {
             size: 1,
             name_zone_s: zone,
             shifted_s: shifted,
+            deploy: None,
         };
         let mut files = vec![
             file("akit_a.wpilog", "akit", 1_000, Some(25_200), None),
@@ -1414,6 +1495,7 @@ mod tests {
                     size: 10,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
                 TimelineFile {
                     name: "akit_2.wpilog".into(),
@@ -1423,6 +1505,7 @@ mod tests {
                     size: 10,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
                 TimelineFile {
                     name: "FIRST_DS_1.wpilog".into(),
@@ -1432,9 +1515,11 @@ mod tests {
                     size: 10,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
             ],
             reports: vec![],
+            deploys: vec![],
         };
 
         let ds = tl.source_coverage("ds", 1000, 1150);
@@ -1460,5 +1545,41 @@ mod tests {
         assert_eq!(reboot.reboots, 1);
         assert_eq!(reboot.gap_s, 15.0);
         assert_eq!(reboot.max_gap_s, 15.0);
+    }
+
+    #[test]
+    fn rebuild_extracts_akit_deploy_metadata_and_indexes_archived_deploys() {
+        let root = std::env::temp_dir().join("pq-timeline-deploy-meta");
+        let day = root.join("2026-04-10");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&day).unwrap();
+
+        let mut b = wpilog_header();
+        b.extend(start_record(10, "/RealMetadata/GitSHA", "string"));
+        b.extend(start_record(11, "/RealMetadata/GitBranch", "string"));
+        b.extend(start_record(12, "/RealMetadata/GitDirty", "string"));
+        b.extend(start_record(13, "/RealMetadata/BuildDate", "string"));
+        b.extend(encode_record(10, 1_000_000, b"a1b2c3d4e5f6"));
+        b.extend(encode_record(11, 1_000_000, b"feat/intake"));
+        b.extend(encode_record(12, 1_000_000, b"Uncomitted changes"));
+        b.extend(encode_record(13, 1_000_000, b"2026-04-10 14:30:00 PDT"));
+        b.extend(encode_record(1, 5_000_000, &[]));
+
+        let akit_name = "akit_2026-04-10_14-35-00.wpilog";
+        fs::write(day.join(akit_name), &b).unwrap();
+
+        let tl = rebuild(&day).unwrap();
+        assert_eq!(tl.files.len(), 1);
+        let d = tl.files[0].deploy.as_ref().expect("deploy metadata parsed");
+        assert_eq!(d.short_sha(), Some("a1b2c3d"));
+        assert_eq!(d.git_branch.as_deref(), Some("feat/intake"));
+        assert_eq!(d.git_dirty, Some(true));
+        assert!(d.deployed_at_unix.is_some());
+
+        let start = tl.files[0].start;
+        let resolved = tl.deploy_at(start, tl.files[0].end).unwrap();
+        assert_eq!(resolved.short_sha(), Some("a1b2c3d"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

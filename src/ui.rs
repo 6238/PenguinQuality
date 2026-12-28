@@ -21,6 +21,8 @@ use eframe::egui::{
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[path = "deploy_view.rs"]
+mod deploy_view;
 #[path = "settings_page.rs"]
 mod settings_page;
 #[path = "setup_wizard.rs"]
@@ -97,6 +99,7 @@ const SIDE_W: f32 = 340.0;
 enum View {
     Postmatch,
     Prematch,
+    Deploys,
     Live,
     Wiring,
     Settings,
@@ -207,6 +210,16 @@ struct App {
     recent_list: Vec<SessionEntry>,
     /// Matches in the opened Day folder, oldest first; replaces Recent Matches while open.
     day_list: Vec<SessionEntry>,
+    /// Deploy groups across the Library (Prematch + Postmatch), newest deploy first.
+    deploy_groups: Vec<crate::deploy::DeployGroup>,
+    /// Archived deploy snapshots across the Library.
+    archived_deploys: Vec<crate::deploy::ArchivedDeploy>,
+    /// Deploy groups inside the opened Day folder.
+    day_deploy_groups: Vec<crate::deploy::DeployGroup>,
+    /// When true, the Postmatch sidebar filters to sessions since the latest deploy.
+    postmatch_since_deploy: bool,
+    /// State for the Deploys tab and diff viewer.
+    deploy_tab: deploy_view::DeployTabState,
     /// The Day folder `day_list` was read from.
     day_loaded: Option<PathBuf>,
     /// Last title sent to the window (taskbar / Alt+Tab).
@@ -273,6 +286,10 @@ struct Recent {
     prematch: Option<SessionEntry>,
     /// The newest Matches, newest first.
     matches: Vec<SessionEntry>,
+    /// Archived deploy snapshots across the Library.
+    archived_deploys: Vec<crate::deploy::ArchivedDeploy>,
+    /// All recent sessions (Prematch + Postmatch) grouped by deploy, newest first.
+    deploy_groups: Vec<crate::deploy::DeployGroup>,
 }
 
 impl RecentScan {
@@ -298,6 +315,9 @@ impl RecentScan {
             );
             std::thread::spawn(move || {
                 let all = report::scan_library(&library);
+                let archived_deploys = crate::deploy::scan_library_deploys(&library);
+                let deploy_groups =
+                    crate::deploy::group_sessions_by_deploy(&all, &archived_deploys);
                 let now = now_unix();
                 let within =
                     |s: &SessionEntry, secs: i64| s.ended_unix.is_some_and(|t| t >= now - secs);
@@ -316,6 +336,8 @@ impl RecentScan {
                         .take(RECENT_LIST_LEN)
                         .cloned()
                         .collect(),
+                    archived_deploys,
+                    deploy_groups,
                 };
                 if let Ok(mut r) = result.lock() {
                     *r = found;
@@ -341,6 +363,10 @@ struct BodyAction {
     close_folder: bool,
     /// The crew pressed "Game Piece loaded".
     game_piece_loaded: bool,
+    /// Jump to the Deploys tab with this deploy's diff open.
+    open_deploy_diff: Option<String>,
+    /// Toggle "Since last deploy" filtering in the Postmatch sidebar.
+    toggle_since_deploy: Option<bool>,
 }
 
 /// Choices offered for "Silence for N Matches".
@@ -371,6 +397,11 @@ impl App {
             picked: None,
             recent_list: Vec::new(),
             day_list: Vec::new(),
+            deploy_groups: Vec::new(),
+            archived_deploys: Vec::new(),
+            day_deploy_groups: Vec::new(),
+            postmatch_since_deploy: false,
+            deploy_tab: deploy_view::DeployTabState::new(),
             day_loaded: None,
             window_title: String::new(),
             checklist_cfg: None,
@@ -518,7 +549,10 @@ impl App {
                 self.error_banner = Some(format!("evaluate: {err}"));
             }
         }
-        let mut list: Vec<SessionEntry> = report::scan_day(day)
+        let all_day = report::scan_day(day);
+        let day_archived = crate::deploy::scan_day_deploys(day);
+        self.day_deploy_groups = crate::deploy::group_sessions_by_deploy(&all_day, &day_archived);
+        let mut list: Vec<SessionEntry> = all_day
             .into_iter()
             .filter(|e| e.postmatch.is_some())
             .collect();
@@ -653,6 +687,8 @@ impl App {
 
         let recent = self.recent.poll(&self.library);
         self.recent_list = recent.matches;
+        self.archived_deploys = recent.archived_deploys;
+        self.deploy_groups = recent.deploy_groups;
 
         // Postmatch source: a Match in the opened Day (picked, else its last), a picked Match,
         // or a Match that ended < 15 min ago.
@@ -865,6 +901,13 @@ impl App {
                 }
             });
         }
+        if let Some(key) = action.open_deploy_diff {
+            self.deploy_tab.open_deploy_diff(key);
+            self.view = View::Deploys;
+        }
+        if let Some(flag) = action.toggle_since_deploy {
+            self.postmatch_since_deploy = flag;
+        }
     }
 
     /// Name the shown Match in the taskbar / Alt+Tab title while on Postmatch.
@@ -951,6 +994,7 @@ impl App {
         self.picked = None;
         self.day_loaded = None;
         self.day_list.clear();
+        self.day_deploy_groups.clear();
         self.postmatch_session = None;
         settings::save(&self.settings);
         self.refresh();
@@ -1227,6 +1271,7 @@ impl eframe::App for App {
                     .show(ui, |ui| match self.view {
                         View::Postmatch => postmatch_view(ui, self),
                         View::Prematch => prematch_view(ui, self),
+                        View::Deploys => deploy_view::deploys_view(ui, self),
                         View::Live => live_watch_view(ui, self),
                         View::Wiring => wiring_view(ui, self),
                         View::Settings => settings_page::settings_view(ui, self),
@@ -1291,6 +1336,7 @@ fn header(ui: &mut Ui, app: &mut App) {
             for (v, label) in [
                 (View::Postmatch, "Postmatch"),
                 (View::Prematch, "Prematch"),
+                (View::Deploys, "Deploys"),
                 (View::Live, "Live Watch"),
                 (View::Wiring, "Wiring"),
                 (View::Settings, "Settings"),
@@ -2109,6 +2155,8 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
                         session.latest_report(),
                         app.deploy().is_some(),
                         false,
+                        &app.archived_deploys,
+                        &mut action,
                     );
                     ui.add_space(16.0);
                 }
@@ -2227,6 +2275,8 @@ fn verdict_card(
     report: Option<&SavedReport>,
     has_deploy: bool,
     just_updated: bool,
+    archived_deploys: &[crate::deploy::ArchivedDeploy],
+    action: &mut BodyAction,
 ) {
     let (fill, edge, color, word, sub_color) = match report {
         Some(r) if r.is_red() => (
@@ -2292,6 +2342,17 @@ fn verdict_card(
                             .size(14.0),
                     );
                 }
+                if let Some(info) = r.deploy.as_ref().filter(|d| !d.is_empty()) {
+                    let has_patch = crate::deploy::resolve_patch_for_report(
+                        &session.path,
+                        r,
+                        archived_deploys,
+                    )
+                    .is_some();
+                    if deploy_view::verdict_deploy_strip(ui, info, has_patch, sub_color) {
+                        action.open_deploy_diff = Some(info.group_key());
+                    }
+                }
             }
             None => {
                 let why = if !has_deploy {
@@ -2308,7 +2369,7 @@ fn verdict_card(
 /// Recent Matches, or the opened Day's Matches (oldest first) while a Day folder is open.
 fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
     let day = app.settings.opened_folder.as_ref();
-    let (title, list, empty) = match day {
+    let (title, raw_list, empty) = match day {
         Some(d) => (
             d.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -2326,6 +2387,29 @@ fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
             "No Matches in the Library yet.",
         ),
     };
+    let latest_deploy = raw_list
+        .iter()
+        .filter_map(crate::deploy::session_deploy_info)
+        .filter(|d| !d.is_empty())
+        .max_by_key(|d| d.deployed_at_unix.unwrap_or(0))
+        .cloned();
+    let latest_key = latest_deploy.as_ref().map(|d| d.group_key());
+    let has_deploy_meta = latest_key.is_some();
+    let filter_latest = app.postmatch_since_deploy && has_deploy_meta;
+    let shown: Vec<&SessionEntry> = if filter_latest {
+        raw_list
+            .iter()
+            .filter(|e| {
+                crate::deploy::session_deploy_info(e)
+                    .map(|d| d.group_key())
+                    .as_deref()
+                    == latest_key.as_deref()
+            })
+            .collect()
+    } else {
+        raw_list.iter().collect()
+    };
+
     card(CARD, LINE)
         .inner_margin(Margin::symmetric(10, 14))
         .show(ui, |ui| {
@@ -2334,15 +2418,81 @@ fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
                 ui.add_space(8.0);
                 ui.label(RichText::new(title).color(TEXT).size(15.0).strong());
             });
-            ui.add_space(6.0);
-            if list.is_empty() {
+            if has_deploy_meta {
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new(empty).color(DIM).size(14.0));
+                    if deploy_view::filter_pill(ui, "Since last deploy", filter_latest).clicked() {
+                        action.toggle_since_deploy = Some(true);
+                    }
+                    if deploy_view::filter_pill(ui, "All", !filter_latest).clicked() {
+                        action.toggle_since_deploy = Some(false);
+                    }
+                });
+                if filter_latest {
+                    if let Some(info) = &latest_deploy {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(info.display_label())
+                                    .family(FontFamily::Monospace)
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
+                            if info.git_dirty == Some(true) {
+                                badge(ui, "DIRTY", AMBER, ORANGE_BG);
+                            }
+                        });
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            if shown.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let msg = if filter_latest {
+                        "No Matches since the latest deploy."
+                    } else {
+                        empty
+                    };
+                    ui.label(RichText::new(msg).color(DIM).size(14.0));
                 });
             }
             let current = app.postmatch_session.as_ref();
-            for entry in list {
+            let mut last_group: Option<String> = None;
+            let distinct_deploys: std::collections::HashSet<String> = shown
+                .iter()
+                .filter_map(|e| crate::deploy::session_deploy_info(e).map(|d| d.group_key()))
+                .collect();
+            let show_group_headers = !filter_latest && distinct_deploys.len() > 1;
+
+            for entry in shown {
+                if show_group_headers {
+                    let gkey = crate::deploy::session_deploy_info(entry)
+                        .map(|d| d.group_key())
+                        .unwrap_or_else(|| "unknown".into());
+                    if last_group.as_deref() != Some(gkey.as_str()) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            if let Some(d) = crate::deploy::session_deploy_info(entry) {
+                                ui.label(
+                                    RichText::new(d.display_label())
+                                        .family(FontFamily::Monospace)
+                                        .color(DIM)
+                                        .size(11.5),
+                                );
+                                if d.git_dirty == Some(true) {
+                                    ui.label(RichText::new("dirty").color(AMBER).size(11.5));
+                                }
+                            } else {
+                                ui.label(RichText::new("Unknown deploy").color(DIM).size(11.5));
+                            }
+                        });
+                        last_group = Some(gkey);
+                    }
+                }
                 let selected = current.is_some_and(|c| same_entry(c, entry));
                 if recent_row(ui, entry, selected).clicked() {
                     if day.is_some() {
@@ -3301,7 +3451,15 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 .prematch
                 .as_ref()
                 .or_else(|| session.latest_report());
-            verdict_card(ui, session, report, app.deploy().is_some(), just_updated);
+            verdict_card(
+                ui,
+                session,
+                report,
+                app.deploy().is_some(),
+                just_updated,
+                &app.archived_deploys,
+                &mut action,
+            );
             if just_updated {
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
@@ -3780,6 +3938,7 @@ mod tests {
             wiring: None,
             clock: None,
             measurements: vec![],
+            deploy: None,
         };
         assert_eq!(match_name(&rep), "SelfTestFriction");
     }

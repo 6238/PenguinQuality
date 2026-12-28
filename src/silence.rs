@@ -220,6 +220,7 @@ mod tests {
             wiring: None,
             clock: None,
             measurements: Vec::new(),
+            deploy: None,
         }
     }
 

@@ -1433,6 +1433,7 @@ async fn sync_once(
                             );
                         }
                     }
+                    archive_deploy_snapshot(&deploy_cache, &cfg.out);
                 }
             }
         }
@@ -1462,6 +1463,7 @@ async fn sync_once(
                 Ok(_) => {}
                 Err(err) => println!("robot deploy cache skipped ({err})"),
             }
+            archive_deploy_snapshot(&deploy_cache, &cfg.out);
         }
     }
 
@@ -2462,6 +2464,7 @@ fn copy_whole(src: &Path, dest: &Path) -> std::io::Result<()> {
 fn should_mirror(name: &str) -> bool {
     classify_name(name, false).is_some()
         || name == crate::timeline::TIMELINE_FILE
+        || crate::deploy::is_archived_deploy_file(name)
         || ((name.starts_with("prematch")
             || name.starts_with("postmatch")
             || name.starts_with("checklist-"))
@@ -3031,6 +3034,25 @@ fn is_deploy_yaml(name: &str) -> bool {
     lower.ends_with(".yaml") || lower.ends_with(".yml")
 }
 
+fn is_deploy_artifact(name: &str) -> bool {
+    is_deploy_yaml(name) || crate::deploy::is_deploy_snapshot_file(name)
+}
+
+fn archive_deploy_snapshot(deploy_cache: &Path, library: &Path) {
+    match crate::deploy::archive_from_deploy_dir(deploy_cache, library) {
+        Ok(Some(archived)) => {
+            println!(
+                "archived deploy {} → {}",
+                archived.info.display_label(),
+                archived.meta_path.display()
+            );
+            let _ = crate::timeline::rebuild(&archived.day_dir);
+        }
+        Ok(None) => {}
+        Err(err) => println!("deploy diff archive skipped ({err})"),
+    }
+}
+
 async fn sync_robot_deploy_remote(
     host: &str,
     custom_dir: Option<&str>,
@@ -3060,7 +3082,7 @@ async fn sync_robot_deploy_remote(
             continue;
         }
         let name = entry.file_name();
-        if !is_deploy_yaml(&name) {
+        if !is_deploy_artifact(&name) {
             continue;
         }
         let attrs = entry.metadata();
@@ -3097,7 +3119,7 @@ async fn sync_robot_deploy_remote(
         download_file(&sftp, &remote_path, &dest, size, mtime).await?;
         updated += 1;
     }
-    prune_stale_deploy_yamls(cache_dir, &seen_names);
+    prune_stale_deploy_artifacts(cache_dir, &seen_names);
     Ok(updated)
 }
 
@@ -3112,7 +3134,7 @@ fn sync_robot_deploy_local(src_deploy: &Path, cache_dir: &Path) -> Result<usize>
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !is_deploy_yaml(name) {
+        if !is_deploy_artifact(name) {
             continue;
         }
         let Ok(meta) = path.metadata() else {
@@ -3151,7 +3173,7 @@ fn sync_robot_deploy_local(src_deploy: &Path, cache_dir: &Path) -> Result<usize>
         set_mtime(&dest, mtime);
         updated += 1;
     }
-    prune_stale_deploy_yamls(cache_dir, &seen_names);
+    prune_stale_deploy_artifacts(cache_dir, &seen_names);
     Ok(updated)
 }
 
@@ -3174,7 +3196,7 @@ fn deploy_file_unchanged(dest: &Path, size: u64, mtime: i64) -> bool {
     cur == mtime
 }
 
-fn prune_stale_deploy_yamls(cache_dir: &Path, keep: &std::collections::HashSet<String>) {
+fn prune_stale_deploy_artifacts(cache_dir: &Path, keep: &std::collections::HashSet<String>) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
@@ -3186,7 +3208,7 @@ fn prune_stale_deploy_yamls(cache_dir: &Path, keep: &std::collections::HashSet<S
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if is_deploy_yaml(name) && !keep.contains(name) {
+        if is_deploy_artifact(name) && !keep.contains(name) {
             let _ = fs::remove_file(path);
         }
     }
@@ -4356,6 +4378,67 @@ rules:
         assert!(fs::read_to_string(cache.join("rules.yaml"))
             .unwrap()
             .contains("v2-updated"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_caches_and_archives_deploy_diff_and_prunes_stale_patch_on_clean_deploy() {
+        let root = std::env::temp_dir().join("pq-sync-deploy-diff-test");
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("robot_deploy");
+        let cache = root.join("cache");
+        let library = root.join("library");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&library).unwrap();
+
+        fs::write(src.join("rules.yaml"), "name: v1\nrules: []\n").unwrap();
+        fs::write(
+            src.join(crate::deploy::DEPLOY_META_FILE),
+            r#"{"schema":1,"git_sha":"abcdef123456","git_branch":"main","git_dirty":true,"deployed_at_unix":1775858400}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join(crate::deploy::DEPLOY_DIFF_FILE),
+            "diff --git a/A.java b/A.java\n+line\n",
+        )
+        .unwrap();
+
+        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 3);
+        assert!(cache.join(crate::deploy::DEPLOY_META_FILE).is_file());
+        assert!(cache.join(crate::deploy::DEPLOY_DIFF_FILE).is_file());
+
+        archive_deploy_snapshot(&cache, &library);
+        let archived = crate::deploy::scan_library_deploys(&library);
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0].patch_path.as_ref().unwrap().is_file());
+        let meta_name = archived[0].meta_path.file_name().unwrap().to_str().unwrap();
+        let patch_name = archived[0]
+            .patch_path
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(should_mirror(meta_name));
+        assert!(should_mirror(patch_name));
+
+        // Clean deploy overwrites pq-git-diff.patch with 0 bytes -> stale cached patch is pruned.
+        fs::write(
+            src.join(crate::deploy::DEPLOY_META_FILE),
+            r#"{"schema":1,"git_sha":"999999999999","git_branch":"main","git_dirty":false,"deployed_at_unix":1775859000,"commit_subject":"clean"}"#,
+        )
+        .unwrap();
+        fs::write(src.join(crate::deploy::DEPLOY_DIFF_FILE), "").unwrap();
+
+        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 1);
+        assert!(!cache.join(crate::deploy::DEPLOY_DIFF_FILE).exists());
+        archive_deploy_snapshot(&cache, &library);
+        let archived = crate::deploy::scan_library_deploys(&library);
+        assert_eq!(archived.len(), 2);
+        assert_eq!(archived[0].info.git_dirty, Some(false));
+        assert!(archived[0].patch_path.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

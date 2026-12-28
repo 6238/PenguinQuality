@@ -6,6 +6,7 @@ pub mod backtest;
 pub mod can_ids;
 pub mod can_presence;
 pub mod checklist;
+pub mod deploy;
 pub mod diagnostics;
 pub mod dpi_drag;
 pub mod ds_log;
