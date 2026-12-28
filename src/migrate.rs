@@ -320,10 +320,7 @@ fn apply(a: &Args, plan: &[Planned]) -> Result<()> {
             .map_err(|e| format!("{} → {}: {e}", p.src.display(), dest.display()))?;
     }
     let deploy = if a.reports {
-        Some(
-            settings::resolve_deploy_dir(a.deploy.as_deref())
-                .ok_or("--reports needs a Deploy Directory (--deploy DIR)")?,
-        )
+        settings::resolve_deploy_dir(a.deploy.as_deref())
     } else {
         None
     };
@@ -352,8 +349,8 @@ fn apply(a: &Args, plan: &[Planned]) -> Result<()> {
             Some(tl) => println!("timeline {day}: {} Log File(s)", tl.files.len()),
             None => println!("timeline {day}: not built"),
         }
-        if let Some(deploy) = &deploy {
-            match report::maybe_write_day_reports(&dir, deploy) {
+        if a.reports {
+            match report::maybe_write_day_reports_or_builtin(&dir, deploy.as_deref()) {
                 Ok(_) => {}
                 Err(e) => println!("reports {day}: {e}"),
             }

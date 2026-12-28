@@ -920,13 +920,9 @@ async fn watch(
             live_cfg.deploy.as_deref(),
             &live_cfg.photon_logs,
         );
-        let utility_field = live_cfg
-            .deploy
-            .as_deref()
-            .and_then(report::rules_path_in_deploy)
-            .and_then(|p| report::load_ruleset(&p).ok())
-            .map(|r| report::ruleset_utility_mode_field(&r).to_string())
-            .unwrap_or_else(|| report::UTILITY_MODE_FIELD.to_string());
+        let utility_field = report::load_deploy_or_builtin(live_cfg.deploy.as_deref())
+            .map(|(r, _, _)| report::ruleset_utility_mode_field(&r).to_string())
+            .unwrap_or_else(|_| report::UTILITY_MODE_FIELD.to_string());
 
         let mut immediate_sync = false;
         let mut ended_utility: Option<String> = None;
@@ -1094,7 +1090,7 @@ async fn watch(
             .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
             .is_some_and(|(_, r)| r.kind == "prematch")
             && report_key(status.as_ref()) != report_before;
-        if ended_utility.is_some() && !got_prematch && live_cfg.deploy.is_some() {
+        if ended_utility.is_some() && !got_prematch {
             tokio::time::sleep(Duration::from_millis(200)).await;
             result = sync_once(
                 &live_cfg,
@@ -1119,10 +1115,6 @@ async fn watch(
             }
             let note = if got_prematch {
                 None
-            } else if live_cfg.deploy.is_none() {
-                Some(format!(
-                    "'{mode}' ended, but there's no Deploy Directory yet, so no Rules to judge it with."
-                ))
             } else {
                 Some(format!(
                     "'{mode}' ended, but the synced robot logs have no Prematch for it. The robot code has to log the Utility Mode to {utility_field} for Penguin Quality to find it."
@@ -1149,11 +1141,7 @@ async fn watch(
                     .is_some_and(|(_, r)| r.kind == "postmatch");
             if got_postmatch || result.is_ok() {
                 let note = (!got_postmatch).then(|| {
-                    if live_cfg.deploy.is_none() {
-                        "The Match ended, but there's no Deploy Directory yet, so no Rules to judge it with.".to_string()
-                    } else {
-                        "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
-                    }
+                    "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
                 });
                 update_status(status.as_ref(), on_update.as_ref(), |st| {
                     st.match_pending = false;
@@ -1581,13 +1569,11 @@ async fn sync_once(
 
     if !cfg.dry_run {
         if rio_ok && cfg.from.is_none() {
+            let deploy_for_prematch = settings::resolve_deploy_dir(cfg.cli_deploy.as_deref())
+                .or_else(|| cfg.deploy.clone());
             let skip_heavy_for_prematch = prematch_fast
-                && !settings::resolve_deploy_dir(cfg.cli_deploy.as_deref())
-                    .or_else(|| cfg.deploy.clone())
-                    .as_deref()
-                    .and_then(report::rules_path_in_deploy)
-                    .and_then(|p| report::load_ruleset(&p).ok())
-                    .is_some_and(|r| report::ruleset_prematch_needs_hoot(&r));
+                && !report::load_deploy_or_builtin(deploy_for_prematch.as_deref())
+                    .is_ok_and(|(r, _, _)| report::ruleset_prematch_needs_hoot(&r));
             match pull_robot_remote_files(
                 &cfg.robot,
                 &cfg.out,
@@ -1661,16 +1647,16 @@ async fn sync_once(
             HashSet::new()
         };
         day_dirs.sort();
+        let report_deploy = active_deploy.as_deref().filter(|d| d.is_dir());
         for day_dir in &day_dirs {
-            if let Some(deploy) = &active_deploy {
-                if deploy.is_dir() {
-                    match report::maybe_write_day_reports_with_open(day_dir, deploy, &open_wpilogs)
-                    {
-                        Ok(Some(saved)) => newest_report = Some((day_dir.clone(), saved)),
-                        Ok(None) => {}
-                        Err(err) => println!("report {}: {err}", day_dir.display()),
-                    }
-                }
+            match report::maybe_write_day_reports_with_open_or_builtin(
+                day_dir,
+                report_deploy,
+                &open_wpilogs,
+            ) {
+                Ok(Some(saved)) => newest_report = Some((day_dir.clone(), saved)),
+                Ok(None) => {}
+                Err(err) => println!("report {}: {err}", day_dir.display()),
             }
         }
         if let Some((day_dir, saved)) = newest_report {
@@ -3028,7 +3014,33 @@ async fn collect_remote_crash_dumps(sftp: &SftpSession, out: &mut Vec<IncomingFi
 
 fn is_deploy_yaml(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".yaml") || lower.ends_with(".yml")
+    lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower == crate::versions::VERSIONS_MANIFEST_FILE
+}
+
+async fn cache_robot_os_info(sftp: &SftpSession, cache_dir: &Path) {
+    let mut info = crate::versions::RobotInfoCache::default();
+    if let Ok(bytes) = sftp.read("/etc/natinst/share/ni-rt.ini").await {
+        let text = String::from_utf8_lossy(&bytes);
+        info.os_image = crate::versions::parse_ni_rt_image_version(&text);
+    }
+    if info.os_image.is_none() {
+        if let Ok(bytes) = sftp.read("/etc/os-release").await {
+            let text = String::from_utf8_lossy(&bytes);
+            info.os_image = crate::versions::parse_os_release_version(&text);
+        }
+    }
+    if info.os_image.is_some() {
+        if fs::create_dir_all(cache_dir).is_ok() {
+            if let Ok(json) = serde_json::to_string_pretty(&info) {
+                let _ = fs::write(
+                    cache_dir.join(crate::versions::ROBOT_INFO_CACHE_FILE),
+                    json,
+                );
+            }
+        }
+    }
 }
 
 async fn sync_robot_deploy_remote(
@@ -3037,6 +3049,7 @@ async fn sync_robot_deploy_remote(
     cache_dir: &Path,
 ) -> Result<usize> {
     let (_handle, sftp) = connect_robot(host).await?;
+    cache_robot_os_info(&sftp, cache_dir).await;
     let candidates: Vec<&str> = match custom_dir {
         Some(d) => vec![d],
         None => ROBOT_DEPLOY_DIRS.to_vec(),
@@ -4336,13 +4349,15 @@ rules:
         fs::write(src.join("rules.yaml"), "name: v1\nrules: []\n").unwrap();
         fs::write(src.join("names.yaml"), "devices: []\n").unwrap();
         fs::write(src.join("checklist.yaml"), "items: []\n").unwrap();
+        fs::write(src.join("pq-versions.json"), r#"{"wpilib":"2027.0.0"}"#).unwrap();
         fs::write(src.join("big_asset.json"), "{}").unwrap();
 
-        // First sync caches only YAML files.
-        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 3);
+        // First sync caches YAML files and pq-versions.json, skipping unrelated JSON assets.
+        assert_eq!(sync_robot_deploy_local(&src, &cache).unwrap(), 4);
         assert!(cache.join("rules.yaml").is_file());
         assert!(cache.join("names.yaml").is_file());
         assert!(cache.join("checklist.yaml").is_file());
+        assert!(cache.join("pq-versions.json").is_file());
         assert!(!cache.join("big_asset.json").exists());
 
         // Second sync with unchanged files copies 0.

@@ -158,14 +158,10 @@ fn run_report(args: &[String]) -> Result<ExitCode> {
         let ruleset = report::load_ruleset(&rules_path)?;
         let names = report::load_names(&rules_path, &ruleset)?;
         (ruleset, names)
-    } else if let Some(deploy) = settings::resolve_deploy_dir(parsed.deploy.as_deref()) {
-        report::load_deploy(&deploy)?
     } else {
-        return Err(
-            "no Deploy Directory configured — pass --deploy <robot/src/main/deploy>, \
-             set PENGUIN_QUALITY_DEPLOY, pick one in the app, or pass --rules <file>"
-                .into(),
-        );
+        let deploy = settings::resolve_deploy_dir(parsed.deploy.as_deref());
+        let (ruleset, names, _) = report::load_deploy_or_builtin(deploy.as_deref())?;
+        (ruleset, names)
     };
     let logs = report::discover_wpilogs(&parsed.path)?;
     if logs.is_empty() {

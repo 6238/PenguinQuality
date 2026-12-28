@@ -1,0 +1,197 @@
+# Built-in default Penguin Quality Rules.
+# Used automatically when no rules.yaml is found on the robot or in the Deploy Directory.
+# Copy a rules.yaml into your robot's src/main/deploy/ folder to customize, tune, or add team rules.
+#
+# Verdicts are strictly PASS or FAIL (never warnings).
+# `when:` accepts prematch | postmatch | both | live | all | [list of phases].
+
+name: Built-in Defaults
+version: 2
+
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+
+rules:
+  # --- Postmatch & Prematch core health --------------------------------------
+
+  - id: reboot_during_match
+    title: Reboot during Match
+    check: reboot
+    expr: "play_reboots == 0 && play_max_gap_s <= 5.0"
+    when: postmatch
+    note: Robot restarted or dropped off the Timeline during the Match. Check power, battery, and crash logs.
+
+  - id: source_gaps
+    title: Missing Log Sources
+    sources:
+      - rio
+    check: source_gap
+    expr: "!missing"
+    when: postmatch
+    note: A Sync source had a Gap during the Match.
+
+  - id: brownout
+    title: Brownout
+    field: /SystemStats/BrownedOut
+    check: never_true
+    on_missing: skip
+    when: postmatch
+    note: Robot controller browned out during the Match. Check battery health and power wiring.
+
+  - id: brownout_faults
+    title: Brownout faults
+    field: /SystemStats/FaultCounts/Brownout
+    check: delta
+    op: eq
+    value: 0
+    on_missing: skip
+    when: postmatch
+    note: SystemCore brownout fault count rose during the Match. Check battery and power distribution.
+
+  - id: can_bus_off
+    title: CAN bus off
+    field: /SystemStats/CANBus/OffCount
+    check: delta
+    op: eq
+    value: 0
+    on_missing: skip
+    when: postmatch
+    note: CAN bus went bus-off during the Match. Check CAN wiring and termination resistors.
+
+  - id: can_bus_down
+    title: CAN bus down
+    field: /SystemStats/FaultCounts/CANBusDown
+    check: delta
+    op: eq
+    value: 0
+    on_missing: skip
+    when: postmatch
+    note: SystemCore CAN bus down fault count rose during the Match. Check CAN wiring and termination.
+
+  - id: comms_disable
+    title: Communication Disabled
+    field: /SystemStats/CommsDisableCount
+    check: delta
+    op: eq
+    value: 0
+    on_missing: skip
+    when: postmatch
+    note: Driver Station comms disabled the robot during the Match.
+
+  - id: ds_errors
+    title: Driver Station Errors
+    check: ds_errors
+    op: lte
+    value: 0
+    on_missing: skip
+    when: postmatch
+    note: Unhandled errors or crashes logged by the Driver Station.
+
+  - id: path_resistance
+    title: Motor power path
+    check: path_resistance
+    op: lte
+    value: 0.05
+    min_amps: 20
+    min_drop_volts: 0.2
+    max_current_cv: 0.2
+    window_ms: 200
+    on_missing: skip
+    when: prematch
+    note: High wiring resistance. Check PDH breakers, Andersons, and crimps.
+
+  # --- Version & firmware checks (Prematch, Postmatch, and Live Watch) -------
+
+  - id: os_image_version
+    title: Robot OS image version
+    check: versions
+    component: os_image
+    expect:
+      year_of: wpilib
+    on_missing: skip
+    when: all
+    note: SystemCore / roboRIO OS image season must match WPILib.
+
+  - id: java_version
+    title: Java runtime version
+    check: versions
+    component: java
+    expect:
+      min_of: java_target
+    on_missing: skip
+    when: all
+    note: Robot Java runtime must be at least as new as the Gradle build target.
+
+  - id: photon_version
+    title: PhotonVision version
+    check: versions
+    component: photonvision
+    expect:
+      match: photonlib
+      same_across: true
+    on_missing: skip
+    when: all
+    note: Coprocessor PhotonVision and robot PhotonLib versions must match across all coprocessors.
+
+  - id: phoenix_firmware
+    title: Phoenix device firmware
+    check: versions
+    component: phoenix_firmware
+    expect:
+      compatible_with: phoenix6
+      same_per_model: true
+    on_missing: skip
+    when: all
+    note: All Phoenix devices of a model (TalonFX, CANcoder, Pigeon2) must share compatible, uniform firmware.
+
+  # --- Live Watch checks -----------------------------------------------------
+
+  - id: live_never_answered
+    title: Never answered
+    check: never_answered
+    timeout_s: 5.0
+    when: live
+    note: Devices the robot code addresses that never reply.
+
+  - id: live_device_dropout
+    title: Device dropout
+    check: device_dropout
+    timeout_s: 1.0
+    missing_scans: 2
+    when: live
+    note: Devices that were answering and stopped mid-run.
+
+  - id: live_brownout
+    title: Brownout
+    check: brownout
+    when: live
+    note: Controller voltage brownout or brownout fault count rose.
+
+  - id: live_can_bus_off
+    title: CAN bus off
+    check: can_bus_off
+    when: live
+    note: CAN bus went bus-off or fault count rose.
+
+  - id: live_comms_disable
+    title: Comms disable
+    check: comms_disable
+    grace_ms: 500
+    when: live
+    note: Driver Station comms lost while enabled.
+
+  - id: live_code_crash
+    title: Code crash
+    check: code_crash
+    when: live
+    note: Unhandled exception or robot program quit unexpectedly.
+
+  - id: live_reboot
+    title: Robot program restarted
+    check: reboot
+    when: live
+    note: Robot program started again while connected.

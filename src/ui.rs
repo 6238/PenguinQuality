@@ -497,11 +497,26 @@ impl App {
         settings::resolve_deploy_with_source(None)
     }
 
+    fn active_rules_info(&self) -> (Option<PathBuf>, report::RulesSource) {
+        match self.active_deploy() {
+            Some((p, DeploySource::Override)) => {
+                if report::rules_path_in_deploy(&p).is_some() {
+                    (Some(p), report::RulesSource::Override)
+                } else {
+                    (Some(p), report::RulesSource::BuiltinDefault)
+                }
+            }
+            Some((p, DeploySource::RobotCache)) => (Some(p), report::RulesSource::RobotCache),
+            None => (None, report::RulesSource::BuiltinDefault),
+        }
+    }
+
     fn deploy(&self) -> Option<PathBuf> {
         self.active_deploy().map(|(p, _)| p)
     }
 
-    /// Read the opened Day's Matches (oldest first), writing missing Reports when Rules exist.
+    /// Read the opened Day's Matches (oldest first), writing missing Reports (falling back to
+    /// built-in default Rules whenever no `rules.yaml` is present).
     /// A saved folder that is not a Day (an old Match folder) is closed instead.
     fn load_day(&mut self, day: &Path) {
         self.day_loaded = Some(day.to_path_buf());
@@ -513,10 +528,9 @@ impl App {
             return;
         }
         self.error_banner = None;
-        if let Some(deploy) = self.deploy().filter(|d| d.is_dir()) {
-            if let Err(err) = report::maybe_write_day_reports(day, &deploy) {
-                self.error_banner = Some(format!("evaluate: {err}"));
-            }
+        let deploy = self.deploy().filter(|d| d.is_dir());
+        if let Err(err) = report::maybe_write_day_reports_or_builtin(day, deploy.as_deref()) {
+            self.error_banner = Some(format!("evaluate: {err}"));
         }
         let mut list: Vec<SessionEntry> = report::scan_day(day)
             .into_iter()
@@ -774,6 +788,7 @@ impl App {
             self.settings.deploy_directory = Some(path);
             settings::save(&self.settings);
             self.postmatch_session = None;
+            self.watch.last_rules_check = Instant::now() - Duration::from_secs(10);
             self.refresh();
         }
     }
@@ -782,6 +797,7 @@ impl App {
         self.settings.deploy_directory = None;
         settings::save(&self.settings);
         self.postmatch_session = None;
+        self.watch.last_rules_check = Instant::now() - Duration::from_secs(10);
         self.refresh();
     }
 
@@ -1002,103 +1018,200 @@ struct WatchPanel {
     updates: std::sync::mpsc::Receiver<(u64, crate::live_watch::Snapshot)>,
     current: crate::live_watch::Snapshot,
     toast: Option<(Instant, String)>,
+    rules_sig: String,
+    last_rules_check: Instant,
+}
+
+fn live_rules_signature(deploy: Option<&Path>, diag: bool) -> String {
+    let rules_meta = deploy
+        .and_then(report::rules_path_in_deploy)
+        .or_else(|| report::rules_path_in_deploy(&settings::robot_deploy_cache_dir()))
+        .map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            format!("{}|{mtime}|{len}", p.display())
+        })
+        .unwrap_or_else(|| "builtin".into());
+    let deploy_s = deploy
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    format!("{rules_meta}|{deploy_s}|{diag}")
+}
+
+fn unsilenced_live_failures<'a>(
+    snap: &'a crate::live_watch::Snapshot,
+    silences: &[Silence],
+) -> Vec<&'a crate::live_watch::LiveFailure> {
+    snap.failure_items
+        .iter()
+        .filter(|f| !silences.iter().any(|s| s.rule_id == f.rule_id))
+        .collect()
+}
+
+fn unsilenced_failure_lines(snap: &crate::live_watch::Snapshot, silences: &[Silence]) -> Vec<String> {
+    if !snap.failure_items.is_empty() {
+        unsilenced_live_failures(snap, silences)
+            .into_iter()
+            .map(|f| f.display_line())
+            .collect()
+    } else {
+        snap.failures.clone()
+    }
 }
 
 impl WatchPanel {
     fn new(ctx: egui::Context) -> Self {
+        let deploy = settings::resolve_deploy_dir(None);
+        Self::with_deploy(ctx, deploy.as_deref())
+    }
+
+    fn with_deploy(ctx: egui::Context, deploy: Option<&Path>) -> Self {
         let (tx, updates) = std::sync::mpsc::channel();
         let alive = Arc::new(());
         let owner = Arc::downgrade(&alive);
         let clear_handle = crate::live_watch::ClearHandle::default();
         let worker_clear = clear_handle.clone();
         let host = sync::default_robot_host();
-        let diag_port = if settings::load().live_watch_diag || settings::is_sandboxed() {
+        let diag_enabled = settings::load().live_watch_diag || settings::is_sandboxed();
+        let diag_port = if diag_enabled {
             crate::phoenix::DIAG_PORT
         } else {
             0
         };
+        let rules_cfg = report::load_deploy_or_builtin(deploy)
+            .map(|(rs, _, _)| crate::live_watch::LiveRulesConfig::from_ruleset(&rs))
+            .unwrap_or_else(|_| crate::live_watch::LiveRulesConfig::builtin());
+        let initial_snap = crate::live_watch::Snapshot {
+            using_builtin_rules: rules_cfg.using_builtin_rules,
+            checks: rules_cfg
+                .rules
+                .iter()
+                .map(|r| crate::live_watch::LiveCheck {
+                    rule_id: r.id.clone(),
+                    title: r.title.clone(),
+                    note: r.note.clone(),
+                    observed: false,
+                    failures: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let rules_sig = live_rules_signature(deploy, diag_enabled);
         std::thread::spawn(move || {
             let mut last = crate::live_watch::Snapshot::default();
             let mut last_gen = 0u64;
             let mut led: Option<tokio::task::JoinHandle<()>> = None;
-            crate::live_watch::watch_with_clear(&host, diag_port, worker_clear, |gen, state| {
-                if owner.upgrade().is_none() {
-                    return false;
-                }
-                if gen != last_gen || *state != last {
-                    if !state.connected || state.fms != Some(false) || state.failures.is_empty() {
-                        if let Some(task) = led.take() {
-                            task.abort();
-                        }
-                    }
-                    if state.connected
-                        && state.fms == Some(false)
-                        && state.failures.len() > last.failures.len()
-                        && settings::load().live_watch_led
-                    {
-                        let payload = nt::VerdictPayload {
-                            verdict: "red".into(),
-                            kind: "live".into(),
-                            label: "Live Watch".into(),
-                            failure_count: state.failures.len() as i64,
-                            failure_summary: state.failures.join("; "),
-                        };
-                        let address = host.clone();
-                        let active = owner.clone();
-                        if let Some(task) = led.take() {
-                            task.abort();
-                        }
-                        led = Some(tokio::spawn(async move {
-                            if nt::read_robot_state(&address, crate::report::UTILITY_MODE_FIELD)
-                                .await
-                                .fms
-                                == nt::FmsState::Clear
-                                && active.upgrade().is_some()
-                            {
-                                let _ = nt::publish_verdict(&address, &payload).await;
-                            }
-                        }));
-                    }
-                    last_gen = gen;
-                    last = state.clone();
-                    if tx.send((gen, last.clone())).is_err() {
+            crate::live_watch::watch_with_rules(
+                &host,
+                diag_port,
+                rules_cfg,
+                worker_clear,
+                |gen, state| {
+                    if owner.upgrade().is_none() {
                         return false;
                     }
-                    ctx.request_repaint();
-                }
-                true
-            });
+                    if gen != last_gen || *state != last {
+                        let active_silences = silence::active();
+                        let active_lines = unsilenced_failure_lines(state, &active_silences);
+                        let prev_lines = unsilenced_failure_lines(&last, &active_silences);
+                        if !state.connected || state.fms != Some(false) || active_lines.is_empty() {
+                            if let Some(task) = led.take() {
+                                task.abort();
+                            }
+                        }
+                        if state.connected
+                            && state.fms == Some(false)
+                            && active_lines.len() > prev_lines.len()
+                            && settings::load().live_watch_led
+                        {
+                            let payload = nt::VerdictPayload {
+                                verdict: "red".into(),
+                                kind: "live".into(),
+                                label: "Live Watch".into(),
+                                failure_count: active_lines.len() as i64,
+                                failure_summary: active_lines.join("; "),
+                            };
+                            let address = host.clone();
+                            let active = owner.clone();
+                            if let Some(task) = led.take() {
+                                task.abort();
+                            }
+                            led = Some(tokio::spawn(async move {
+                                if nt::read_robot_state(&address, crate::report::UTILITY_MODE_FIELD)
+                                    .await
+                                    .fms
+                                    == nt::FmsState::Clear
+                                    && active.upgrade().is_some()
+                                {
+                                    let _ = nt::publish_verdict(&address, &payload).await;
+                                }
+                            }));
+                        }
+                        last_gen = gen;
+                        last = state.clone();
+                        if tx.send((gen, last.clone())).is_err() {
+                            return false;
+                        }
+                        ctx.request_repaint();
+                    }
+                    true
+                },
+            );
         });
         Self {
             _alive: alive,
             clear_handle,
             cleared_gen: 0,
             updates,
-            current: Default::default(),
+            current: initial_snap,
             toast: None,
+            rules_sig,
+            last_rules_check: Instant::now(),
+        }
+    }
+
+    fn maybe_reload(&mut self, ctx: &egui::Context, deploy: Option<&Path>, diag_enabled: bool) {
+        if self.last_rules_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_rules_check = Instant::now();
+        let next_sig = live_rules_signature(deploy, diag_enabled);
+        if next_sig != self.rules_sig {
+            *self = Self::with_deploy(ctx.clone(), deploy);
         }
     }
 
     fn clear(&mut self) {
         self.cleared_gen = self.clear_handle.request();
         self.current.failures.clear();
+        self.current.failure_items.clear();
+        for c in &mut self.current.checks {
+            c.failures.clear();
+        }
         self.toast = None;
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, silences: &[Silence]) {
         while let Ok((gen, next)) = self.updates.try_recv() {
             if gen < self.cleared_gen {
                 continue;
             }
-            if next.fms != self.current.fms || next.failures.is_empty() {
+            let prev_active = unsilenced_failure_lines(&self.current, silences);
+            let next_active = unsilenced_failure_lines(&next, silences);
+            if next.fms != self.current.fms || next_active.is_empty() {
                 self.toast = None;
             }
-            let count = self.current.failures.len();
-            if next.failures.len() > count {
-                let new_text = next.failures[count..].join("\n");
+            let count = prev_active.len();
+            if next_active.len() > count {
+                let new_text = next_active[count..].join("\n");
                 crate::diagnostics::record(
                     "live_watch_fail",
-                    serde_json::json!({ "fms": next.fms, "failures": &next.failures[count..] }),
+                    serde_json::json!({ "fms": next.fms, "failures": &next_active[count..] }),
                 );
                 self.toast = Some((Instant::now(), new_text));
                 #[cfg(windows)]
@@ -1179,7 +1292,11 @@ impl eframe::App for App {
             self.staged_at_launch = false;
             self.last_input = Instant::now();
         }
-        self.watch.poll();
+        self.watch.poll(&self.silences);
+        let deploy_now = self.deploy();
+        let diag_now = self.settings.live_watch_diag || settings::is_sandboxed();
+        self.watch
+            .maybe_reload(ctx, deploy_now.as_deref(), diag_now);
         if self.last_scan.elapsed() > Duration::from_millis(600) || self.live_moved() {
             self.refresh();
             self.maybe_apply_update(ctx, false);
@@ -1282,7 +1399,7 @@ fn header(ui: &mut Ui, app: &mut App) {
             }
             ui.add_space(18.0);
 
-            let watch_bad = !app.watch.current.failures.is_empty();
+            let watch_bad = !unsilenced_failure_lines(&app.watch.current, &app.silences).is_empty();
             let watch_live = app.watch.current.connected && !app.watch.current.observed.is_empty();
             let active_utility = app.effective_utility_mode(&live);
             let analyzing_utility = app.effective_analyzing_mode(&live);
@@ -1603,17 +1720,33 @@ fn badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
 }
 
 fn footer(ui: &mut Ui, app: &mut App) {
-    let active = app.active_deploy();
+    let (path, source) = app.active_rules_info();
+    let is_override = app.settings.deploy_directory.is_some();
     ui.horizontal(|ui| {
-        let (text, path, is_override) = match &active {
-            Some((p, DeploySource::Override)) => ("Rules: from a folder you picked", Some(p), true),
-            Some((p, DeploySource::RobotCache)) => ("Rules: from the robot", Some(p), false),
-            None => ("Rules: waiting for the robot's deploy", None, false),
+        let (text, color, hover) = match source {
+            report::RulesSource::Override => (
+                "Rules: from a folder you picked",
+                AMBER,
+                path.as_ref().map(|p| p.display().to_string()),
+            ),
+            report::RulesSource::RobotCache => (
+                "Rules: from the robot",
+                DIM,
+                path.as_ref().map(|p| p.display().to_string()),
+            ),
+            report::RulesSource::BuiltinDefault => (
+                "Rules: built-in defaults (no rules.yaml)",
+                ICE,
+                Some(
+                    "Using Penguin Quality's embedded default rules. Add src/main/deploy/rules.yaml \
+                     to your robot project to customize rules."
+                        .to_string(),
+                ),
+            ),
         };
-        let color = if is_override { AMBER } else { DIM };
         let resp = ui.label(RichText::new(text).color(color).size(13.0));
-        if let Some(p) = path {
-            resp.on_hover_text(p.display().to_string());
+        if let Some(tip) = hover {
+            resp.on_hover_text(tip);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
@@ -1774,20 +1907,6 @@ fn plain_detail(detail: &str) -> String {
 
 // --- Live Watch -----------------------------------------------------------------------------
 
-fn live_watch_check_note(check: &str) -> &'static str {
-    match check {
-        "Never answered" => "Devices the robot code addresses that never reply",
-        "Device dropout" => "Devices that were answering and stopped mid-run",
-        "Brownout" => "Controller voltage brownout or brownout fault count rose",
-        "CAN bus off" => "CAN bus went bus-off or fault count rose",
-        "Comms disable" => "Driver Station comms lost while enabled",
-        "Code crash" => "Unhandled exception or robot program quit unexpectedly",
-        "Robot program restarted" => "Robot program started again while connected",
-        "Mixed firmware" => "Devices of one model running different firmware (pit only)",
-        _ => "",
-    }
-}
-
 fn live_status_chip(ui: &mut Ui, word: &str, bg: Color32, fg: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(76.0, 24.0), Sense::hover());
     let p = ui.painter();
@@ -1803,8 +1922,12 @@ fn live_status_chip(ui: &mut Ui, word: &str, bg: Color32, fg: Color32) {
 
 fn live_watch_view(ui: &mut Ui, app: &mut App) {
     let s = app.watch.current.clone();
-    let total = crate::live_watch::CHECKS.len();
-    let active_count = s.observed.len();
+    let silences = app.silences.clone();
+    let mut action = BodyAction::default();
+    let active_items: Vec<&crate::live_watch::LiveFailure> =
+        unsilenced_live_failures(&s, &silences);
+    let total = s.checks.len();
+    let active_count = s.checks.iter().filter(|c| c.observed).count();
     let no_data_count = total.saturating_sub(active_count);
     let mode_label = match (s.connected, s.fms) {
         (false, _) => "Live Watch · Disconnected",
@@ -1815,7 +1938,7 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
 
     two_columns(ui, SIDE_W, true, |ui, col| {
         if col == 0 {
-            let (fill, edge, color, word, sub_color) = if !s.failures.is_empty() {
+            let (fill, edge, color, word, sub_color) = if !active_items.is_empty() {
                 (
                     RED_BG,
                     RED_EDGE,
@@ -1825,7 +1948,7 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                 )
             } else if !s.connected {
                 (CARD, LINE, MUTED, "OFFLINE", DIM)
-            } else if !s.observed.is_empty() {
+            } else if active_count > 0 {
                 (
                     GREEN_BG,
                     GREEN_EDGE,
@@ -1845,12 +1968,19 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
 
             card(fill, edge).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(mode_label)
-                        .color(sub_color)
-                        .size(14.0)
-                        .strong(),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(mode_label)
+                            .color(sub_color)
+                            .size(14.0)
+                            .strong(),
+                    );
+                    if s.using_builtin_rules {
+                        badge(ui, "Built-in defaults", ICE, Color32::from_rgb(42, 35, 0));
+                    } else {
+                        badge(ui, "rules.yaml", MUTED, WELL);
+                    }
+                });
                 ui.add_space(4.0);
                 let size = if word.len() > 5 { 44.0 } else { 88.0 };
                 ui.label(
@@ -1860,11 +1990,11 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                         .size(size)
                         .extra_letter_spacing(-size * 0.01),
                 );
-                let headline = if !s.failures.is_empty() {
-                    problems_text(s.failures.len())
+                let headline = if !active_items.is_empty() {
+                    problems_text(active_items.len())
                 } else if !s.connected {
                     "Not connected to robot".to_string()
-                } else if !s.observed.is_empty() {
+                } else if active_count > 0 {
                     problems_text(0)
                 } else {
                     "Waiting for robot telemetry".to_string()
@@ -1873,7 +2003,7 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                 let detail = if !s.connected {
                     format!("Watching {}", sync::default_robot_host())
                 } else {
-                    format!("{active_count} of {total} checks active")
+                    format!("{active_count} of {total} rules active")
                 };
                 ui.label(RichText::new(detail).color(sub_color).size(14.0));
             });
@@ -1895,7 +2025,7 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                         if app.settings.live_watch_diag || settings::is_sandboxed() {
                             "Pit mode: watching NT4, robot console, and Phoenix diagnostics."
                         } else {
-                            "Pit mode: watching NT4 and robot console (Phoenix diagnostics off)."
+                            "Pit mode: watching NT4 and robot console (Phoenix :1250 polling off)."
                         }
                     }
                     _ => "Connected to robot NT4, waiting for FMS status.",
@@ -1926,11 +2056,12 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                     .changed()
                 {
                     settings::save(&app.settings);
-                    app.watch = WatchPanel::new(ui.ctx().clone());
+                    let deploy = app.deploy();
+                    app.watch = WatchPanel::with_deploy(ui.ctx().clone(), deploy.as_deref());
                 }
                 ui.label(
                     RichText::new(
-                        "Off by default: Phoenix 26.70 alpha can crash the SystemCore JVM when port 1250 is polled.",
+                        "Off by default: Phoenix 26.70 alpha can crash the SystemCore JVM when port 1250 is polled. NT4 and console version/firmware checks still run safely.",
                     )
                     .color(DIM)
                     .size(12.0),
@@ -1938,14 +2069,14 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(
-                        "Zero-setup checks. In the pit, a disabled restart or code deploy starts a fresh session; Match failures stay latched until the Match ends.",
+                        "All Live Watch checks come from rules.yaml (or built-in defaults). In the pit, a disabled restart or code deploy starts a fresh session; Match failures stay latched until the Match ends.",
                     )
                     .color(DIM)
                     .size(12.5),
                 );
             });
         } else {
-            if !s.failures.is_empty() {
+            if !active_items.is_empty() {
                 card(RED_BG, RED_EDGE).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -1962,8 +2093,10 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                         });
                     });
                     ui.add_space(10.0);
-                    for (i, failure) in s.failures.iter().enumerate() {
+                    for (i, item) in active_items.iter().enumerate() {
                         if i > 0 {
+                            ui.add_space(10.0);
+                            ui.separator();
                             ui.add_space(8.0);
                         }
                         ui.horizontal(|ui| {
@@ -1974,7 +2107,16 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                                 Color32::from_rgb(255, 138, 141),
                             );
                             ui.add_space(8.0);
-                            ui.label(RichText::new(failure).color(TEXT).size(15.0).strong());
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(item.display_line())
+                                        .color(TEXT)
+                                        .size(15.0)
+                                        .strong(),
+                                );
+                                ui.add_space(4.0);
+                                silence_row(ui, &item.rule_id, &item.title, &silences, &mut action);
+                            });
                         });
                     }
                 });
@@ -1984,7 +2126,7 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
             card(CARD, LINE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Live checks").color(TEXT).size(19.0).strong());
+                    ui.label(RichText::new("Live rules").color(TEXT).size(19.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -1997,20 +2139,15 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                 });
                 ui.add_space(12.0);
 
-                for (i, check) in crate::live_watch::CHECKS.iter().enumerate() {
+                for (i, check) in s.checks.iter().enumerate() {
                     if i > 0 {
                         ui.add_space(6.0);
                         ui.separator();
                         ui.add_space(6.0);
                     }
-                    let check_failures: Vec<&str> = s
-                        .failures
-                        .iter()
-                        .filter(|f| f.starts_with(check))
-                        .map(String::as_str)
-                        .collect();
-                    let failed = !check_failures.is_empty();
-                    let passed = !failed && s.observed.contains(check);
+                    let is_silenced = silences.iter().any(|si| si.rule_id == check.rule_id);
+                    let failed = !check.failures.is_empty() && !is_silenced;
+                    let passed = check.failures.is_empty() && check.observed;
 
                     ui.horizontal(|ui| {
                         if failed {
@@ -2020,6 +2157,8 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                                 Color32::from_rgb(58, 21, 23),
                                 Color32::from_rgb(255, 138, 141),
                             );
+                        } else if is_silenced && !check.failures.is_empty() {
+                            live_status_chip(ui, "SILENCED", WELL, MUTED);
                         } else if passed {
                             live_status_chip(
                                 ui,
@@ -2032,43 +2171,71 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                         }
                         ui.add_space(10.0);
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(*check)
-                                    .color(if failed || passed { TEXT } else { MUTED })
-                                    .size(15.0)
-                                    .strong(),
-                            );
-                            if failed {
-                                let subjects: Vec<&str> = check_failures
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&check.title)
+                                        .color(if failed || passed { TEXT } else { MUTED })
+                                        .size(15.0)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new(&check.rule_id)
+                                        .color(DIM)
+                                        .size(12.0),
+                                );
+                            });
+                            if failed || (is_silenced && !check.failures.is_empty()) {
+                                let subjects: Vec<&str> = check
+                                    .failures
                                     .iter()
-                                    .filter_map(|f| {
-                                        f.strip_prefix(check)
-                                            .and_then(|rest| rest.strip_prefix(" — "))
-                                    })
+                                    .map(String::as_str)
+                                    .filter(|f| !f.is_empty())
                                     .collect();
                                 let detail = if subjects.is_empty() {
-                                    live_watch_check_note(check).to_string()
+                                    check.note.clone()
                                 } else {
                                     subjects.join(" · ")
                                 };
                                 ui.label(
                                     RichText::new(detail)
-                                        .color(Color32::from_rgb(255, 168, 170))
+                                        .color(if failed {
+                                            Color32::from_rgb(255, 168, 170)
+                                        } else {
+                                            MUTED
+                                        })
                                         .size(13.0),
                                 );
                             } else {
                                 ui.label(
-                                    RichText::new(live_watch_check_note(check))
-                                        .color(DIM)
-                                        .size(13.0),
+                                    RichText::new(&check.note).color(DIM).size(13.0),
                                 );
                             }
                         });
                     });
                 }
             });
+
+            if !silences.is_empty() {
+                ui.add_space(18.0);
+                let live_silenced: Vec<report::SilencedFailure> = s
+                    .checks
+                    .iter()
+                    .filter_map(|c| {
+                        let si = silences.iter().find(|si| si.rule_id == c.rule_id)?;
+                        Some(report::SilencedFailure {
+                            rule_id: c.rule_id.clone(),
+                            title: c.title.clone(),
+                            detail: c.failures.join("; "),
+                            matches_left: si.remaining(),
+                            failed: !c.failures.is_empty(),
+                        })
+                    })
+                    .collect();
+                silences_card(ui, &silences, &live_silenced, &mut action);
+            }
         }
     });
+    app.handle(action);
 }
 
 // --- Postmatch ------------------------------------------------------------------------------
@@ -2256,11 +2423,15 @@ fn verdict_card(
         .unwrap_or_else(|| session.label.clone());
     card(fill, edge).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(title).color(sub_color).size(14.0).strong());
             if just_updated {
                 ui.add_space(6.0);
                 badge(ui, "Updated just now", ICE, Color32::from_rgb(42, 35, 0));
+            }
+            if report.is_some_and(|r| r.using_builtin_rules) {
+                ui.add_space(6.0);
+                badge(ui, "Built-in defaults", ICE, Color32::from_rgb(42, 35, 0));
             }
         });
         ui.add_space(4.0);
@@ -2294,11 +2465,8 @@ fn verdict_card(
                 }
             }
             None => {
-                let why = if !has_deploy {
-                    "No Rules yet (Deploy Directory)."
-                } else {
-                    "No Prematch Utility Mode and no FMS Match in this folder."
-                };
+                let _ = has_deploy;
+                let why = "No Prematch Utility Mode and no FMS Match in this folder.";
                 ui.label(RichText::new(why).color(TEXT).size(14.0));
             }
         }
@@ -2314,11 +2482,7 @@ fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Day".into()),
             &app.day_list,
-            if app.deploy().is_some() {
-                "No FMS Matches in this Day."
-            } else {
-                "No Reports in this Day (no Rules to write them)."
-            },
+            "No FMS Matches in this Day.",
         ),
         None => (
             "Recent Matches".to_string(),
@@ -3667,6 +3831,8 @@ mod tests {
             updates,
             current: Default::default(),
             toast: None,
+            rules_sig: String::new(),
+            last_rules_check: Instant::now(),
         };
         let ctx = egui::Context::default();
         tx.send((
@@ -3680,7 +3846,7 @@ mod tests {
         ))
         .unwrap();
         let rendered = ctx.run(Default::default(), |ctx| {
-            panel.poll();
+            panel.poll(&[]);
             let _ = panel.show_toast(ctx);
         });
         assert!(!rendered.shapes.is_empty());
@@ -3702,7 +3868,7 @@ mod tests {
             },
         ))
         .unwrap();
-        panel.poll();
+        panel.poll(&[]);
         assert!(panel.current.failures.is_empty());
         tx.send((
             1,
@@ -3714,7 +3880,7 @@ mod tests {
             },
         ))
         .unwrap();
-        panel.poll();
+        panel.poll(&[]);
         assert_eq!(panel.current.failures, vec!["Brownout"]);
         tx.send((
             1,
@@ -3726,7 +3892,7 @@ mod tests {
         ))
         .unwrap();
         let _ = ctx.run(Default::default(), |ctx| {
-            panel.poll();
+            panel.poll(&[]);
             let _ = panel.show_toast(ctx);
         });
         assert!(panel.toast.is_none());
@@ -3780,7 +3946,49 @@ mod tests {
             wiring: None,
             clock: None,
             measurements: vec![],
+            using_builtin_rules: false,
         };
         assert_eq!(match_name(&rep), "SelfTestFriction");
+    }
+
+    #[test]
+    fn live_watch_silenced_rule_suppresses_toast_and_active_failures() {
+        let (tx, updates) = std::sync::mpsc::channel();
+        let mut panel = WatchPanel {
+            _alive: Arc::new(()),
+            clear_handle: Default::default(),
+            cleared_gen: 0,
+            updates,
+            current: Default::default(),
+            toast: None,
+            rules_sig: String::new(),
+            last_rules_check: Instant::now(),
+        };
+        let silences = vec![Silence {
+            rule_id: "phoenix_firmware".into(),
+            title: "Phoenix device firmware".into(),
+            matches: 3,
+            created_unix: 0,
+            used: Vec::new(),
+        }];
+        tx.send((
+            0,
+            crate::live_watch::Snapshot {
+                connected: true,
+                fms: Some(false),
+                failures: vec!["Phoenix device firmware — TalonFX-54 on 26.1.1.1".into()],
+                failure_items: vec![crate::live_watch::LiveFailure {
+                    rule_id: "phoenix_firmware".into(),
+                    title: "Phoenix device firmware".into(),
+                    detail: "TalonFX-54 on 26.1.1.1".into(),
+                }],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        panel.poll(&silences);
+        assert!(panel.toast.is_none(), "silenced live rule must not fire toast");
+        assert!(unsilenced_live_failures(&panel.current, &silences).is_empty());
+        assert_eq!(unsilenced_live_failures(&panel.current, &[]).len(), 1);
     }
 }

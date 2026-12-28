@@ -1,5 +1,5 @@
 use super::*;
-use crate::{nt, phoenix};
+use crate::{nt, phoenix, versions};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::{
@@ -62,16 +62,35 @@ impl ClearHandle {
 }
 
 /// Callback runs at most ten times a second. Return false to stop and drop all sockets.
+/// Uses built-in default Live Watch rules.
 pub fn watch(address: &str, diag_port: u16, mut emit: impl FnMut(&Snapshot) -> bool) {
-    watch_with_clear(address, diag_port, ClearHandle::default(), |_, state| {
-        emit(state)
-    });
+    watch_with_rules(
+        address,
+        diag_port,
+        LiveRulesConfig::builtin(),
+        ClearHandle::default(),
+        |_, state| emit(state),
+    );
 }
 
 /// Like [`watch`], also wakes immediately when [`ClearHandle::request`] is called.
 pub fn watch_with_clear(
     address: &str,
     diag_port: u16,
+    clear: ClearHandle,
+    emit: impl FnMut(u64, &Snapshot) -> bool,
+) {
+    watch_with_rules(address, diag_port, LiveRulesConfig::builtin(), clear, emit);
+}
+
+/// Run Live Watch using rules compiled from `rules.yaml` (or built-in defaults).
+///
+/// SAFETY: `diag_port` MUST be `0` unless the user explicitly opted into `settings.live_watch_diag`
+/// (or loopback `pq-matchsim` sandbox). Never poll Phoenix `:1250` by default.
+pub fn watch_with_rules(
+    address: &str,
+    diag_port: u16,
+    rules: LiveRulesConfig,
     clear: ClearHandle,
     mut emit: impl FnMut(u64, &Snapshot) -> bool,
 ) {
@@ -82,8 +101,12 @@ pub fn watch_with_clear(
         return;
     };
     rt.block_on(async {
-        let mut d = Detector::default();
+        let mut d = Detector::new(rules);
         let mut seen_gen = clear.generation();
+        // Emit initial configured check list even before connecting so UI knows the rules.
+        if !emit(seen_gen, &d.state) {
+            return;
+        }
         loop {
             if session(address, diag_port, &mut d, &clear, &mut seen_gen, &mut emit)
                 .await
@@ -117,7 +140,18 @@ pub fn watch_with_clear(
     });
 }
 
-fn wanted(name: &str) -> bool {
+fn wanted_with_rules(name: &str, extra: &HashSet<String>, want_versions: bool) -> bool {
+    if extra.contains(name) {
+        return true;
+    }
+    if want_versions
+        && (versions::parse_version_topic(name).is_some()
+            || versions::parse_firmware_topic(name).is_some()
+            || versions::parse_phoenix_version_signal(name).is_some()
+            || versions::is_photonvision_version_topic(name))
+    {
+        return true;
+    }
     matches!(
         name,
         CONTROL
@@ -148,6 +182,11 @@ fn wanted(name: &str) -> bool {
                     | "CommsDisableCount"
             ))
         )
+}
+
+#[cfg(test)]
+fn wanted(name: &str) -> bool {
+    wanted_with_rules(name, &HashSet::new(), true)
 }
 
 async fn subscribe(
@@ -265,6 +304,11 @@ fn wanted_ignores_transient_nt_clients() {
     assert!(wanted("/AdvantageKit/Drive/Module0/DriveConnected"));
     assert!(wanted("/AdvantageKit/DriverStation/DSAttached"));
     assert!(wanted("/DriverStation/ControlWord"));
+    assert!(wanted("/AdvantageKit/SystemStats/OS/Version"));
+    assert!(wanted("/photonvision/version"));
+    assert!(wanted("/PenguinQuality/Versions/wpilib"));
+    assert!(wanted("/PenguinQuality/Firmware/TalonFX-54"));
+    assert!(wanted("/AdvantageKit/Phoenix6/TalonFX-54/VersionMajor"));
 }
 
 #[test]
@@ -328,6 +372,8 @@ async fn session(
     seen_gen: &mut u64,
     emit: &mut impl FnMut(u64, &Snapshot) -> bool,
 ) -> Result<()> {
+    let extra_topics = d.config.extra_topics();
+    let want_versions = d.config.needs_versions();
     let mut ws = nt::connect_nt4(address, "PenguinQualityLive").await?;
     subscribe(&mut ws, 1, &["/"], true).await?;
     d.state.connected = true;
@@ -374,7 +420,11 @@ async fn session(
             Some(event)=rx.recv(),if readers.is_some()=>match event {
                 Pit::Console(text, source)=>d.console(&text,source,Instant::now()),
                 Pit::Scan(Some(devices))=>d.inventory(devices),
-                Pit::Scan(None)=>{d.devices.clear();d.state.observed.remove(MIXED);}
+                Pit::Scan(None)=>{
+                    d.devices.clear();
+                    d.live_versions.phoenix_firmware.clear();
+                    d.clear_phoenix_firmware_observed();
+                }
             },
             msg=ws.next()=>{
                 last_rx = Instant::now();
@@ -402,7 +452,11 @@ async fn session(
                     }
                     let mut announced=HashMap::new();
                     nt::parse_announcements(&s,&mut announced);
-                    let new:Vec<_>=announced.values().filter(|n|wanted(n)&&subscribed.insert((*n).clone())).map(String::as_str).collect();
+                    let new:Vec<_>=announced
+                        .values()
+                        .filter(|n|wanted_with_rules(n, &extra_topics, want_versions)&&subscribed.insert((*n).clone()))
+                        .map(String::as_str)
+                        .collect();
                     if !new.is_empty(){subscribe(&mut ws,1+subscribed.len(),&new,false).await?;}
                     topics.extend(announced);
                 },
@@ -486,8 +540,13 @@ async fn session(
                             }
                         } else if name.ends_with("/RealOutputs/Console"){
                             if let Some(s)=v.as_str(){d.console(s,0,now);}
-                        } else if let Some(b)=v.as_bool(){d.boolean(name,b,now);}
-                        else if let Some(n)=v.as_f64().or_else(||v.as_i64().map(|x|x as f64)){d.number(name,n,now);}
+                        } else if let Some(s) = v.as_str() {
+                            d.text(name, s);
+                        } else if let Some(b)=v.as_bool(){
+                            d.boolean(name,b,now);
+                        } else if let Some(n)=v.as_f64().or_else(||v.as_i64().map(|x|x as f64)){
+                            d.number(name,n,now);
+                        }
                     }
                 },
                 _=>{}

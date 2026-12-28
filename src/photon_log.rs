@@ -307,6 +307,21 @@ pub fn for_match(
     out
 }
 
+/// The coprocessor logs overlapping a non-Match time window (such as Prematch), requiring a
+/// valid coprocessor clock so unclocked logs from other sessions are not falsely matched.
+pub fn for_window(sessions: &[Arc<PvSession>], window: (i64, i64)) -> Vec<Arc<PvSession>> {
+    if window.0 <= 0 && window.1 <= 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<Arc<PvSession>> = sessions
+        .iter()
+        .filter(|s| s.clock_ok() && s.start <= window.1 + 60 && s.end >= window.0 - 60)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.file_name().cmp(b.file_name()));
+    out
+}
+
 // --- lining up clocks ------------------------------------------------------------------------
 
 /// Seconds to add to a coprocessor time to get robot (unix) time. Chosen so the most of the

@@ -24,7 +24,7 @@ const ACTIONS: [&str; 8] = [
     "Comms disable",
     "Code crash",
     "Robot program restarted",
-    "Mixed firmware",
+    "Phoenix device firmware",
 ];
 
 #[derive(Default)]
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(sim.diag.requests.load(Ordering::Relaxed), 0);
         // Pit + enabled so a timestamp reset triggers "Robot program restarted".
         nt.set("/FMSInfo/FMSControlData", Val::Int(1));
-        let clean = wait(&|s| s.observed.contains("Mixed firmware"));
+        let clean = wait(&|s| s.observed.contains("Phoenix device firmware"));
         assert!(clean.failures.is_empty());
         for (i, label) in ACTIONS.iter().enumerate() {
             sim.inject(&nt, i);
@@ -202,7 +202,56 @@ mod tests {
         assert_eq!(requests, sim.diag.requests.load(Ordering::Relaxed));
         assert!(nt.client_value("/PenguinQuality/Verdict").is_none());
         nt.set("/FMSInfo/FMSControlData", Val::Int(0));
-        wait(&|s| s.fms == Some(false) && s.observed.contains("Mixed firmware"));
+        wait(&|s| s.fms == Some(false) && s.observed.contains("Phoenix device firmware"));
+        nt.set_online(false);
+    }
+
+    #[test]
+    fn live_sim_detects_nt4_firmware_and_version_mismatch_with_diag_port_zero() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let nt = NtServer::start(addr.port());
+        nt.set("/FMSInfo/FMSControlData", Val::Int(0));
+        nt.set(
+            "/AdvantageKit/SystemStats/OS/Version",
+            Val::Str("limelightosr-2027.0.0-beta15".into()),
+        );
+        nt.set(
+            "/PenguinQuality/Versions/wpilib",
+            Val::Str("2026.2.1".into()),
+        );
+        nt.set(
+            "/PenguinQuality/Firmware/TalonFX-1",
+            Val::Str("26.70.0.0".into()),
+        );
+        nt.set(
+            "/PenguinQuality/Firmware/TalonFX-2",
+            Val::Str("26.70.0.0".into()),
+        );
+        nt.set(
+            "/PenguinQuality/Firmware/TalonFX-54",
+            Val::Str("26.3.0.0".into()),
+        );
+        let (tx, rx) = mpsc::channel();
+        // diag_port = 0: NEVER touches port 1250!
+        std::thread::spawn(move || watch(&addr.to_string(), 0, |s| tx.send(s.clone()).is_ok()));
+        let start = Instant::now();
+        loop {
+            let s = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let has_os = s
+                .failures
+                .iter()
+                .any(|f| f.starts_with("Robot OS image version"));
+            let has_fw = s
+                .failures
+                .iter()
+                .any(|f| f.starts_with("Phoenix device firmware") && f.contains("TalonFX-54"));
+            if has_os && has_fw {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "{s:?}");
+        }
         nt.set_online(false);
     }
 }

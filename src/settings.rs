@@ -189,3 +189,15 @@ pub fn resolve_deploy_with_source(cli_deploy: Option<&Path>) -> Option<(PathBuf,
 pub fn resolve_deploy_dir(cli_deploy: Option<&Path>) -> Option<PathBuf> {
     resolve_deploy_with_source(cli_deploy).map(|(p, _)| p)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_watch_diag_defaults_to_false_for_systemcore_safety() {
+        assert!(!Settings::default().live_watch_diag);
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.live_watch_diag);
+    }
+}

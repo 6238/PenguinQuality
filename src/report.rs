@@ -11,9 +11,22 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use crate::timeline::{self, Timeline, TimelineReport};
+use crate::versions::{self, VersionExpect, VersionInventory, VersionVerdict};
 use crate::wiring::{self, Diagnosis};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Embedded smart default Rules used whenever no `rules.yaml` is found on the robot or deploy cache.
+pub const BUILTIN_RULES_YAML: &str = include_str!("../rules/builtin.yaml");
+
+/// Where the active Ruleset was loaded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulesSource {
+    Override,
+    RobotCache,
+    BuiltinDefault,
+}
 
 pub const PREMATCH_REPORT: &str = "prematch.json";
 pub const POSTMATCH_REPORT: &str = "postmatch.json";
@@ -50,6 +63,14 @@ pub fn parse_ruleset(text: &str) -> Result<Ruleset> {
     }
     ruleset.compile_rules()?;
     Ok(ruleset)
+}
+
+/// Load the embedded built-in default Ruleset (covers Prematch, Postmatch, Live Watch, and
+/// version/firmware checks out of the box).
+pub fn builtin_ruleset() -> Ruleset {
+    let mut rs = parse_ruleset(BUILTIN_RULES_YAML).expect("built-in rules/builtin.yaml must parse");
+    rs.using_builtin = true;
+    rs
 }
 
 #[derive(Debug, Default)]
@@ -380,10 +401,43 @@ pub struct Ruleset {
     enabled_field: Option<String>,
     #[serde(default)]
     only_when_enabled: bool,
+    /// When `None` (default), older `rules.yaml` files that define no `when: live` rules fall
+    /// back to the built-in Live Watch rules. Set `live_defaults: false` to disable Live Watch
+    /// rules completely when none are listed.
+    #[serde(default)]
+    pub live_defaults: Option<bool>,
     rules: Vec<Rule>,
     /// Folder the rules file came from (the Deploy Directory), for finding the robot project.
     #[serde(skip)]
     dir: Option<PathBuf>,
+    /// True when loaded from the embedded built-in default ruleset (no `rules.yaml` on disk).
+    #[serde(skip)]
+    pub using_builtin: bool,
+}
+
+impl Ruleset {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    pub fn set_dir(&mut self, dir: Option<PathBuf>) {
+        self.dir = dir;
+    }
+
+    /// True if this Ruleset explicitly defines at least one Live Watch rule (`when: live` / `all`).
+    pub fn has_live_rules(&self) -> bool {
+        self.rules.iter().any(|r| r.applies.runs_live())
+    }
+
+    /// Whether Live Watch should fall back to built-in Live Watch rules for this Ruleset
+    /// (true when `rules.yaml` has no `when: live` rules and `live_defaults != Some(false)`).
+    pub fn uses_builtin_live_fallback(&self) -> bool {
+        !self.has_live_rules() && self.live_defaults != Some(false)
+    }
 }
 
 const VAR_VALUE: u64 = 1 << 0;
@@ -496,6 +550,20 @@ impl Ruleset {
     fn compile_rules(&mut self) -> Result<()> {
         let mut dedup: HashMap<String, Arc<CompiledExpr>> = HashMap::new();
         for rule in &mut self.rules {
+            if let Some(explicit) = rule.when_raw {
+                rule.applies = explicit;
+            } else if rule.check.is_live_only() {
+                rule.applies = RuleWhen::LIVE;
+            } else {
+                rule.applies = RuleWhen::BOTH;
+            }
+            if rule.check == CheckKind::Versions && rule.version_components().is_empty() {
+                return Err(format!(
+                    "rule '{}': versions check requires component or components",
+                    rule.id
+                )
+                .into());
+            }
             if rule.check == CheckKind::Friction {
                 if rule.motors.is_empty() {
                     return Err(format!("rule '{}': friction needs motors", rule.id).into());
@@ -585,18 +653,19 @@ pub enum SampleWindow {
 pub struct Rule {
     pub id: String,
     pub title: String,
+    #[allow(dead_code)]
     #[serde(default)]
     severity: Severity,
-    field: Option<String>,
+    pub(crate) field: Option<String>,
     #[serde(default)]
-    fields: Vec<String>,
+    pub(crate) fields: Vec<String>,
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
     sources: Vec<String>,
-    check: CheckKind,
-    op: Option<Op>,
-    value: Option<f64>,
+    pub(crate) check: CheckKind,
+    pub(crate) op: Option<Op>,
+    pub(crate) value: Option<f64>,
     #[serde(default)]
     expr: Option<String>,
     #[serde(skip)]
@@ -605,19 +674,42 @@ pub struct Rule {
     window: Option<SampleWindow>,
     when_enabled: Option<bool>,
     #[serde(rename = "when", default)]
-    applies: RuleWhen,
+    when_raw: Option<RuleWhen>,
+    #[serde(skip)]
+    pub(crate) applies: RuleWhen,
     /// Only run this Prematch Rule for a matching Utility Mode (case-insensitive).
     #[serde(default)]
     utility_mode: Option<String>,
     #[serde(default)]
     utility_modes: Vec<String>,
     #[serde(default)]
-    on_missing: OnMissing,
-    note: Option<String>,
+    pub(crate) on_missing: OnMissing,
+    pub(crate) note: Option<String>,
     /// `photon`: when this Rule fails in a Match, explain each failure from the PhotonVision
     /// coprocessor's own logs (lost power, crashed, network, camera).
     #[serde(default)]
     explain: Option<String>,
+    /// `versions`: single component to verify (e.g. `os_image`, `java`, `photonvision`, `phoenix_firmware`).
+    #[serde(default)]
+    pub(crate) component: Option<String>,
+    /// `versions`: multiple components to verify under one Rule.
+    #[serde(default)]
+    pub(crate) components: Vec<String>,
+    /// `versions`: expectations (`match`, `year_of`, `compatible_with`, `pinned`, `min`, `min_of`, `same_per_model`, ...).
+    #[serde(default)]
+    pub(crate) expect: VersionExpect,
+    /// Live Watch (`never_answered`, `device_dropout`): seconds before latching failure.
+    #[serde(default)]
+    pub(crate) timeout_s: Option<f64>,
+    /// Live Watch (`comms_disable`): grace window (ms) after disable before DS detach is ignored.
+    #[serde(default)]
+    pub(crate) grace_ms: Option<u64>,
+    /// Live Watch (`device_dropout`): consecutive missing opt-in diag scans before failing.
+    #[serde(default)]
+    pub(crate) missing_scans: Option<u8>,
+    /// Live Watch: optional case-insensitive substrings to ignore for subject matching.
+    #[serde(default)]
+    pub(crate) ignore_patterns: Vec<String>,
     min_amps: Option<f64>,
     min_drop_volts: Option<f64>,
     max_current_cv: Option<f64>,
@@ -680,7 +772,7 @@ impl FrictionMotor {
 }
 
 impl Rule {
-    fn field_names(&self) -> Vec<&str> {
+    pub(crate) fn field_names(&self) -> Vec<&str> {
         let mut names = Vec::new();
         if let Some(f) = self.field.as_deref() {
             names.push(f);
@@ -697,6 +789,23 @@ impl Rule {
             }
         }
         names
+    }
+
+    pub(crate) fn version_components(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(c) = &self.component {
+            let norm = versions::normalize_component_name(c);
+            if !norm.is_empty() {
+                out.push(norm);
+            }
+        }
+        for c in &self.components {
+            let norm = versions::normalize_component_name(c);
+            if !norm.is_empty() && !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+        out
     }
 
     fn source_names(&self) -> Vec<&str> {
@@ -770,29 +879,112 @@ impl ReportKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleWhen {
-    Prematch,
-    Postmatch,
-    #[default]
-    Both,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleWhen {
+    pub prematch: bool,
+    pub postmatch: bool,
+    pub live: bool,
+}
+
+impl Default for RuleWhen {
+    fn default() -> Self {
+        Self::BOTH
+    }
 }
 
 impl RuleWhen {
-    fn runs(self, kind: ReportKind) -> bool {
-        match (self, kind) {
-            (Self::Both, _) => true,
-            (Self::Prematch, ReportKind::Prematch) => true,
-            (Self::Postmatch, ReportKind::Postmatch) => true,
-            _ => false,
+    pub const PREMATCH: Self = Self {
+        prematch: true,
+        postmatch: false,
+        live: false,
+    };
+    pub const POSTMATCH: Self = Self {
+        prematch: false,
+        postmatch: true,
+        live: false,
+    };
+    pub const BOTH: Self = Self {
+        prematch: true,
+        postmatch: true,
+        live: false,
+    };
+    pub const LIVE: Self = Self {
+        prematch: false,
+        postmatch: false,
+        live: true,
+    };
+    pub const ALL: Self = Self {
+        prematch: true,
+        postmatch: true,
+        live: true,
+    };
+
+    pub fn runs(self, kind: ReportKind) -> bool {
+        match kind {
+            ReportKind::Prematch => self.prematch,
+            ReportKind::Postmatch => self.postmatch,
+        }
+    }
+
+    pub fn runs_live(self) -> bool {
+        self.live
+    }
+
+    pub fn runs_offline(self) -> bool {
+        self.prematch || self.postmatch
+    }
+
+    fn from_token(s: &str) -> std::result::Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "prematch" => Ok(Self::PREMATCH),
+            "postmatch" => Ok(Self::POSTMATCH),
+            "both" => Ok(Self::BOTH),
+            "live" | "live_watch" => Ok(Self::LIVE),
+            "all" => Ok(Self::ALL),
+            other => Err(format!(
+                "unknown when: '{other}' (expected prematch, postmatch, both, live, or all)"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RuleWhen {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawWhen {
+            One(String),
+            Many(Vec<String>),
+        }
+        match RawWhen::deserialize(deserializer)? {
+            RawWhen::One(s) => RuleWhen::from_token(&s).map_err(serde::de::Error::custom),
+            RawWhen::Many(list) => {
+                if list.is_empty() {
+                    return Err(serde::de::Error::custom("when list cannot be empty"));
+                }
+                let mut acc = RuleWhen {
+                    prematch: false,
+                    postmatch: false,
+                    live: false,
+                };
+                for item in list {
+                    let w = RuleWhen::from_token(&item).map_err(serde::de::Error::custom)?;
+                    acc.prematch |= w.prematch;
+                    acc.postmatch |= w.postmatch;
+                    acc.live |= w.live;
+                }
+                Ok(acc)
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum CheckKind {
+pub(crate) enum CheckKind {
     Min,
     Max,
     Last,
@@ -805,15 +997,38 @@ enum CheckKind {
     Wiring,
     CanIds,
     Friction,
-    /// The coprocessor's PhotonVision version against the robot code's PhotonLib.
+    /// Legacy alias for `check: versions` on `photonvision` vs `photonlib`.
     PhotonVersion,
+    /// Unified version & firmware checks across OS image, WPILib, Java, PhotonVision, and Phoenix devices.
+    Versions,
     /// Errors the Driver Station logged (`DS:/Dscomm/Console/ErrorInfo`), Postmatch only.
     DsErrors,
+    /// Live Watch checks (also configurable in `rules.yaml` with `when: live`).
+    NeverAnswered,
+    DeviceDropout,
+    Brownout,
+    CanBusOff,
+    CommsDisable,
+    CodeCrash,
+}
+
+impl CheckKind {
+    pub(crate) fn is_live_only(self) -> bool {
+        matches!(
+            self,
+            Self::NeverAnswered
+                | Self::DeviceDropout
+                | Self::Brownout
+                | Self::CanBusOff
+                | Self::CommsDisable
+                | Self::CodeCrash
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Op {
+pub(crate) enum Op {
     Gte,
     Lte,
     Gt,
@@ -823,7 +1038,7 @@ enum Op {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
-enum OnMissing {
+pub(crate) enum OnMissing {
     Skip,
     #[default]
     Fail,
@@ -1323,10 +1538,12 @@ struct EvalCache {
     numeric: HashMap<(String, WindowKey), Option<NumericStats>>,
     bools: HashMap<(String, WindowKey), Option<BoolStats>>,
     hoots: Option<std::result::Result<Vec<LoadedHoot>, String>>,
+    hoot_firmware: Option<std::result::Result<Vec<versions::DeviceFirmware>, String>>,
     path_res: HashMap<PathResKey, (Vec<PathResEntry>, Vec<String>)>,
     source_cov: HashMap<String, timeline::SourceCoverage>,
     reboot: Option<timeline::RebootStats>,
     hoot_scans: Option<std::result::Result<Vec<wiring::HootScan>, String>>,
+    version_inventory: VersionInventory,
 }
 
 struct TimelineEvalCtx<'a> {
@@ -1346,7 +1563,6 @@ const EARLY_REBOOT_MARGIN_S: i64 = 30;
 pub struct RuleResult {
     pub rule_id: String,
     pub title: String,
-    severity: Severity,
     pub verdict: Verdict,
     pub detail: String,
     pub note: Option<String>,
@@ -1367,6 +1583,8 @@ pub struct RuleResult {
 pub struct Report {
     pub log_path: PathBuf,
     pub ruleset_name: String,
+    /// True when built-in default Rules were used (no `rules.yaml` found).
+    pub using_builtin_rules: bool,
     pub event: Option<String>,
     pub match_number: Option<String>,
     pub enabled_s: Option<f64>,
@@ -1377,6 +1595,8 @@ pub struct Report {
     pub enabled_unix: Vec<(f64, f64)>,
     /// Autonomous enabled time in the window, as unix seconds.
     pub auto_unix: Vec<(f64, f64)>,
+    /// Version & firmware inventory collected from log/deploy/hoot/PV/DS sources.
+    pub(crate) version_inventory: VersionInventory,
 }
 
 impl Report {
@@ -1460,6 +1680,9 @@ pub struct SavedReport {
     /// Every number a Rule measured (passing or not), kept so later Reports can compare.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measurements: Vec<SavedMeasurement>,
+    /// True when built-in default Rules were used because no `rules.yaml` was present.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub using_builtin_rules: bool,
 }
 
 /// One measured number from one Rule, e.g. `friction` / "Hopper indexer i_static_a".
@@ -1636,6 +1859,7 @@ impl SavedReport {
                 })
                 .filter(|m| m.value.is_finite())
                 .collect(),
+            using_builtin_rules: report.using_builtin_rules,
         }
     }
 
@@ -1656,10 +1880,11 @@ impl SavedReport {
 
 pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Report> {
     let needs_timeline = ruleset.rules.iter().any(|r| {
-        matches!(
-            r.check,
-            CheckKind::Reboot | CheckKind::SourceGap | CheckKind::CanIds
-        )
+        r.applies.runs_offline()
+            && matches!(
+                r.check,
+                CheckKind::Reboot | CheckKind::SourceGap | CheckKind::CanIds | CheckKind::Versions
+            )
     });
     let tl = if needs_timeline {
         path.parent().map(timeline::scan_dir_readonly)
@@ -1679,19 +1904,182 @@ pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Rep
     };
     let mut report =
         evaluate_log_filtered(path, ruleset, names, None, None, None, tl_ctx.as_ref())?;
-    if let Some(ctx) = tl_ctx.filter(|_| ruleset.rules.iter().any(|r| r.check == CheckKind::CanIds))
-    {
-        ds_errors_from_logs(
-            &mut report,
-            &[(path.to_owned(), 0, 0)],
-            ctx.timeline,
-            ruleset,
-            names,
-            ctx.start,
-            Some(ctx.end),
-        );
+    if let Some(ctx) = tl_ctx.as_ref() {
+        if ruleset.rules.iter().any(|r| {
+            r.applies.runs_offline()
+                && matches!(r.check, CheckKind::Versions | CheckKind::PhotonVersion)
+        }) {
+            if let Some(day) = path.parent() {
+                enrich_versions_from_photon_window(
+                    &mut report,
+                    day,
+                    ruleset,
+                    (ctx.start, ctx.end),
+                );
+            }
+        }
+        if ruleset.rules.iter().any(|r| {
+            r.applies.runs_offline() && matches!(r.check, CheckKind::CanIds | CheckKind::Versions)
+        }) {
+            ds_errors_from_logs(
+                &mut report,
+                &[(path.to_owned(), 0, 0)],
+                ctx.timeline,
+                ruleset,
+                names,
+                ctx.start,
+                Some(ctx.end),
+            );
+        }
     }
     Ok(report)
+}
+
+fn is_version_wpilog_field(name: &str) -> bool {
+    name == GIT_SHA_FIELD
+        || name == "/RealMetadata/GitDirty"
+        || name == "/RealMetadata/GitBranch"
+        || versions::parse_version_topic(name).is_some()
+        || versions::parse_firmware_topic(name).is_some()
+        || versions::parse_phoenix_version_signal(name).is_some()
+        || versions::is_photonvision_version_topic(name)
+}
+
+fn collect_log_versions(
+    log: &LogData,
+    ruleset: &Ruleset,
+    names: &Names,
+    wpilog: &Path,
+    needs_hoot_firmware: bool,
+    cache: &mut EvalCache,
+) -> VersionInventory {
+    let mut inv = VersionInventory::default();
+
+    // 1. Direct version topics from the AdvantageKit/WPILib log.
+    let mut fw_parts = versions::FirmwarePartsAccumulator::default();
+    for (key, series) in &log.series {
+        if versions::is_photonvision_version_topic(key) {
+            if let Some(v) = series.last_text() {
+                inv.add_photonvision(key.clone(), v);
+            }
+            continue;
+        }
+        if let Some(comp) = versions::parse_version_topic(key) {
+            if let Some(v) = series.last_text() {
+                inv.set_component(comp, v);
+            }
+            continue;
+        }
+        if let Some((model, id, dev_key)) = versions::parse_firmware_topic(key) {
+            if let Some(v) = series.last_text() {
+                inv.add_device_firmware(versions::DeviceFirmware {
+                    model,
+                    id,
+                    bus: None,
+                    key: dev_key,
+                    version: v,
+                });
+            }
+            continue;
+        }
+        if let Some((model, id, part)) = versions::parse_phoenix_version_signal(key) {
+            let nums = series.as_numeric_cow();
+            if let Some(&(_, last_val)) = nums.last() {
+                let display = id
+                    .and_then(|can| names.can_device(can, "all networks").map(|d| d.name.clone()))
+                    .unwrap_or_else(|| match id {
+                        Some(can) => format!("{model}-{can}"),
+                        None => model.clone(),
+                    });
+                fw_parts.record(None, model, id, display, part, last_val);
+            }
+        }
+    }
+    for dev in fw_parts.devices() {
+        inv.add_device_firmware(dev);
+    }
+
+    // 2. Deploy manifest (`pq-versions.json`), SSH `robot-info.json`, `build.gradle`, `vendordeps/`.
+    let sha = last_text(log, Some(GIT_SHA_FIELD));
+    let deploy_inv = versions::collect_from_deploy(ruleset.dir.as_deref(), sha.as_deref());
+    inv.merge_fallback(&deploy_inv);
+
+    // 3. Phoenix `.hoot` device firmware signals (Major/Minor/Bugfix/Build via owlet).
+    if needs_hoot_firmware {
+        match load_hoot_firmware_cached(wpilog, names, cache) {
+            Ok(devs) => {
+                for d in devs {
+                    inv.add_device_firmware(d.clone());
+                }
+            }
+            Err(err) => {
+                inv.source_errors
+                    .entry("phoenix_firmware".into())
+                    .or_insert(err);
+            }
+        }
+    }
+
+    inv
+}
+
+fn load_hoot_firmware_cached<'a>(
+    wpilog: &Path,
+    names: &Names,
+    cache: &'a mut EvalCache,
+) -> std::result::Result<&'a [versions::DeviceFirmware], String> {
+    if cache.hoot_firmware.is_none() {
+        let loaded = (|| -> std::result::Result<Vec<versions::DeviceFirmware>, String> {
+            let hoots = recording_hoots(wpilog);
+            if hoots.is_empty() {
+                return Err("no .hoot files for firmware check".into());
+            }
+            let multi_bus = hoots.len() > 1;
+            let mut acc = versions::FirmwarePartsAccumulator::default();
+            for hoot in &hoots {
+                let converted = crate::owlet::convert(&hoot.path)
+                    .map_err(|err| format!("converting {}: {err}", hoot.file_name))?;
+                let log = read_wpilog_with(&converted, versions::is_hoot_version_key)
+                    .map_err(|err| format!("reading converted {}: {err}", hoot.file_name))?;
+                for (key, series) in &log.series {
+                    let Some((model, id, part)) = versions::parse_phoenix_version_signal(key)
+                    else {
+                        continue;
+                    };
+                    let nums = series.as_numeric_cow();
+                    // Prefer the last non-zero value if present, else last value.
+                    let val = nums
+                        .iter()
+                        .rev()
+                        .find(|&&(_, v)| v.is_finite() && v != 0.0)
+                        .or_else(|| nums.last())
+                        .map(|&(_, v)| v);
+                    let Some(val) = val else { continue };
+                    let display = id
+                        .and_then(|can| names.can_device(can, &hoot.bus).map(|d| d.name.clone()))
+                        .unwrap_or_else(|| match id {
+                            Some(can) if multi_bus => format!("{} {model}-{can}", hoot.bus),
+                            Some(can) => format!("{model}-{can}"),
+                            None => model.clone(),
+                        });
+                    acc.record(
+                        Some(hoot.bus.clone()),
+                        model,
+                        id,
+                        display,
+                        part,
+                        val,
+                    );
+                }
+            }
+            Ok(acc.devices())
+        })();
+        cache.hoot_firmware = Some(loaded);
+    }
+    match cache.hoot_firmware.as_ref().unwrap() {
+        Ok(v) => Ok(v.as_slice()),
+        Err(e) => Err(e.clone()),
+    }
 }
 
 fn evaluate_log_filtered(
@@ -1717,11 +2105,15 @@ fn evaluate_log_filtered(
     if let Some(f) = ruleset.header.match_field() {
         wanted.insert(f.to_string());
     }
+    let mut needs_versions = false;
+    let mut needs_hoot_firmware = false;
     for rule in &ruleset.rules {
         if let Some(k) = kind {
             if !rule.applies.runs(k) {
                 continue;
             }
+        } else if !rule.applies.runs_offline() {
+            continue;
         }
         if let Some(mode) = utility_mode {
             if !rule.matches_utility_mode(Some(mode), &[]) {
@@ -1739,6 +2131,16 @@ fn evaluate_log_filtered(
         if rule.check == CheckKind::PhotonVersion && rule.field.is_none() {
             wanted.insert(GIT_SHA_FIELD.into());
         }
+        if rule.check == CheckKind::Versions {
+            needs_versions = true;
+            if rule
+                .version_components()
+                .iter()
+                .any(|c| c == "phoenix_firmware")
+            {
+                needs_hoot_firmware = true;
+            }
+        }
         if rule.check == CheckKind::PathResistance {
             wanted.insert("/PowerDistribution/Voltage".into());
             wanted.insert("/RealOutputs/PDH/Voltage".into());
@@ -1746,7 +2148,13 @@ fn evaluate_log_filtered(
         }
     }
 
-    let log = read_wpilog(path, &wanted)?;
+    let log = if needs_versions {
+        read_wpilog_with(path, |name| {
+            wanted.contains(name) || is_version_wpilog_field(name)
+        })?
+    } else {
+        read_wpilog(path, &wanted)?
+    };
     let enabled = ruleset
         .enabled_field
         .as_ref()
@@ -1786,12 +2194,19 @@ fn evaluate_log_filtered(
         .unwrap_or_default();
 
     let mut cache = EvalCache::default();
+    if needs_versions {
+        cache.version_inventory =
+            collect_log_versions(&log, ruleset, names, path, needs_hoot_firmware, &mut cache);
+    }
+
     let mut results = Vec::new();
     for rule in &ruleset.rules {
         if let Some(k) = kind {
             if !rule.applies.runs(k) {
                 continue;
             }
+        } else if !rule.applies.runs_offline() {
+            continue;
         }
         if !rule.matches_utility_mode(utility_mode, &log_modes) {
             continue;
@@ -1838,6 +2253,7 @@ fn evaluate_log_filtered(
     Ok(Report {
         log_path: path.to_path_buf(),
         ruleset_name: ruleset.name.clone(),
+        using_builtin_rules: ruleset.using_builtin,
         event,
         match_number,
         enabled_s,
@@ -1846,6 +2262,7 @@ fn evaluate_log_filtered(
         results,
         enabled_unix: clock.spans(&display_windows),
         auto_unix: clock.spans(&auto_windows),
+        version_inventory: cache.version_inventory,
     })
 }
 
@@ -2015,15 +2432,61 @@ pub fn load_deploy(deploy: &Path) -> Result<(Ruleset, Names)> {
     Ok((ruleset, names))
 }
 
+/// Load Rules + Names from `deploy` when a `rules.yaml` / `default.yaml` is present, otherwise
+/// automatically fall back to the embedded built-in default Ruleset (still reading `names.yaml`,
+/// `pq-versions.json`, `vendordeps/`, etc. from `deploy` or the robot deploy cache when present).
+pub fn load_deploy_or_builtin(deploy: Option<&Path>) -> Result<(Ruleset, Names, RulesSource)> {
+    if let Some(dir) = deploy {
+        if let Some(rules_path) = rules_path_in_deploy(dir) {
+            let ruleset = load_ruleset(&rules_path)?;
+            let names = load_names(&rules_path, &ruleset)?;
+            let cache = crate::settings::robot_deploy_cache_dir();
+            let source = if dir == cache {
+                RulesSource::RobotCache
+            } else {
+                RulesSource::Override
+            };
+            return Ok((ruleset, names, source));
+        }
+    }
+    let cache = crate::settings::robot_deploy_cache_dir();
+    if deploy.is_none() {
+        if let Some(rules_path) = rules_path_in_deploy(&cache) {
+            let ruleset = load_ruleset(&rules_path)?;
+            let names = load_names(&rules_path, &ruleset)?;
+            return Ok((ruleset, names, RulesSource::RobotCache));
+        }
+    }
+    let mut ruleset = builtin_ruleset();
+    let dir = deploy
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| cache.is_dir().then_some(cache));
+    let names = dir
+        .as_deref()
+        .map(|d| d.join("names.yaml"))
+        .filter(|p| p.is_file())
+        .and_then(|p| fs::read_to_string(&p).ok())
+        .and_then(|t| parse_names(&t).ok())
+        .unwrap_or_default();
+    ruleset.dir = dir;
+    Ok((ruleset, names, RulesSource::BuiltinDefault))
+}
+
 pub fn ruleset_utility_mode_field(ruleset: &Ruleset) -> &str {
     ruleset.header.utility_mode_field()
 }
 
-/// Whether any Prematch Rule in `ruleset` reads `.hoot` files (`wiring` or `path_resistance`).
+/// Whether any Prematch Rule in `ruleset` reads `.hoot` files (`wiring`, `path_resistance`, or
+/// `versions` with `phoenix_firmware`).
 pub fn ruleset_prematch_needs_hoot(ruleset: &Ruleset) -> bool {
     ruleset.rules.iter().any(|r| {
         r.applies.runs(ReportKind::Prematch)
-            && matches!(r.check, CheckKind::Wiring | CheckKind::PathResistance)
+            && (matches!(r.check, CheckKind::Wiring | CheckKind::PathResistance)
+                || (r.check == CheckKind::Versions
+                    && r.version_components()
+                        .iter()
+                        .any(|c| c == "phoenix_firmware")))
     })
 }
 
@@ -2058,8 +2521,10 @@ pub(crate) fn parse_candidate_ruleset(yaml: &str, base: Option<&Ruleset>) -> Res
             .and_then(|b| b.enabled_field.clone())
             .or_else(|| Some("/DriverStation/Enabled".into())),
         only_when_enabled: base.map(|b| b.only_when_enabled).unwrap_or(true),
+        live_defaults: None,
         rules: vec![single],
         dir: base.and_then(|b| b.dir.clone()),
+        using_builtin: false,
     };
     rs.compile_rules()?;
     Ok(rs)
@@ -2118,11 +2583,18 @@ pub fn maybe_write_session_reports(
     session: &Path,
     deploy: &Path,
 ) -> Result<Option<(ReportKind, SavedReport)>> {
+    maybe_write_session_reports_or_builtin(session, Some(deploy))
+}
+
+pub fn maybe_write_session_reports_or_builtin(
+    session: &Path,
+    deploy: Option<&Path>,
+) -> Result<Option<(ReportKind, SavedReport)>> {
     let logs = discover_wpilogs(session)?;
     let Some(wpilog) = logs.first() else {
         return Ok(None);
     };
-    let (ruleset, names) = load_deploy(deploy)?;
+    let (ruleset, names, _) = load_deploy_or_builtin(deploy)?;
     let probe_log = {
         let mut wanted = HashSet::new();
         wanted.insert(ruleset.header.utility_mode_field().to_string());
@@ -2373,6 +2845,11 @@ fn explain_from_photon(
     let wants = report.results.iter().any(|r| {
         rule_of(&r.rule_id).is_some_and(|rule| {
             rule.check == CheckKind::PhotonVersion
+                || (rule.check == CheckKind::Versions
+                    && rule
+                        .version_components()
+                        .iter()
+                        .any(|c| c == "photonvision"))
                 || (r.verdict == Verdict::Fail && rule.explain.as_deref() == Some("photon"))
         })
     });
@@ -2389,7 +2866,9 @@ fn explain_from_photon(
         &found.match_number,
         (unix_start, unix_end.unwrap_or(unix_start)),
     );
+    add_photon_sessions_to_inventory(&mut report.version_inventory, &sessions);
     let enabled = report.enabled_unix.clone();
+    let inv_snapshot = report.version_inventory.clone();
     for r in &mut report.results {
         let Some(rule) = rule_of(&r.rule_id) else {
             continue;
@@ -2397,6 +2876,15 @@ fn explain_from_photon(
         if rule.check == CheckKind::PhotonVersion {
             let lib = r.photonlib.take();
             let (verdict, detail) = photon_version_verdict(&sessions, lib);
+            r.verdict = verdict;
+            r.detail = detail;
+        } else if rule.check == CheckKind::Versions
+            && rule
+                .version_components()
+                .iter()
+                .any(|c| c == "photonvision")
+        {
+            let (verdict, detail) = eval_versions_rule(rule, &inv_snapshot);
             r.verdict = verdict;
             r.detail = detail;
         } else if r.verdict == Verdict::Fail && rule.explain.as_deref() == Some("photon") {
@@ -2430,7 +2918,74 @@ fn explain_from_photon(
     }
 }
 
-/// Share the same time-filtered Driver Station entries between both checks.
+fn add_photon_sessions_to_inventory(
+    inv: &mut VersionInventory,
+    sessions: &[Arc<crate::photon_log::PvSession>],
+) {
+    for (idx, s) in sessions.iter().enumerate() {
+        let Some(v) = &s.version else { continue };
+        let label = s
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("photonvision-{}", idx + 1));
+        inv.add_photonvision(label, v.clone());
+    }
+}
+
+/// Enrich a Prematch or standalone-log Report with PhotonVision logs overlapping `window`.
+fn enrich_versions_from_photon_window(
+    report: &mut Report,
+    day: &Path,
+    ruleset: &Ruleset,
+    window: (i64, i64),
+) {
+    let rule_of = |id: &str| ruleset.rules.iter().find(|r| r.id == id);
+    let wants = report.results.iter().any(|r| {
+        rule_of(&r.rule_id).is_some_and(|rule| {
+            rule.check == CheckKind::PhotonVersion
+                || (rule.check == CheckKind::Versions
+                    && rule
+                        .version_components()
+                        .iter()
+                        .any(|c| c == "photonvision"))
+        })
+    });
+    if !wants {
+        return;
+    }
+    let all = crate::photon_log::sessions_near(day);
+    let sessions = crate::photon_log::for_window(&all, window);
+    if sessions.is_empty() {
+        return;
+    }
+    add_photon_sessions_to_inventory(&mut report.version_inventory, &sessions);
+    let inv_snapshot = report.version_inventory.clone();
+    for r in &mut report.results {
+        let Some(rule) = rule_of(&r.rule_id) else {
+            continue;
+        };
+        if rule.check == CheckKind::PhotonVersion {
+            let lib = r.photonlib.take();
+            let (verdict, detail) = photon_version_verdict(&sessions, lib);
+            r.verdict = verdict;
+            r.detail = detail;
+        } else if rule.check == CheckKind::Versions
+            && rule
+                .version_components()
+                .iter()
+                .any(|c| c == "photonvision")
+        {
+            let (verdict, detail) = eval_versions_rule(rule, &inv_snapshot);
+            r.verdict = verdict;
+            r.detail = detail;
+        }
+    }
+}
+
+/// Share the same time-filtered Driver Station entries between `ds_errors`, `can_ids`, and
+/// `versions` (Phoenix firmware / PhotonVision mismatch alerts).
 fn ds_errors_from_logs(
     report: &mut Report,
     pieces: &[(PathBuf, u64, u64)],
@@ -2443,7 +2998,12 @@ fn ds_errors_from_logs(
     let rules: Vec<&Rule> = ruleset
         .rules
         .iter()
-        .filter(|r| matches!(r.check, CheckKind::DsErrors | CheckKind::CanIds))
+        .filter(|r| {
+            matches!(
+                r.check,
+                CheckKind::DsErrors | CheckKind::CanIds | CheckKind::Versions
+            )
+        })
         .collect();
     let wanted = |id: &str| rules.iter().copied().find(|r| r.id == id);
     if !report.results.iter().any(|r| wanted(&r.rule_id).is_some()) {
@@ -2490,10 +3050,41 @@ fn ds_errors_from_logs(
         }
     }
     entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Feed any Phoenix firmware / PhotonVision version mismatch alerts from DS logs into inventory.
+    let mut added_version_alert = false;
+    for (_, e) in &entries {
+        if let Some(alert) = versions::classify_version_error_text(&e.location, &e.details) {
+            match alert {
+                versions::ConsoleVersionAlert::PhoenixFirmware(msg) => {
+                    report.version_inventory.add_phoenix_alert(msg);
+                    added_version_alert = true;
+                }
+                versions::ConsoleVersionAlert::PhotonVision(msg) => {
+                    report.version_inventory.add_photon_alert(msg);
+                    added_version_alert = true;
+                }
+            }
+        }
+    }
+    let inv_snapshot = if added_version_alert {
+        Some(report.version_inventory.clone())
+    } else {
+        None
+    };
+
     for r in &mut report.results {
         let Some(rule) = wanted(&r.rule_id) else {
             continue;
         };
+        if rule.check == CheckKind::Versions {
+            if let Some(inv) = &inv_snapshot {
+                let (verdict, detail) = eval_versions_rule(rule, inv);
+                r.verdict = verdict;
+                r.detail = detail;
+            }
+            continue;
+        }
         *r = if let Some(error) = &read_error {
             finish_rule(rule, Verdict::Fail, error.clone())
         } else if rule.check == CheckKind::CanIds {
@@ -2508,6 +3099,12 @@ fn ds_errors_from_logs(
             eval_can_ids(rule, names, &files, &entries, read_any)
         } else if read_any {
             eval_ds_errors(rule, &entries)
+        } else if rule.on_missing == OnMissing::Skip {
+            finish_rule(
+                rule,
+                Verdict::Skip,
+                "no Driver Station log for this Match".into(),
+            )
         } else {
             finish_rule(
                 rule,
@@ -2947,7 +3544,16 @@ pub fn ruleset_enabled_field(ruleset: &Ruleset) -> &str {
 }
 
 pub fn maybe_write_day_reports(day: &Path, deploy: &Path) -> Result<Option<SavedReport>> {
-    maybe_write_day_reports_with_open(day, deploy, &HashSet::new())
+    maybe_write_day_reports_with_open_or_builtin(day, Some(deploy), &HashSet::new())
+}
+
+/// Like [`maybe_write_day_reports`], falling back to built-in default Rules when `deploy` is
+/// `None` or has no `rules.yaml`.
+pub fn maybe_write_day_reports_or_builtin(
+    day: &Path,
+    deploy: Option<&Path>,
+) -> Result<Option<SavedReport>> {
+    maybe_write_day_reports_with_open_or_builtin(day, deploy, &HashSet::new())
 }
 
 /// Write any missing Postmatch/Prematch Reports in `day`. For `.wpilog` files listed in
@@ -2959,7 +3565,15 @@ pub fn maybe_write_day_reports_with_open(
     deploy: &Path,
     open_wpilogs: &HashSet<String>,
 ) -> Result<Option<SavedReport>> {
-    let (ruleset, names) = load_deploy(deploy)?;
+    maybe_write_day_reports_with_open_or_builtin(day, Some(deploy), open_wpilogs)
+}
+
+pub fn maybe_write_day_reports_with_open_or_builtin(
+    day: &Path,
+    deploy: Option<&Path>,
+    open_wpilogs: &HashSet<String>,
+) -> Result<Option<SavedReport>> {
+    let (ruleset, names, _) = load_deploy_or_builtin(deploy)?;
     let mut timeline = timeline::rebuild(day)?;
     let logs = discover_wpilogs(day)?;
     let mut matches: Vec<FoundMatch> = Vec::new();
@@ -3080,7 +3694,7 @@ pub fn maybe_write_day_reports_with_open(
             play_start: None,
         });
         let range = [(found.start_us, found.end_us)];
-        let report = evaluate_log_filtered(
+        let mut report = evaluate_log_filtered(
             &found.wpilog,
             &ruleset,
             &names,
@@ -3089,6 +3703,21 @@ pub fn maybe_write_day_reports_with_open(
             Some(&range),
             tl_ctx.as_ref(),
         )?;
+        enrich_versions_from_photon_window(
+            &mut report,
+            day,
+            &ruleset,
+            (unix_start, unix_end.unwrap_or(unix_start)),
+        );
+        ds_errors_from_logs(
+            &mut report,
+            &pieces,
+            &timeline,
+            &ruleset,
+            &names,
+            unix_start,
+            unix_end,
+        );
         let mut saved =
             SavedReport::from_eval(ReportKind::Prematch, &report, Some(found.mode.clone()));
         crate::silence::apply(&mut saved, None, unix_end);
@@ -3292,6 +3921,7 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
     a.enabled_unix.extend(b.enabled_unix);
     a.auto_unix.extend(b.auto_unix);
     a.hoots.extend(b.hoots);
+    a.version_inventory.merge_fallback(&b.version_inventory);
     if a.enabled_s.is_none() {
         a.enabled_s = b.enabled_s;
     } else if let (Some(x), Some(y)) = (a.enabled_s, b.enabled_s) {
@@ -3500,11 +4130,7 @@ fn spans_from_held(
 /// Load Reports from a folder, evaluating and writing the first one if missing.
 pub fn session_with_reports(dir: &Path, deploy: Option<&Path>) -> Result<SessionEntry> {
     if is_day_folder(dir) {
-        if let Some(deploy) = deploy {
-            if deploy.is_dir() {
-                let _ = maybe_write_day_reports(dir, deploy);
-            }
-        }
+        let _ = maybe_write_day_reports_or_builtin(dir, deploy.filter(|d| d.is_dir()));
         if let Some(entry) = scan_day(dir).into_iter().find(|e| e.postmatch.is_some()) {
             return Ok(entry);
         }
@@ -3516,13 +4142,9 @@ pub fn session_with_reports(dir: &Path, deploy: Option<&Path>) -> Result<Session
     if entry.latest_report().is_some() {
         return Ok(entry);
     }
-    let Some(deploy) = deploy else {
-        return Ok(entry);
-    };
-    if !deploy.is_dir() {
-        return Ok(entry);
-    }
-    if let Some((kind, saved)) = maybe_write_session_reports(dir, deploy)? {
+    if let Some((kind, saved)) =
+        maybe_write_session_reports_or_builtin(dir, deploy.filter(|d| d.is_dir()))?
+    {
         match kind {
             ReportKind::Prematch => {
                 entry.kind = "Prematch".into();
@@ -4142,7 +4764,14 @@ fn eval_path_resistance(
     if !cache.path_res.contains_key(&key) {
         let hoots = match load_hoots_cached(wpilog, cache) {
             Ok(h) => h,
-            Err(msg) => return finish_rule(rule, Verdict::Fail, msg),
+            Err(msg) => {
+                let verdict = if rule.on_missing == OnMissing::Skip {
+                    Verdict::Skip
+                } else {
+                    Verdict::Fail
+                };
+                return finish_rule(rule, verdict, msg);
+            }
         };
         let multi_bus = hoots.len() > 1;
         let mut measured: Vec<PathResEntry> = Vec::new();
@@ -4906,6 +5535,19 @@ fn eval_source_gap(
     }
 }
 
+fn eval_versions_rule(rule: &Rule, inv: &VersionInventory) -> (Verdict, String) {
+    let comps = rule.version_components();
+    let on_missing_fail = rule.on_missing == OnMissing::Fail;
+    let (v, detail) = versions::evaluate(&comps, &rule.expect, on_missing_fail, inv);
+    let verdict = match v {
+        VersionVerdict::Pass => Verdict::Pass,
+        VersionVerdict::Fail => Verdict::Fail,
+        VersionVerdict::Skip => Verdict::Skip,
+    };
+    (verdict, detail)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_rule(
     rule: &Rule,
     ruleset: &Ruleset,
@@ -4921,6 +5563,18 @@ fn eval_rule(
     match rule.check {
         CheckKind::Reboot => return eval_reboot(rule, tl_ctx, cache),
         CheckKind::SourceGap => return eval_source_gap(rule, tl_ctx, cache),
+        CheckKind::Versions => {
+            let (verdict, detail) = eval_versions_rule(rule, &cache.version_inventory);
+            return finish_rule(rule, verdict, detail);
+        }
+        CheckKind::NeverAnswered
+        | CheckKind::DeviceDropout
+        | CheckKind::Brownout
+        | CheckKind::CanBusOff
+        | CheckKind::CommsDisable
+        | CheckKind::CodeCrash => {
+            return finish_rule(rule, Verdict::Skip, "live watch rule only".into());
+        }
         _ => {}
     }
     let (windows, window_key) = rule_windows(rule, ruleset, enabled, range, utility_windows);
@@ -5098,7 +5752,6 @@ fn finish_rule_measured(
     RuleResult {
         rule_id: rule.id.clone(),
         title: rule.title.clone(),
-        severity: rule.severity,
         verdict,
         detail,
         note: rule.note.clone(),
@@ -5411,8 +6064,15 @@ fn check_field_cached(
         | CheckKind::Wiring
         | CheckKind::Friction
         | CheckKind::PhotonVersion
+        | CheckKind::Versions
         | CheckKind::CanIds
-        | CheckKind::DsErrors => {
+        | CheckKind::DsErrors
+        | CheckKind::NeverAnswered
+        | CheckKind::DeviceDropout
+        | CheckKind::Brownout
+        | CheckKind::CanBusOff
+        | CheckKind::CommsDisable
+        | CheckKind::CodeCrash => {
             unreachable!("not a per-field check")
         }
     }
@@ -5559,8 +6219,15 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
         | CheckKind::Wiring
         | CheckKind::Friction
         | CheckKind::PhotonVersion
+        | CheckKind::Versions
         | CheckKind::CanIds
-        | CheckKind::DsErrors => {
+        | CheckKind::DsErrors
+        | CheckKind::NeverAnswered
+        | CheckKind::DeviceDropout
+        | CheckKind::Brownout
+        | CheckKind::CanBusOff
+        | CheckKind::CommsDisable
+        | CheckKind::CodeCrash => {
             unreachable!("not a per-field check")
         }
     }
@@ -5591,8 +6258,15 @@ fn check_label(check: CheckKind) -> &'static str {
         | CheckKind::Wiring
         | CheckKind::Friction
         | CheckKind::PhotonVersion
+        | CheckKind::Versions
         | CheckKind::CanIds
-        | CheckKind::DsErrors => "",
+        | CheckKind::DsErrors
+        | CheckKind::NeverAnswered
+        | CheckKind::DeviceDropout
+        | CheckKind::Brownout
+        | CheckKind::CanBusOff
+        | CheckKind::CommsDisable
+        | CheckKind::CodeCrash => "",
     }
 }
 
@@ -5744,7 +6418,11 @@ pub fn print_report(report: &Report) {
 
     println!("Penguin Quality");
     println!("{}", color_line(overall, &format!("Verdict:  {overall}")));
-    println!("Ruleset:  {}", report.ruleset_name);
+    if report.using_builtin_rules {
+        println!("Ruleset:  {} (built-in defaults — no rules.yaml found)", report.ruleset_name);
+    } else {
+        println!("Ruleset:  {}", report.ruleset_name);
+    }
     println!("Match:    {match_label}");
     println!("Log:      {}", report.log_path.display());
     if !report.hoots.is_empty() {
@@ -5770,28 +6448,19 @@ pub fn print_report(report: &Report) {
     println!();
 
     let mut fails = 0;
-    let mut warns = 0;
     let mut passes = 0;
     let mut skips = 0;
     for result in &report.results {
-        let tag = match (result.verdict, result.severity) {
-            (Verdict::Fail, Severity::Fail) => {
+        let tag = match result.verdict {
+            Verdict::Fail => {
                 fails += 1;
                 "FAIL"
             }
-            (Verdict::Fail, Severity::Warn) => {
-                warns += 1;
-                "WARN"
-            }
-            (Verdict::Fail, Severity::Info) => {
-                warns += 1;
-                "INFO"
-            }
-            (Verdict::Pass, _) => {
+            Verdict::Pass => {
                 passes += 1;
                 "PASS"
             }
-            (Verdict::Skip, _) => {
+            Verdict::Skip => {
                 skips += 1;
                 "SKIP"
             }
@@ -5807,7 +6476,7 @@ pub fn print_report(report: &Report) {
     }
     println!();
     println!(
-        "Score: {} fail, {warns} warn, {} pass, {skips} skip",
+        "Score: {} fail, {} pass, {skips} skip",
         paint(RED, &fails.to_string()),
         paint(GREEN, &passes.to_string())
     );
@@ -5941,11 +6610,19 @@ mod tests {
             compiled_expr: None,
             window: None,
             when_enabled: Some(true),
-            applies: RuleWhen::Both,
+            when_raw: None,
+            applies: RuleWhen::BOTH,
             utility_mode: None,
             utility_modes: Vec::new(),
             on_missing: OnMissing::Skip,
             note: None,
+            component: None,
+            components: Vec::new(),
+            expect: VersionExpect::default(),
+            timeout_s: None,
+            grace_ms: None,
+            missing_scans: None,
+            ignore_patterns: Vec::new(),
             min_amps: None,
             min_drop_volts: None,
             max_current_cv: None,
@@ -5981,11 +6658,19 @@ mod tests {
             compiled_expr: None,
             window: None,
             when_enabled: Some(true),
-            applies: RuleWhen::Both,
+            when_raw: None,
+            applies: RuleWhen::BOTH,
             utility_mode: None,
             utility_modes: Vec::new(),
             on_missing: OnMissing::Skip,
             note: None,
+            component: None,
+            components: Vec::new(),
+            expect: VersionExpect::default(),
+            timeout_s: None,
+            grace_ms: None,
+            missing_scans: None,
+            ignore_patterns: Vec::new(),
             min_amps: None,
             min_drop_volts: None,
             max_current_cv: None,
@@ -6553,6 +7238,7 @@ rules:
         let report = Report {
             log_path: PathBuf::new(),
             ruleset_name: String::new(),
+            using_builtin_rules: false,
             event: None,
             match_number: None,
             enabled_s: None,
@@ -6561,6 +7247,7 @@ rules:
             results: Vec::new(),
             enabled_unix: vec![(1000.0, 1020.0), (1021.0, 1160.0)],
             auto_unix: vec![(1000.0, 1020.0)],
+            version_inventory: VersionInventory::default(),
         };
         let clock = report.clock().unwrap();
         assert_eq!(clock.length_s, 160.0);
@@ -6616,7 +7303,9 @@ rules:
             },
             enabled_field: None,
             only_when_enabled: true,
+            live_defaults: None,
             rules: vec![],
+            using_builtin: false,
         };
         let spans = match_spans(&log, &ruleset);
         assert_eq!(spans.len(), 2);
@@ -6655,7 +7344,9 @@ rules:
             },
             enabled_field: None,
             only_when_enabled: true,
+            live_defaults: None,
             rules: vec![],
+            using_builtin: false,
         };
         assert!(match_spans(&log, &ruleset).is_empty());
     }
@@ -7453,5 +8144,243 @@ rules:
         assert!(!ruleset.rules[1].matches_utility_mode(Some("SelfTestFeedforward"), &[]));
         assert!(ruleset.rules[1].matches_utility_mode(None, &["SelfTestFriction".into()]));
         assert!(!ruleset.rules[0].matches_utility_mode(None, &["SelfTestFriction".into()]));
+    }
+
+    #[test]
+    fn builtin_and_default_rules_cover_prematch_postmatch_live_and_versions() {
+        let builtin = builtin_ruleset();
+        assert!(builtin.using_builtin);
+        assert!(builtin.rules.iter().any(|r| r.applies.runs(ReportKind::Prematch)));
+        assert!(builtin.rules.iter().any(|r| r.applies.runs(ReportKind::Postmatch)));
+        assert!(builtin.has_live_rules());
+        assert!(!builtin.uses_builtin_live_fallback());
+        for id in [
+            "os_image_version",
+            "java_version",
+            "photon_version",
+            "phoenix_firmware",
+            "live_never_answered",
+            "live_device_dropout",
+            "live_brownout",
+            "live_can_bus_off",
+            "live_comms_disable",
+            "live_code_crash",
+            "live_reboot",
+        ] {
+            assert!(
+                builtin.rules.iter().any(|r| r.id == id),
+                "missing builtin rule {id}"
+            );
+        }
+
+        let default_yaml = include_str!("../rules/default.yaml");
+        let parsed_default = parse_ruleset(default_yaml).expect("rules/default.yaml must parse");
+        assert!(!parsed_default.using_builtin);
+        assert!(parsed_default.has_live_rules());
+    }
+
+    #[test]
+    fn unified_when_accepts_scalars_lists_and_live_defaults() {
+        let rs = parse_ruleset(
+            r#"
+name: unified
+rules:
+  - id: r_pre
+    title: Pre
+    field: /A
+    check: always_true
+    when: prematch
+  - id: r_live_implicit
+    title: Implicit Live
+    check: brownout
+  - id: r_all
+    title: All
+    check: versions
+    component: os_image
+    expect:
+      year_of: wpilib
+    when: all
+  - id: r_list
+    title: List
+    field: /B
+    check: always_true
+    when: [prematch, live]
+"#,
+        )
+        .unwrap();
+        assert_eq!(rs.rules[0].applies, RuleWhen::PREMATCH);
+        assert_eq!(rs.rules[1].applies, RuleWhen::LIVE);
+        assert_eq!(rs.rules[2].applies, RuleWhen::ALL);
+        assert_eq!(
+            rs.rules[3].applies,
+            RuleWhen {
+                prematch: true,
+                postmatch: false,
+                live: true
+            }
+        );
+    }
+
+    #[test]
+    fn load_deploy_or_builtin_honors_robot_rules_and_falls_back_when_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "pq-load-deploy-fallback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let empty_deploy = root.join("empty_deploy");
+        let custom_deploy = root.join("custom_deploy");
+        fs::create_dir_all(&empty_deploy).unwrap();
+        fs::create_dir_all(&custom_deploy).unwrap();
+        fs::write(
+            empty_deploy.join("names.yaml"),
+            "devices:\n  - name: FL Drive\n    can: 11\n    bus: rio\n",
+        )
+        .unwrap();
+
+        let (rs, names, src) = load_deploy_or_builtin(Some(&empty_deploy)).unwrap();
+        assert_eq!(src, RulesSource::BuiltinDefault);
+        assert!(rs.using_builtin);
+        assert_eq!(names.named_devices().len(), 1);
+        assert_eq!(names.named_devices()[0].name, "FL Drive");
+
+        fs::write(
+            custom_deploy.join("rules.yaml"),
+            "name: Team Custom\nrules:\n  - id: batt\n    title: Batt\n    field: /Batt\n    check: min\n    op: gte\n    value: 10.0\n",
+        )
+        .unwrap();
+        let (rs2, _, src2) = load_deploy_or_builtin(Some(&custom_deploy)).unwrap();
+        assert_eq!(src2, RulesSource::Override);
+        assert!(!rs2.using_builtin);
+        assert_eq!(rs2.name(), "Team Custom");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn evaluate_log_versions_end_to_end_pass_and_fail_strictly() {
+        let root = std::env::temp_dir().join(format!("pq-eval-versions-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let build_log = |os: &str, wpilib: &str, java: &str, java_target: &str, pv: &str, plib: &str, fw54: &str| {
+            let mut buf = b"WPILOG".to_vec();
+            buf.extend_from_slice(&0x0100u16.to_le_bytes());
+            push_u32(&mut buf, 0);
+            write_start(&mut buf, 1, "/DriverStation/Enabled", "boolean");
+            write_start(&mut buf, 2, "/SystemStats/OS/Version", "string");
+            write_start(&mut buf, 3, "/PenguinQuality/Versions/wpilib", "string");
+            write_start(&mut buf, 4, "/PenguinQuality/Versions/java", "string");
+            write_start(&mut buf, 5, "/PenguinQuality/Versions/java_target", "string");
+            write_start(&mut buf, 6, "/photonvision/version", "string");
+            write_start(&mut buf, 7, "/PenguinQuality/Versions/photonlib", "string");
+            write_start(&mut buf, 8, "/PenguinQuality/Versions/phoenix6", "string");
+            write_start(&mut buf, 9, "/PenguinQuality/Firmware/TalonFX-1", "string");
+            write_start(&mut buf, 10, "/PenguinQuality/Firmware/TalonFX-2", "string");
+            write_start(&mut buf, 11, "/PenguinQuality/Firmware/TalonFX-54", "string");
+            write_record(&mut buf, 1, 0, &[1]);
+            write_record(&mut buf, 2, 0, os.as_bytes());
+            write_record(&mut buf, 3, 0, wpilib.as_bytes());
+            write_record(&mut buf, 4, 0, java.as_bytes());
+            write_record(&mut buf, 5, 0, java_target.as_bytes());
+            write_record(&mut buf, 6, 0, pv.as_bytes());
+            write_record(&mut buf, 7, 0, plib.as_bytes());
+            write_record(&mut buf, 8, 0, b"26.70.0-alpha-2");
+            write_record(&mut buf, 9, 0, b"26.70.0.0");
+            write_record(&mut buf, 10, 0, b"26.70.0.0");
+            write_record(&mut buf, 11, 0, fw54.as_bytes());
+            write_record(&mut buf, 1, 2_000_000, &[0]);
+            buf
+        };
+
+        let rs = builtin_ruleset();
+        let names = Names::default();
+
+        // Clean matching robot: all 4 version/firmware checks PASS.
+        let good_path = root.join("akit_2026-12-28_12-00-00.wpilog");
+        fs::write(
+            &good_path,
+            build_log(
+                "limelightosr-2027.0.0-beta15",
+                "2027.0.0-alpha-2",
+                "21.0.5",
+                "17",
+                "v2027.0.0-alpha-2",
+                "2027.0.0-alpha-2",
+                "26.70.0.0",
+            ),
+        )
+        .unwrap();
+        let good = evaluate_log(&good_path, &rs, &names).unwrap();
+        assert!(good.using_builtin_rules);
+        for id in ["os_image_version", "java_version", "photon_version", "phoenix_firmware"] {
+            let res = good.results.iter().find(|r| r.rule_id == id).unwrap();
+            assert_eq!(res.verdict, Verdict::Pass, "{id}: {}", res.detail);
+        }
+        // Live-only rules must not run in offline evaluation.
+        assert!(!good.results.iter().any(|r| r.rule_id == "live_brownout"));
+
+        // Mismatched robot: OS year wrong, Java too old, PhotonVision mismatch, swapped spare motor!
+        let bad_path = root.join("akit_2026-12-28_12-05-00.wpilog");
+        fs::write(
+            &bad_path,
+            build_log(
+                "limelightosr-2026.0.0",
+                "2027.0.0-alpha-2",
+                "17.0.12",
+                "21",
+                "v2026.3.1",
+                "v2027.0.0-alpha-2",
+                "26.3.0.0",
+            ),
+        )
+        .unwrap();
+        let bad = evaluate_log(&bad_path, &rs, &names).unwrap();
+        assert!(bad.red());
+        for id in ["os_image_version", "java_version", "photon_version", "phoenix_firmware"] {
+            let res = bad.results.iter().find(|r| r.rule_id == id).unwrap();
+            assert_eq!(res.verdict, Verdict::Fail, "{id}: {}", res.detail);
+        }
+        let fw = bad.results.iter().find(|r| r.rule_id == "phoenix_firmware").unwrap();
+        assert!(fw.detail.contains("TalonFX-54"), "{}", fw.detail);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maybe_write_day_reports_or_builtin_writes_report_without_rules_yaml_and_marks_builtin() {
+        let root = std::env::temp_dir().join(format!("pq-day-builtin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let day = root.join("2026-12-28");
+        let empty_deploy = root.join("empty_deploy");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&empty_deploy).unwrap();
+
+        let mut buf = b"WPILOG".to_vec();
+        buf.extend_from_slice(&0x0100u16.to_le_bytes());
+        push_u32(&mut buf, 0);
+        write_start(&mut buf, 1, "/DriverStation/Enabled", "boolean");
+        write_start(&mut buf, 2, "/DriverStation/FMSAttached", "boolean");
+        write_start(&mut buf, 3, "/DriverStation/EventName", "string");
+        write_start(&mut buf, 4, "/DriverStation/MatchNumber", "string");
+        write_record(&mut buf, 2, 0, &[1]);
+        write_record(&mut buf, 3, 0, b"test");
+        write_record(&mut buf, 4, 0, b"Q1");
+        write_record(&mut buf, 1, 100_000, &[1]);
+        write_record(&mut buf, 1, 2_000_000, &[0]);
+        write_record(&mut buf, 2, 2_500_000, &[0]);
+        fs::write(day.join("akit_26-12-28_12-00-00_test_q1.wpilog"), &buf).unwrap();
+
+        let saved = maybe_write_day_reports_or_builtin(&day, Some(&empty_deploy))
+            .unwrap()
+            .expect("should write postmatch report using built-in defaults");
+        assert!(saved.using_builtin_rules);
+        assert_eq!(saved.verdict, "green");
+
+        // Reload from disk and verify `using_builtin_rules` persisted in JSON.
+        let reloaded = SavedReport::load(&day.join("postmatch-test-Q1.json")).unwrap();
+        assert!(reloaded.using_builtin_rules);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
