@@ -170,6 +170,68 @@ struct PendingPrematch {
     baseline_sig: Option<String>,
 }
 
+struct PendingPracticeMatch {
+    mode: String,
+    ended_at: Instant,
+    baseline_report_seq: u64,
+}
+
+struct RulesetHints {
+    deploy: Option<PathBuf>,
+    rules_mtime: Option<SystemTime>,
+    checked_at: Instant,
+    practice_modes: Vec<String>,
+    uses_default_utility_field: bool,
+}
+
+impl Default for RulesetHints {
+    fn default() -> Self {
+        Self {
+            deploy: None,
+            rules_mtime: None,
+            checked_at: Instant::now() - Duration::from_secs(60),
+            practice_modes: vec![report::DEFAULT_PRACTICE_MATCH_MODE.to_string()],
+            uses_default_utility_field: true,
+        }
+    }
+}
+
+impl RulesetHints {
+    fn refresh(&mut self, deploy: Option<&Path>) {
+        let same_dir = self.deploy.as_deref() == deploy;
+        if same_dir && self.checked_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.checked_at = Instant::now();
+        let rules_path = deploy.and_then(report::rules_path_in_deploy);
+        let mtime = rules_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        if same_dir && mtime == self.rules_mtime {
+            return;
+        }
+        self.deploy = deploy.map(Path::to_path_buf);
+        self.rules_mtime = mtime;
+        if let Some(rs) = rules_path.as_deref().and_then(|p| report::load_ruleset(p).ok()) {
+            self.practice_modes = rs.practice_match_modes();
+            self.uses_default_utility_field =
+                report::ruleset_utility_mode_field(&rs) == report::UTILITY_MODE_FIELD;
+        } else {
+            self.practice_modes = vec![report::DEFAULT_PRACTICE_MATCH_MODE.to_string()];
+            self.uses_default_utility_field = true;
+        }
+    }
+
+    fn is_practice_match_mode(&self, raw: &str) -> bool {
+        let t = raw.trim();
+        !t.is_empty()
+            && self
+                .practice_modes
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(t))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GdriveAuthUi {
     pub in_progress: bool,
@@ -217,10 +279,17 @@ struct App {
     live: Arc<Mutex<LiveStatus>>,
     sandbox_wake: Arc<tokio::sync::Notify>,
     last_seen_utility: Option<String>,
-    /// When the running Utility Mode was first seen, for its timer.
+    /// When the running Prematch Utility Mode was first seen, for its timer.
     utility_started: Option<Instant>,
-    /// Utility Mode just finished on live NT4; show "Checking…" until the new Prematch Report lands.
+    /// Prematch Utility Mode just finished on live NT4; show "Checking…" until the new Prematch Report lands.
     pending_prematch: Option<PendingPrematch>,
+    /// Running Practice Match Utility Mode last seen on live NT4 / Sync.
+    last_seen_practice: Option<String>,
+    /// When the running Practice Match Utility Mode was first seen, for its timer.
+    practice_started: Option<Instant>,
+    /// Practice Match Utility Mode just finished; hold Postmatch on "Loading…" until the Postmatch Report lands.
+    pending_practice_match: Option<PendingPracticeMatch>,
+    ruleset_hints: RulesetHints,
     /// When the newest Prematch Report arrived in this window, for the "Updated just now" badge.
     prematch_updated_at: Option<Instant>,
     last_prematch_sig: Option<String>,
@@ -381,6 +450,10 @@ impl App {
             last_seen_utility: None,
             utility_started: None,
             pending_prematch: None,
+            last_seen_practice: None,
+            practice_started: None,
+            pending_practice_match: None,
+            ruleset_hints: RulesetHints::default(),
             prematch_updated_at: None,
             last_prematch_sig: None,
             last_watch_utility: (None, None, None),
@@ -423,12 +496,36 @@ impl App {
         self.live.lock().map(|st| st.clone()).unwrap_or_default()
     }
 
-    fn effective_utility_mode(&self, live: &LiveStatus) -> Option<String> {
-        if self.watch.current.connected {
+    fn effective_raw_utility_mode(&self, live: &LiveStatus) -> Option<String> {
+        if self.watch.current.connected && self.ruleset_hints.uses_default_utility_field {
             self.watch.current.utility_mode.clone()
         } else {
-            live.active_utility_mode.clone()
+            self.watch
+                .current
+                .utility_mode
+                .clone()
+                .or_else(|| live.active_utility_mode.clone())
         }
+    }
+
+    fn effective_practice_match_mode(&self, live: &LiveStatus) -> Option<String> {
+        if let Some(mode) = self.effective_raw_utility_mode(live) {
+            if self.ruleset_hints.is_practice_match_mode(&mode) {
+                return Some(mode);
+            }
+        }
+        if live.practice_match_active && !self.watch.current.connected {
+            return live
+                .active_utility_mode
+                .clone()
+                .or_else(|| Some(report::DEFAULT_PRACTICE_MATCH_MODE.to_string()));
+        }
+        None
+    }
+
+    fn effective_utility_mode(&self, live: &LiveStatus) -> Option<String> {
+        self.effective_raw_utility_mode(live)
+            .filter(|m| !self.ruleset_hints.is_practice_match_mode(m))
     }
 
     fn effective_game_piece_prompt(&self, live: &LiveStatus) -> Option<String> {
@@ -443,7 +540,11 @@ impl App {
         self.pending_prematch
             .as_ref()
             .map(|p| p.mode.clone())
-            .or_else(|| live.analyzing_utility_mode.clone())
+            .or_else(|| {
+                live.analyzing_utility_mode
+                    .clone()
+                    .filter(|m| !self.ruleset_hints.is_practice_match_mode(m))
+            })
     }
 
     /// Did Sync or live NT4 move on since the last `refresh` (new Report, Match or Utility Mode state)?
@@ -460,6 +561,7 @@ impl App {
         let a = &self.shown;
         st.report_seq != a.report_seq
             || st.match_pending != a.match_pending
+            || st.practice_match_active != a.practice_match_active
             || st.active_utility_mode != a.active_utility_mode
             || st.analyzing_utility_mode != a.analyzing_utility_mode
             || st.game_piece_prompt != a.game_piece_prompt
@@ -583,6 +685,8 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        let deploy = self.deploy();
+        self.ruleset_hints.refresh(deploy.as_deref());
         let live = self.live();
         self.shown = live.clone();
         self.last_watch_utility = (
@@ -591,10 +695,46 @@ impl App {
             self.watch.current.game_piece_prompt.clone(),
         );
 
+        let active_practice = self.effective_practice_match_mode(&live);
         let active_utility = self.effective_utility_mode(&live);
         let active_prompt = self.effective_game_piece_prompt(&live);
 
-        // A Utility Mode started on the robot: Prematch takes over immediately, and its timer starts.
+        // A Practice Match Utility Mode started on the robot: Postmatch takes over immediately,
+        // just like a real FMS Match, and holds auto-updates until its Postmatch Report lands.
+        if active_practice.is_some() && active_practice != self.last_seen_practice {
+            if let Some(mode) = &active_practice {
+                crate::diagnostics::record(
+                    "practice_match_start",
+                    serde_json::json!({ "mode": mode }),
+                );
+            }
+            self.view = View::Postmatch;
+            self.picked = None;
+            self.practice_started = Some(Instant::now());
+            self.pending_practice_match = None;
+        }
+        if active_practice.is_none() {
+            if let Some(prev) = self.last_seen_practice.clone() {
+                let run_ms = self.practice_started.map(|t| t.elapsed().as_millis() as u64);
+                crate::diagnostics::record(
+                    "practice_match_end",
+                    serde_json::json!({ "mode": prev, "run_ms": run_ms }),
+                );
+                self.pending_practice_match = Some(PendingPracticeMatch {
+                    mode: prev.clone(),
+                    ended_at: Instant::now(),
+                    baseline_report_seq: live.report_seq,
+                });
+                self.view = View::Postmatch;
+                self.picked = None;
+                crate::background::request_sync_now(Some(&prev));
+                self.sandbox_wake.notify_one();
+            }
+            self.practice_started = None;
+        }
+        self.last_seen_practice = active_practice;
+
+        // A Prematch Utility Mode started on the robot: Prematch takes over immediately, and its timer starts.
         if active_utility.is_some() && active_utility != self.last_seen_utility {
             if let Some(mode) = &active_utility {
                 crate::diagnostics::record("utility_start", serde_json::json!({ "mode": mode }));
@@ -603,7 +743,7 @@ impl App {
             self.utility_started = Some(Instant::now());
             self.pending_prematch = None;
         }
-        // A Utility Mode just ended: hold on "Checking…" and wake Sync immediately so the
+        // A Prematch Utility Mode just ended: hold on "Checking…" and wake Sync immediately so the
         // screen never flashes back to the stale previous report.
         if active_utility.is_none() {
             if let Some(prev) = self.last_seen_utility.clone() {
@@ -687,11 +827,7 @@ impl App {
                 });
                 self.auto_publish_if_new(day_dir, rep);
             } else if self.settings.opened_folder.is_none() && self.picked.is_none() {
-                let label = match (&rep.event, &rep.match_number) {
-                    (Some(e), Some(n)) => format!("{e} {n}"),
-                    (None, Some(n)) => n.clone(),
-                    _ => "Match".into(),
-                };
+                let label = match_name(rep);
                 self.postmatch_session = Some(SessionEntry {
                     path: day_dir.clone(),
                     label,
@@ -704,6 +840,36 @@ impl App {
             }
         } else {
             self.prematch_session = recent.prematch;
+        }
+
+        if let Some(pending) = &self.pending_practice_match {
+            let sync_delivered = live.report_seq != pending.baseline_report_seq
+                && live_report
+                    .as_ref()
+                    .is_some_and(|(_, r)| r.kind == "postmatch");
+            let timed_out = pending.ended_at.elapsed() >= Duration::from_secs(30);
+            let sync_gave_note = live.postmatch_note.is_some()
+                && !live.match_pending
+                && pending.ended_at.elapsed() >= Duration::from_secs(2);
+            if sync_delivered {
+                let latency_ms = pending.ended_at.elapsed().as_millis() as u64;
+                let verdict = live_report.as_ref().map(|(_, r)| r.verdict.as_str());
+                crate::diagnostics::record(
+                    "practice_match_ready",
+                    serde_json::json!({
+                        "mode": pending.mode,
+                        "latency_ms": latency_ms,
+                        "verdict": verdict,
+                    }),
+                );
+                self.pending_practice_match = None;
+                if self.settings.opened_folder.is_none() {
+                    self.view = View::Postmatch;
+                    self.picked = None;
+                }
+            } else if timed_out || sync_gave_note {
+                self.pending_practice_match = None;
+            }
         }
 
         let current_sig = prematch_sig(self.prematch_session.as_ref());
@@ -747,12 +913,13 @@ impl App {
         }
         self.last_prematch_sig = current_sig;
 
-        // Suggest the next Match number for the Checklist once a Match has run.
+        // Suggest the next Match number for the Checklist once an FMS Match has run.
         if self.checklist_match_input.trim().is_empty() {
             if let Some(num) = self
                 .postmatch_session
                 .as_ref()
                 .and_then(|s| s.postmatch.as_ref())
+                .filter(|r| !r.is_practice_match())
                 .and_then(|r| r.match_number.as_deref())
             {
                 if let Some(next) = next_match_label(num) {
@@ -893,9 +1060,11 @@ impl App {
     /// recent input doesn't count.
     fn update_hold(&self, asked: bool) -> Option<update::Hold> {
         let live = &self.shown;
+        let practice_busy = self.effective_practice_match_mode(live).is_some()
+            || self.pending_practice_match.is_some();
         update::hold_reason(&update::Moment {
             fms_attached: live.fms_attached,
-            match_pending: live.match_pending,
+            match_pending: live.match_pending || practice_busy,
             utility_mode: self.effective_utility_mode(live).is_some()
                 || self.effective_analyzing_mode(live).is_some(),
             syncing: live.phase.starts_with("Syncing")
@@ -1284,6 +1453,12 @@ fn header(ui: &mut Ui, app: &mut App) {
 
             let watch_bad = !app.watch.current.failures.is_empty();
             let watch_live = app.watch.current.connected && !app.watch.current.observed.is_empty();
+            let active_practice = app.effective_practice_match_mode(&live);
+            let practice_loading = app.pending_practice_match.is_some()
+                || (live.match_pending && live.phase == "Syncing Practice Match…");
+            let postmatch_busy = live.match_pending
+                || active_practice.is_some()
+                || app.pending_practice_match.is_some();
             let active_utility = app.effective_utility_mode(&live);
             let analyzing_utility = app.effective_analyzing_mode(&live);
             let prematch_busy = active_utility.is_some() || analyzing_utility.is_some();
@@ -1313,6 +1488,7 @@ fn header(ui: &mut Ui, app: &mut App) {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let tab_dot = match v {
+                    View::Postmatch if postmatch_busy => Some(ICE),
                     View::Prematch if prematch_busy => Some(ICE),
                     View::Wiring if wiring_bad => Some(RED),
                     View::Live if watch_bad => Some(RED),
@@ -1391,15 +1567,22 @@ fn header(ui: &mut Ui, app: &mut App) {
                     status_item(ui, Status::Pulse(ICE), &format!("Running {mode}"));
                 } else if let Some(mode) = &analyzing_utility {
                     status_item(ui, Status::Spin, &format!("Checking {mode}"));
+                } else if practice_loading {
+                    status_item(ui, Status::Spin, "Checking Practice Match");
                 } else if live.phase.starts_with("Syncing") || live.phase.starts_with("Analyzing") {
                     status_item(ui, Status::Spin, "Syncing logs");
-                } else if robot_up && live.phase != "In Match (FMS)" {
+                } else if robot_up
+                    && live.phase != "In Match (FMS)"
+                    && active_practice.is_none()
+                {
                     status_item(ui, Status::Dot(GREEN), "Logs up to date");
                 }
                 ui.add_space(14.0);
 
                 if live.phase == "In Match (FMS)" {
                     status_item(ui, Status::Pulse(ICE), "In a Match (FMS)");
+                } else if active_practice.is_some() {
+                    status_item(ui, Status::Pulse(ICE), "In Practice Match");
                 } else if robot_up {
                     status_item(ui, Status::Dot(GREEN), "Robot connected");
                 } else {
@@ -1702,7 +1885,7 @@ fn ago(unix: i64) -> String {
     }
 }
 
-/// "CANCMP · Q17", "Q17", or the Utility Mode for a Prematch.
+/// "CANCMP · Q17", "Q17", "Practice Match #1 · 14:32", or the Utility Mode for a Prematch.
 fn match_name(r: &SavedReport) -> String {
     if r.kind == "prematch" {
         if let Some(mode) = r
@@ -1731,7 +1914,17 @@ fn match_name(r: &SavedReport) -> String {
         (Some(e), Some(n)) => format!("{n} · {e}"),
         (None, Some(n)) => n,
         (Some(e), None) => e.to_string(),
-        (None, None) => r.utility_mode.clone().unwrap_or_else(|| "Prematch".into()),
+        (None, None) => {
+            if r.kind == "postmatch" {
+                if r.is_practice_match() {
+                    "Practice Match".into()
+                } else {
+                    "Postmatch".into()
+                }
+            } else {
+                r.utility_mode.clone().unwrap_or_else(|| "Prematch".into())
+            }
+        }
     }
 }
 
@@ -2096,8 +2289,15 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
         ui.add_space(8.0);
     }
     let live = app.shown.clone();
-    let pending =
-        live.match_pending && app.picked.is_none() && app.settings.opened_folder.is_none();
+    let active_practice = app.effective_practice_match_mode(&live);
+    let practice_elapsed = app.practice_started.map(|t| t.elapsed());
+    let practice_step = app.watch.current.utility_step.clone();
+    let pending_practice = app.pending_practice_match.as_ref().map(|p| p.mode.clone());
+    let pending = (live.match_pending
+        || active_practice.is_some()
+        || pending_practice.is_some())
+        && app.picked.is_none()
+        && app.settings.opened_folder.is_none();
     let mut action = BodyAction::default();
     two_columns(ui, SIDE_W, true, |ui, col| {
         if col == 0 {
@@ -2115,7 +2315,14 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
             }
             recent_matches(ui, app, &mut action);
         } else if pending {
-            match_pending_card(ui, &live);
+            match_pending_card(
+                ui,
+                &live,
+                active_practice.as_deref(),
+                practice_elapsed,
+                practice_step.as_deref(),
+                pending_practice.as_deref(),
+            );
         } else if let Some(session) = &app.postmatch_session {
             match session.latest_report() {
                 Some(r) => report_body(ui, r, &app.silences, "post", &mut action),
@@ -2132,7 +2339,14 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
     app.handle(action);
 }
 
-fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
+fn match_pending_card(
+    ui: &mut Ui,
+    live: &LiveStatus,
+    active_practice: Option<&str>,
+    practice_elapsed: Option<Duration>,
+    practice_step: Option<&str>,
+    pending_practice: Option<&str>,
+) {
     if live.phase == "In Match (FMS)" {
         card(CARD, YELLOW_EDGE).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2148,6 +2362,49 @@ fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
             ui.add_space(6.0);
             ui.label(RichText::new("In a Match").color(TEXT).size(36.0).strong());
         });
+    } else if let Some(mode) = active_practice {
+        card(CARD, YELLOW_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                dot(ui, ICE, 6.0, true);
+                ui.label(
+                    RichText::new("Practice Match in progress")
+                        .color(Color32::from_rgb(255, 246, 184))
+                        .size(14.0)
+                        .strong(),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("In a Practice Match")
+                    .color(TEXT)
+                    .size(36.0)
+                    .strong(),
+            );
+            if let Some(elapsed) = practice_elapsed {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(mmss(elapsed.as_secs_f64()))
+                        .color(TEXT)
+                        .size(48.0)
+                        .strong(),
+                );
+            }
+            if let Some(step) = practice_step {
+                ui.label(
+                    RichText::new(format!("Step: {step}"))
+                        .color(ICE)
+                        .size(16.0)
+                        .strong(),
+                );
+            }
+            ui.label(
+                RichText::new(format!("Utility Mode: {mode} · Postmatch runs when it ends"))
+                    .color(MUTED)
+                    .size(14.0),
+            );
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
     } else if live.phase == "Waiting for robot" {
         card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2170,6 +2427,29 @@ fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
                     .size(15.0),
             );
         });
+    } else if pending_practice.is_some() || live.phase == "Syncing Practice Match…" {
+        card(CARD, YELLOW_EDGE).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(40.0).color(ICE));
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("The Practice Match ended")
+                            .color(Color32::from_rgb(207, 198, 128))
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new("Loading the Practice Match…")
+                            .color(TEXT)
+                            .size(32.0)
+                            .strong(),
+                    );
+                });
+            });
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
     } else {
         card(CARD, YELLOW_EDGE).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2283,6 +2563,8 @@ fn verdict_card(
                 if let Some(t) = session.ended_unix {
                     let what = if r.kind == "prematch" {
                         "Ran"
+                    } else if r.is_practice_match() {
+                        "Practice Match ended"
                     } else {
                         "Match ended"
                     };
@@ -3782,5 +4064,83 @@ mod tests {
             measurements: vec![],
         };
         assert_eq!(match_name(&rep), "SelfTestFriction");
+    }
+
+    #[test]
+    fn match_name_labels_practice_match_without_q0_or_empty_name() {
+        let labeled = SavedReport {
+            kind: "postmatch".into(),
+            verdict: "green".into(),
+            event: None,
+            match_number: Some("Practice Match #1 · 14:32".into()),
+            utility_mode: Some("PracticeMatch".into()),
+            failures: vec![],
+            silenced: vec![],
+            eval_ms: None,
+            wiring: None,
+            clock: None,
+            measurements: vec![],
+        };
+        assert_eq!(match_name(&labeled), "Practice Match #1 · 14:32");
+        assert_eq!(
+            report_title(&labeled),
+            "Postmatch · Practice Match #1 · 14:32"
+        );
+
+        let fallback_zero = SavedReport {
+            kind: "postmatch".into(),
+            verdict: "red".into(),
+            event: Some(String::new()),
+            match_number: Some("0".into()),
+            utility_mode: Some("PracticeMatch".into()),
+            failures: vec![],
+            silenced: vec![],
+            eval_ms: None,
+            wiring: None,
+            clock: None,
+            measurements: vec![],
+        };
+        assert_eq!(match_name(&fallback_zero), "Practice Match");
+    }
+
+    #[test]
+    fn ruleset_hints_and_update_hold_treat_practice_match_like_a_match() {
+        let mut hints = RulesetHints::default();
+        assert!(hints.is_practice_match_mode("PracticeMatch"));
+        assert!(!hints.is_practice_match_mode("PitCheck"));
+
+        let root = std::env::temp_dir().join(format!("pq-ui-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("rules.yaml"),
+            r#"
+name: custom
+header:
+  practice_match_mode: ShopMatch
+rules:
+  - id: cam
+    title: Cam
+    field: /Cam/Connected
+    check: always_true
+"#,
+        )
+        .unwrap();
+        hints.refresh(Some(&root));
+        assert!(hints.is_practice_match_mode("ShopMatch"));
+        assert!(!hints.is_practice_match_mode("PracticeMatch"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Holding auto-updates during a shop Practice Match (no FMS, match_pending = true).
+        let hold = update::hold_reason(&update::Moment {
+            fms_attached: false,
+            match_pending: true,
+            utility_mode: false,
+            syncing: false,
+            event_day: false,
+            idle: Duration::MAX,
+            at_launch: true,
+        });
+        assert_eq!(hold, Some(update::Hold::Match));
     }
 }

@@ -431,6 +431,8 @@ pub fn attach_with_notify(live: Arc<Mutex<LiveStatus>>, on_update: impl Fn() + S
                     let changed = next_json != last_json;
                     fast_poll |= fresh.active_utility_mode.is_some()
                         || fresh.analyzing_utility_mode.is_some()
+                        || fresh.practice_match_active
+                        || fresh.match_pending
                         || fresh.phase.starts_with("Analyzing")
                         || fresh.phase.starts_with("Syncing");
                     if let Ok(mut st) = live.lock() {

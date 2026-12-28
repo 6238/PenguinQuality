@@ -12,6 +12,8 @@ version: 1
 header:
   event: /DriverStation/EventName
   match: /DriverStation/MatchNumber
+  # Utility Mode name that runs full Postmatch checks without FMS (defaults to PracticeMatch):
+  # practice_match_mode: PracticeMatch
 
 enabled_field: /DriverStation/Enabled
 only_when_enabled: true

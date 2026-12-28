@@ -905,6 +905,14 @@ pub fn stamp_label(unix: i64) -> String {
         .unwrap_or_else(|| "1970-01-01_00-00-00".into())
 }
 
+/// Pacific-Time clock time (`HH:MM`) for labeling shop Practice Matches.
+pub fn pacific_hm(unix: i64) -> Option<String> {
+    (unix > 0)
+        .then(|| Los_Angeles.timestamp_opt(unix, 0).single())
+        .flatten()
+        .map(|t| t.format("%H:%M").to_string())
+}
+
 /// WPILIB_20261105_232301 — Driver Station names are UTC.
 fn compact_stamp(name: &str) -> Option<i64> {
     let bytes = name.as_bytes();
