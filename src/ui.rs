@@ -4,6 +4,7 @@
 //! Every screen says what is happening now: while a Match runs or its logs load, Postmatch shows
 //! that instead of the previous Match, and Prematch takes over when a Utility Mode starts.
 
+use crate::advantagescope::{self, OpenError};
 use crate::checklist::{self, ChecklistConfig, MatchChecklist};
 use crate::nt;
 use crate::report::{self, MatchClock, SavedFailure, SavedReport, SessionEntry};
@@ -195,6 +196,19 @@ impl Default for DiagUi {
     }
 }
 
+#[derive(Clone)]
+enum AscopeFeedback {
+    Info(String),
+    NotInstalled { message: String, log_path: PathBuf },
+    Error(String),
+}
+
+#[derive(Default)]
+struct AscopeUi {
+    launching: bool,
+    feedback: Option<(Instant, AscopeFeedback)>,
+}
+
 struct App {
     watch: WatchPanel,
     settings: Settings,
@@ -250,6 +264,7 @@ struct App {
     update: update::Shared,
     gdrive_auth: Arc<Mutex<GdriveAuthUi>>,
     diag_ui: Arc<Mutex<DiagUi>>,
+    ascope: Arc<Mutex<AscopeUi>>,
     setup: Option<setup_wizard::SetupWizard>,
     /// Last mouse or keyboard input; an update waits until the app has been idle a while.
     last_input: Instant,
@@ -327,6 +342,13 @@ impl RecentScan {
     }
 }
 
+/// Target for an AdvantageScope open or clipboard-copy action.
+struct AscopeRequest {
+    session: SessionEntry,
+    report: Option<SavedReport>,
+    failure: Option<SavedFailure>,
+}
+
 /// What the pit crew asked for this frame.
 #[derive(Default)]
 struct BodyAction {
@@ -341,6 +363,8 @@ struct BodyAction {
     close_folder: bool,
     /// The crew pressed "Game Piece loaded".
     game_piece_loaded: bool,
+    open_advantagescope: Option<AscopeRequest>,
+    copy_advantagescope: Option<AscopeRequest>,
 }
 
 /// Choices offered for "Silence for N Matches".
@@ -404,6 +428,7 @@ impl App {
             update: update::start(),
             gdrive_auth: Arc::new(Mutex::new(GdriveAuthUi::default())),
             diag_ui: Arc::new(Mutex::new(DiagUi::default())),
+            ascope: Arc::new(Mutex::new(AscopeUi::default())),
             setup,
             last_input: Instant::now(),
             opened_at: Instant::now(),
@@ -684,6 +709,7 @@ impl App {
                     prematch: Some(rep.clone()),
                     postmatch: None,
                     ended_unix: Some(now_unix()),
+                    report_file: None,
                 });
                 self.auto_publish_if_new(day_dir, rep);
             } else if self.settings.opened_folder.is_none() && self.picked.is_none() {
@@ -699,6 +725,7 @@ impl App {
                     prematch: None,
                     postmatch: Some(rep.clone()),
                     ended_unix: Some(now_unix()),
+                    report_file: None,
                 });
                 self.auto_publish_if_new(day_dir, rep);
             }
@@ -816,7 +843,29 @@ impl App {
         }
     }
 
-    fn handle(&mut self, action: BodyAction) {
+    fn build_ascope_context(&self, req: &AscopeRequest) -> advantagescope::LaunchContext {
+        let label = req
+            .report
+            .as_ref()
+            .map(match_name)
+            .unwrap_or_else(|| req.session.label.clone());
+        match (&req.report, &req.failure) {
+            (Some(rep), Some(failure)) => advantagescope::resolve_failure_context(
+                &req.session,
+                rep,
+                failure,
+                label,
+                self.deploy().as_deref(),
+            ),
+            _ => advantagescope::resolve_session_context(
+                &req.session,
+                req.report.as_ref(),
+                label,
+            ),
+        }
+    }
+
+    fn handle(&mut self, ctx: &egui::Context, action: BodyAction) {
         if let Some(pinned) = action.wiring {
             self.wiring.pinned = Some(pinned);
             self.wiring.source = wiring_view::Source::Report;
@@ -863,6 +912,68 @@ impl App {
                         st.phase = format!("Couldn't tell the robot: {err}");
                     }
                 }
+            });
+        }
+        if let Some(req) = action.copy_advantagescope {
+            let launch_ctx = self.build_ascope_context(&req);
+            ctx.copy_text(advantagescope::format_clipboard_summary(&launch_ctx));
+            let note = advantagescope::short_clipboard_note(&launch_ctx);
+            if let Ok(mut st) = self.ascope.lock() {
+                st.feedback = Some((Instant::now(), AscopeFeedback::Info(format!("Copied — {note}"))));
+            }
+        }
+        if let Some(req) = action.open_advantagescope {
+            let launch_ctx = self.build_ascope_context(&req);
+            let clip_note = if req.failure.is_some() {
+                ctx.copy_text(advantagescope::format_clipboard_summary(&launch_ctx));
+                Some(advantagescope::short_clipboard_note(&launch_ctx))
+            } else {
+                None
+            };
+            let Some(log_path) = launch_ctx.log_path else {
+                let mut msg = "No log file found in this Day folder for that Report.".to_string();
+                if let Some(note) = clip_note {
+                    msg.push_str(&format!(" ({note}.)"));
+                }
+                if let Ok(mut st) = self.ascope.lock() {
+                    st.feedback = Some((Instant::now(), AscopeFeedback::Error(msg)));
+                }
+                return;
+            };
+            if let Ok(mut st) = self.ascope.lock() {
+                st.launching = true;
+                st.feedback = None;
+            }
+            let ascope = Arc::clone(&self.ascope);
+            let repaint_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let feedback = match advantagescope::open_log(&log_path) {
+                    Ok(outcome) => {
+                        let name = outcome
+                            .opened_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| outcome.opened_path.display().to_string());
+                        let mut msg = if outcome.converted_from_hoot {
+                            format!("Opened {name} (converted from .hoot) in AdvantageScope")
+                        } else {
+                            format!("Opened {name} in AdvantageScope")
+                        };
+                        if let Some(note) = clip_note {
+                            msg.push_str(&format!(" · {note}"));
+                        }
+                        AscopeFeedback::Info(msg)
+                    }
+                    Err(OpenError::NotInstalled {
+                        log_path, message, ..
+                    }) => AscopeFeedback::NotInstalled { message, log_path },
+                    Err(err) => AscopeFeedback::Error(err.to_string()),
+                };
+                if let Ok(mut st) = ascope.lock() {
+                    st.launching = false;
+                    st.feedback = Some((Instant::now(), feedback));
+                }
+                repaint_ctx.request_repaint();
             });
         }
     }
@@ -2090,11 +2201,123 @@ fn wiring_view(ui: &mut Ui, app: &mut App) {
     wiring_view::tab(ui, &mut app.wiring, deploy, &reports);
 }
 
+fn ascope_banner(ui: &mut Ui, app: &App) {
+    let (launching, feedback) = {
+        let Ok(mut st) = app.ascope.lock() else {
+            return;
+        };
+        if let Some((when, AscopeFeedback::Info(_))) = &st.feedback {
+            if when.elapsed() >= Duration::from_secs(7) {
+                st.feedback = None;
+            }
+        }
+        (st.launching, st.feedback.clone())
+    };
+    if launching {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(15.0).color(ICE));
+            ui.label(
+                RichText::new("Opening in AdvantageScope…")
+                    .color(MUTED)
+                    .size(13.5),
+            );
+        });
+        ui.add_space(10.0);
+        ui.ctx().request_repaint_after(Duration::from_millis(120));
+        return;
+    }
+    let Some((_, fb)) = feedback else {
+        return;
+    };
+    let mut dismiss = false;
+    match fb {
+        AscopeFeedback::Info(msg) => {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+            card(CARD, LINE)
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        dot(ui, GREEN, 4.5, false);
+                        ui.label(RichText::new(msg).color(TEXT).size(13.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .link(RichText::new("Dismiss").color(DIM).size(12.5))
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(12.0);
+        }
+        AscopeFeedback::NotInstalled { message, log_path } => {
+            card(ORANGE_BG, ORANGE_EDGE)
+                .inner_margin(Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("AdvantageScope isn't installed")
+                            .color(AMBER)
+                            .size(14.0)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(message).color(TEXT).size(13.5));
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if secondary(ui, "Download AdvantageScope ↗").clicked() {
+                            advantagescope::open_download_page();
+                        }
+                        if let Some(dir) = log_path.parent() {
+                            if secondary(ui, "Show log folder").clicked() {
+                                settings_page::open_folder(dir);
+                            }
+                        }
+                        if ui
+                            .link(RichText::new("Dismiss").color(MUTED).size(13.0))
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+        }
+        AscopeFeedback::Error(msg) => {
+            card(ORANGE_BG, ORANGE_EDGE)
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg).color(AMBER).size(13.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .link(RichText::new("Dismiss").color(MUTED).size(12.5))
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(12.0);
+        }
+    }
+    if dismiss {
+        if let Ok(mut st) = app.ascope.lock() {
+            st.feedback = None;
+        }
+    }
+}
+
 fn postmatch_view(ui: &mut Ui, app: &mut App) {
     if let Some(err) = &app.error_banner {
         ui.label(RichText::new(err).color(AMBER).size(13.0));
         ui.add_space(8.0);
     }
+    ascope_banner(ui, app);
     let live = app.shown.clone();
     let pending =
         live.match_pending && app.picked.is_none() && app.settings.opened_folder.is_none();
@@ -2109,6 +2332,7 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
                         session.latest_report(),
                         app.deploy().is_some(),
                         false,
+                        &mut action,
                     );
                     ui.add_space(16.0);
                 }
@@ -2118,7 +2342,7 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
             match_pending_card(ui, &live);
         } else if let Some(session) = &app.postmatch_session {
             match session.latest_report() {
-                Some(r) => report_body(ui, r, &app.silences, "post", &mut action),
+                Some(r) => report_body(ui, session, r, &app.silences, "post", &mut action),
                 None => {}
             }
         } else {
@@ -2129,7 +2353,7 @@ fn postmatch_view(ui: &mut Ui, app: &mut App) {
         ui.add_space(18.0);
         silences_card(ui, &app.silences, &[], &mut action);
     }
-    app.handle(action);
+    app.handle(ui.ctx(), action);
 }
 
 fn match_pending_card(ui: &mut Ui, live: &LiveStatus) {
@@ -2227,6 +2451,7 @@ fn verdict_card(
     report: Option<&SavedReport>,
     has_deploy: bool,
     just_updated: bool,
+    action: &mut BodyAction,
 ) {
     let (fill, edge, color, word, sub_color) = match report {
         Some(r) if r.is_red() => (
@@ -2301,6 +2526,17 @@ fn verdict_card(
                 };
                 ui.label(RichText::new(why).color(TEXT).size(14.0));
             }
+        }
+        ui.add_space(10.0);
+        if secondary(ui, "Open in AdvantageScope")
+            .on_hover_text("Open this session's log file in AdvantageScope")
+            .clicked()
+        {
+            action.open_advantagescope = Some(AscopeRequest {
+                session: session.clone(),
+                report: report.cloned(),
+                failure: None,
+            });
         }
     });
 }
@@ -2440,13 +2676,14 @@ fn recent_row(ui: &mut Ui, entry: &SessionEntry, selected: bool) -> Response {
 /// Problems (or the all-clear) and the Silenced list for one Report.
 fn report_body(
     ui: &mut Ui,
+    session: &SessionEntry,
     r: &SavedReport,
     silences: &[Silence],
     salt: &str,
     action: &mut BodyAction,
 ) {
     if r.is_red() {
-        problems_table(ui, r, silences, salt, action);
+        problems_table(ui, session, r, silences, salt, action);
     } else {
         card(GREEN_BG, GREEN_EDGE).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2541,6 +2778,7 @@ fn when_text(clock: &MatchClock, spans: &[[f64; 2]]) -> String {
 
 fn problems_table(
     ui: &mut Ui,
+    session: &SessionEntry,
     r: &SavedReport,
     silences: &[Silence],
     salt: &str,
@@ -2685,7 +2923,17 @@ fn problems_table(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        problem_details(ui, r, f, clock.as_ref(), silences, salt, i, action);
+                        problem_details(
+                            ui,
+                            session,
+                            r,
+                            f,
+                            clock.as_ref(),
+                            silences,
+                            salt,
+                            i,
+                            action,
+                        );
                     });
                 if inner.response.hovered() {
                     hovered_now = Some(i);
@@ -2942,6 +3190,7 @@ fn problem_row(
 #[allow(clippy::too_many_arguments)]
 fn problem_details(
     ui: &mut Ui,
+    session: &SessionEntry,
     r: &SavedReport,
     f: &SavedFailure,
     clock: Option<&MatchClock>,
@@ -3010,6 +3259,33 @@ fn problem_details(
             }
         }
     }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        if secondary(ui, "Open in AdvantageScope")
+            .on_hover_text(
+                "Open this log in AdvantageScope and copy the failure's timestamp & signals",
+            )
+            .clicked()
+        {
+            action.open_advantagescope = Some(AscopeRequest {
+                session: session.clone(),
+                report: Some(r.clone()),
+                failure: Some(f.clone()),
+            });
+        }
+        if secondary(ui, "Copy timestamp & signals")
+            .on_hover_text(
+                "Copy the failure's timestamp and signal paths to paste into AdvantageScope",
+            )
+            .clicked()
+        {
+            action.copy_advantagescope = Some(AscopeRequest {
+                session: session.clone(),
+                report: Some(r.clone()),
+                failure: Some(f.clone()),
+            });
+        }
+    });
     if let Some(rule_id) = &f.rule_id {
         ui.add_space(4.0);
         silence_row(ui, rule_id, &f.title, silences, action);
@@ -3212,6 +3488,7 @@ fn silences_card(
 // --- Prematch -------------------------------------------------------------------------------
 
 fn prematch_view(ui: &mut Ui, app: &mut App) {
+    ascope_banner(ui, app);
     let live = app.shown.clone();
     let active_utility = app.effective_utility_mode(&live);
     let active_prompt = app.effective_game_piece_prompt(&live);
@@ -3301,13 +3578,20 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 .prematch
                 .as_ref()
                 .or_else(|| session.latest_report());
-            verdict_card(ui, session, report, app.deploy().is_some(), just_updated);
+            verdict_card(
+                ui,
+                session,
+                report,
+                app.deploy().is_some(),
+                just_updated,
+                &mut action,
+            );
             if just_updated {
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             ui.add_space(18.0);
             if let Some(r) = report {
-                report_body(ui, r, &app.silences, "pre", &mut action);
+                report_body(ui, session, r, &app.silences, "pre", &mut action);
             }
         } else {
             card(CARD, LINE).show(ui, |ui| {
@@ -3329,7 +3613,7 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
             silences_card(ui, &app.silences, &[], &mut action);
         }
     });
-    app.handle(action);
+    app.handle(ui.ctx(), action);
 }
 
 /// A Game Piece Utility Mode is waiting: the crew loads what the robot asked for, then says so.
@@ -3758,6 +4042,7 @@ mod tests {
         let clock = MatchClock {
             length_s: 160.0,
             auto_s: Some(20.0),
+            start_log_s: None,
         };
         assert_eq!(
             when_text(&clock, &[[4.0, 4.5], [45.0, 46.0], [70.0, 71.0]]),
@@ -3780,6 +4065,7 @@ mod tests {
             wiring: None,
             clock: None,
             measurements: vec![],
+            log_files: vec![],
         };
         assert_eq!(match_name(&rep), "SelfTestFriction");
     }

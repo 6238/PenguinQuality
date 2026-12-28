@@ -98,7 +98,7 @@ impl Names {
         out
     }
 
-    fn field(&self, key: &str) -> String {
+    pub fn field(&self, key: &str) -> String {
         self.by_field
             .get(key)
             .cloned()
@@ -536,6 +536,50 @@ impl Ruleset {
             }
         }
         Ok(())
+    }
+
+    /// AdvantageScope / WPILib signal paths associated with a Rule (for jumping straight from a
+    /// Failure into AdvantageScope).
+    pub fn rule_fields(&self, rule_id: &str, names: Option<&Names>) -> Vec<String> {
+        let Some(rule) = self.rules.iter().find(|r| r.id == rule_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |f: String| {
+            if !f.is_empty() && !out.iter().any(|e| e == &f) {
+                out.push(f);
+            }
+        };
+        for f in rule.field_names() {
+            push(f.to_string());
+        }
+        match rule.check {
+            CheckKind::PathResistance => {
+                push("/SystemStats/BatteryVoltage".into());
+                push("/PowerDistribution/Voltage".into());
+            }
+            CheckKind::Reboot => {
+                if let Some(f) = &self.enabled_field {
+                    push(f.clone());
+                } else {
+                    push("/DriverStation/Enabled".into());
+                }
+                push(FMS_ATTACHED_FIELD.into());
+                push("/SystemStats/BatteryVoltage".into());
+            }
+            CheckKind::Wiring => {
+                if let Some(layout) = names.and_then(|n| n.wiring.as_ref()) {
+                    for f in layout.log_fields() {
+                        push(f);
+                    }
+                }
+            }
+            CheckKind::PhotonVersion if rule.field.is_none() => {
+                push(GIT_SHA_FIELD.into());
+            }
+            _ => {}
+        }
+        out
     }
 }
 
@@ -1361,11 +1405,15 @@ pub struct RuleResult {
     pub cause: Option<String>,
     /// `photon_version`: the robot code's PhotonLib version, or why it's unknown.
     photonlib: Option<std::result::Result<String, String>>,
+    /// Log signal paths relevant to this Rule failure (for AdvantageScope lookup).
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug)]
 pub struct Report {
     pub log_path: PathBuf,
+    /// Every `.wpilog` evaluated for this Report (usually 1; multiple when a Match spans reboots).
+    pub log_paths: Vec<PathBuf>,
     pub ruleset_name: String,
     pub event: Option<String>,
     pub match_number: Option<String>,
@@ -1377,6 +1425,8 @@ pub struct Report {
     pub enabled_unix: Vec<(f64, f64)>,
     /// Autonomous enabled time in the window, as unix seconds.
     pub auto_unix: Vec<(f64, f64)>,
+    /// First-enable timestamp on the primary `.wpilog` clock (seconds), for AdvantageScope.
+    pub first_enable_log_s: Option<f64>,
 }
 
 impl Report {
@@ -1398,6 +1448,7 @@ impl Report {
         Some(MatchClock {
             length_s: end - start,
             auto_s,
+            start_log_s: self.first_enable_log_s.map(round_tenth),
         })
     }
 
@@ -1460,6 +1511,9 @@ pub struct SavedReport {
     /// Every number a Rule measured (passing or not), kept so later Reports can compare.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub measurements: Vec<SavedMeasurement>,
+    /// Basenames of the Log Files this Report was evaluated from (for "Open in AdvantageScope").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_files: Vec<String>,
 }
 
 /// One measured number from one Rule, e.g. `friction` / "Hopper indexer i_static_a".
@@ -1478,6 +1532,9 @@ pub struct MatchClock {
     /// How long autonomous ran, when the log says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_s: Option<f64>,
+    /// Primary `.wpilog` timestamp (seconds) corresponding to match clock 0:00.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_log_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1500,6 +1557,9 @@ pub struct SavedFailure {
     /// Which part failed when (e.g. each motor), for Rules that watch several fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lanes: Vec<Lane>,
+    /// Relevant WPILib / AdvantageKit signal paths for this Failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
 }
 
 /// One named field of a Failure and when it was bad, on the Report's `clock`.
@@ -1615,6 +1675,7 @@ impl SavedReport {
                         })
                         .filter(|l| !l.when.is_empty())
                         .collect(),
+                    fields: f.fields.clone(),
                 })
                 .collect(),
             silenced: Vec::new(),
@@ -1636,6 +1697,22 @@ impl SavedReport {
                 })
                 .filter(|m| m.value.is_finite())
                 .collect(),
+            log_files: {
+                let mut files: Vec<String> = Vec::new();
+                let source_paths: Vec<&PathBuf> = if report.log_paths.is_empty() {
+                    vec![&report.log_path]
+                } else {
+                    report.log_paths.iter().collect()
+                };
+                for p in source_paths {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        if !name.is_empty() && !files.iter().any(|f| f == name) {
+                            files.push(name.to_string());
+                        }
+                    }
+                }
+                files
+            },
         }
     }
 
@@ -1831,12 +1908,25 @@ fn evaluate_log_filtered(
                     .map(|(field, s)| (names.field(field), clock.spans(s)))
                     .collect();
             }
+            let failing_fields: Vec<String> = lanes
+                .iter()
+                .filter(|(f, s)| !f.is_empty() && !s.is_empty())
+                .map(|(f, _)| f.clone())
+                .collect();
+            result.fields = if failing_fields.is_empty() {
+                ruleset.rule_fields(&rule.id, Some(names))
+            } else {
+                failing_fields
+            };
         }
         results.push(result);
     }
 
+    let first_enable_log_s = display_windows.iter().map(|w| w.0).min().map(us_to_s);
+
     Ok(Report {
         log_path: path.to_path_buf(),
+        log_paths: vec![path.to_path_buf()],
         ruleset_name: ruleset.name.clone(),
         event,
         match_number,
@@ -1846,6 +1936,7 @@ fn evaluate_log_filtered(
         results,
         enabled_unix: clock.spans(&display_windows),
         auto_unix: clock.spans(&auto_windows),
+        first_enable_log_s,
     })
 }
 
@@ -3268,6 +3359,7 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
                 let both_failed = prev.verdict == Verdict::Fail && result.verdict == Verdict::Fail;
                 let later_when = result.when_unix.clone();
                 let later_lanes = result.lanes_unix.clone();
+                let later_fields = result.fields.clone();
                 let mut keep = match (prev.verdict, result.verdict) {
                     (Verdict::Fail, _) => prev.clone(),
                     (_, Verdict::Fail) => result,
@@ -3282,12 +3374,33 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
                             None => keep.lanes_unix.push((name, spans)),
                         }
                     }
+                    for field in later_fields {
+                        if !keep.fields.iter().any(|f| f == &field) {
+                            keep.fields.push(field);
+                        }
+                    }
                 }
                 by_id.insert(keep.rule_id.clone(), keep);
             }
         }
     }
     a.results = by_id.into_values().collect();
+    for p in b.log_paths {
+        if !a.log_paths.iter().any(|existing| existing == &p) {
+            a.log_paths.push(p);
+        }
+    }
+    let a_first_unix = a.enabled_unix.iter().map(|w| w.0).reduce(f64::min);
+    let b_first_unix = b.enabled_unix.iter().map(|w| w.0).reduce(f64::min);
+    if match (a_first_unix, b_first_unix) {
+        (None, Some(_)) => true,
+        (Some(au), Some(bu)) => bu < au,
+        _ => false,
+    } {
+        a.first_enable_log_s = b.first_enable_log_s;
+    } else if a.first_enable_log_s.is_none() {
+        a.first_enable_log_s = b.first_enable_log_s;
+    }
     a.leftover += b.leftover;
     a.enabled_unix.extend(b.enabled_unix);
     a.auto_unix.extend(b.auto_unix);
@@ -3545,6 +3658,8 @@ pub struct SessionEntry {
     pub prematch: Option<SavedReport>,
     pub postmatch: Option<SavedReport>,
     pub ended_unix: Option<i64>,
+    /// Basename of the report JSON inside `path`, when loaded from disk (e.g. `postmatch-q12.json`).
+    pub report_file: Option<String>,
 }
 
 impl SessionEntry {
@@ -3557,12 +3672,18 @@ impl SessionEntry {
         let postmatch_path = path.join(POSTMATCH_REPORT);
         let prematch = SavedReport::load(&prematch_path);
         let postmatch = SavedReport::load(&postmatch_path);
-        let ended_unix = if postmatch.is_some() {
-            file_mtime_unix(&postmatch_path)
+        let (ended_unix, report_file) = if postmatch.is_some() {
+            (
+                file_mtime_unix(&postmatch_path),
+                Some(POSTMATCH_REPORT.to_string()),
+            )
         } else if prematch.is_some() {
-            file_mtime_unix(&prematch_path)
+            (
+                file_mtime_unix(&prematch_path),
+                Some(PREMATCH_REPORT.to_string()),
+            )
         } else {
-            None
+            (None, None)
         };
         let kind = if postmatch.is_some() {
             "Match".into()
@@ -3583,6 +3704,7 @@ impl SessionEntry {
             prematch,
             postmatch,
             ended_unix,
+            report_file,
         }
     }
 }
@@ -3743,6 +3865,7 @@ fn entry_from_report_file(day: &Path, file: &str, ended_unix: Option<i64>) -> Op
         prematch: None,
         postmatch: None,
         ended_unix: ended_unix.or_else(|| file_mtime_unix(&full)),
+        report_file: Some(file.to_string()),
     };
     if saved.kind == "prematch" {
         entry.prematch = Some(saved);
@@ -5108,6 +5231,7 @@ fn finish_rule_measured(
         lanes_unix: Vec::new(),
         cause: None,
         photonlib: None,
+        fields: Vec::new(),
     }
 }
 
@@ -6552,6 +6676,7 @@ rules:
     fn clock_starts_at_first_enable_and_splits_auto() {
         let report = Report {
             log_path: PathBuf::new(),
+            log_paths: Vec::new(),
             ruleset_name: String::new(),
             event: None,
             match_number: None,
@@ -6561,10 +6686,12 @@ rules:
             results: Vec::new(),
             enabled_unix: vec![(1000.0, 1020.0), (1021.0, 1160.0)],
             auto_unix: vec![(1000.0, 1020.0)],
+            first_enable_log_s: Some(42.5),
         };
         let clock = report.clock().unwrap();
         assert_eq!(clock.length_s, 160.0);
         assert_eq!(clock.auto_s, Some(20.0));
+        assert_eq!(clock.start_log_s, Some(42.5));
         assert_eq!(
             report.clock_spans(&[(1133.5, 1141.5), (990.0, 1001.0)]),
             vec![[0.0, 1.0], [133.5, 141.5]]
