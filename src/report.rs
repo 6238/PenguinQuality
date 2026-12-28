@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use crate::baseline::{self, BaselineComparison, BaselineMissing, BaselineSpec, BaselineStore};
 use crate::timeline::{self, Timeline, TimelineReport};
 use crate::versions::{self, VersionExpect, VersionInventory, VersionVerdict};
 use crate::wiring::{self, Diagnosis};
@@ -483,6 +484,10 @@ const VAR_ERRORS: u64 = 1 << 39;
 const VAR_WARNINGS: u64 = 1 << 40;
 const VAR_CRASHES: u64 = 1 << 41;
 const VAR_CODES: u64 = 1 << 42;
+const VAR_HAS_BASELINE: u64 = 1 << 43;
+const VAR_BASELINE: u64 = 1 << 44;
+const VAR_BASELINE_DELTA: u64 = 1 << 45;
+const VAR_BASELINE_PCT: u64 = 1 << 46;
 
 #[derive(Debug)]
 struct CompiledExpr {
@@ -539,6 +544,10 @@ impl CompiledExpr {
                 "warnings" => VAR_WARNINGS,
                 "crashes" => VAR_CRASHES,
                 "codes" => VAR_CODES,
+                "has_baseline" => VAR_HAS_BASELINE,
+                "baseline" => VAR_BASELINE,
+                "baseline_delta" => VAR_BASELINE_DELTA,
+                "baseline_pct" => VAR_BASELINE_PCT,
                 _ => 0,
             };
         }
@@ -573,6 +582,9 @@ impl Ruleset {
                         .map_err(|e| format!("rule '{}': {e}", rule.id))?;
                 }
             }
+            if let Some(spec) = &rule.baseline {
+                spec.validate(&rule.id)?;
+            }
             if let Some(expr) = &rule.expr {
                 if rule.op.is_some() || rule.value.is_some() {
                     return Err(format!(
@@ -595,9 +607,13 @@ impl Ruleset {
                 rule.check,
                 CheckKind::Min | CheckKind::Max | CheckKind::Last | CheckKind::Delta
             ) && (rule.op.is_none() || rule.value.is_none())
+                && !rule
+                    .baseline
+                    .as_ref()
+                    .is_some_and(BaselineSpec::has_thresholds)
             {
                 return Err(format!(
-                    "rule '{}': numeric check requires either expr or op+value",
+                    "rule '{}': numeric check requires expr, op+value, or baseline thresholds",
                     rule.id
                 )
                 .into());
@@ -774,6 +790,13 @@ pub struct Rule {
     /// `ds_errors`: error codes that never count (e.g. a known, harmless vendor warning).
     #[serde(default)]
     ignore_codes: Vec<i32>,
+    /// Optional display unit for numeric measurements (e.g. "V", "A", "Ω").
+    #[serde(default)]
+    unit: Option<String>,
+    /// Optional opt-in baseline comparison (for Prematch friction/wear checks).
+    /// Leave unset for feedforward and normal rules that never depend on baselines.
+    #[serde(default)]
+    baseline: Option<BaselineSpec>,
 }
 
 /// One motor for the `friction` check. `prefix` fills in AdvantageKit-style fields
@@ -1506,6 +1529,26 @@ struct FieldOutcome {
     field: String,
     ok: bool,
     status: FieldStatus,
+    unit: Option<String>,
+    baseline_eligible: bool,
+    baseline: Option<BaselineComparison>,
+    baseline_reason: Option<String>,
+    baseline_missing_failed: bool,
+}
+
+impl FieldOutcome {
+    fn plain(field: String, ok: bool, status: FieldStatus) -> Self {
+        Self {
+            field,
+            ok,
+            status,
+            unit: None,
+            baseline_eligible: false,
+            baseline: None,
+            baseline_reason: None,
+            baseline_missing_failed: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1527,6 +1570,9 @@ enum FieldStatus {
         stat: &'static str,
         measured: f64,
         expr: String,
+    },
+    BaselineOnly {
+        measured: f64,
     },
 }
 
@@ -1603,6 +1649,13 @@ struct TimelineEvalCtx<'a> {
 /// waiting for the field. Back mid-Match, the field enables it within seconds of robotInit.
 const EARLY_REBOOT_MARGIN_S: i64 = 30;
 
+#[derive(Debug, Clone, Default)]
+pub struct MeasurementMeta {
+    pub unit: Option<String>,
+    pub baseline_eligible: bool,
+    pub baseline: Option<BaselineComparison>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RuleResult {
     pub rule_id: String,
@@ -1611,6 +1664,8 @@ pub struct RuleResult {
     pub detail: String,
     pub note: Option<String>,
     pub measured: Vec<(String, f64)>,
+    /// Optional per-measurement display unit and baseline comparison metadata.
+    pub measurement_meta: HashMap<String, MeasurementMeta>,
     /// Set by the `wiring` check.
     pub wiring: Option<Box<Diagnosis>>,
     /// When a Failure happened, as (start, end) unix seconds. Empty when it can't be placed.
@@ -1745,6 +1800,18 @@ pub struct SavedMeasurement {
     pub rule_id: String,
     pub name: String,
     pub value: f64,
+    /// Optional display unit (e.g. "V", "A", "Ω").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Human-readable title of the Rule that produced this measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_title: Option<String>,
+    /// True when this measurement belongs to a Rule with opt-in `baseline:` configured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline_eligible: bool,
+    /// Baseline comparison computed when this Report was evaluated, if an accepted baseline existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<BaselineComparison>,
 }
 
 /// The time axis of a Report: second 0 is the first enable.
@@ -1912,10 +1979,17 @@ impl SavedReport {
                 .results
                 .iter()
                 .flat_map(|r| {
-                    r.measured.iter().map(|(name, value)| SavedMeasurement {
-                        rule_id: r.rule_id.clone(),
-                        name: name.clone(),
-                        value: *value,
+                    r.measured.iter().map(|(name, value)| {
+                        let meta = r.measurement_meta.get(name);
+                        SavedMeasurement {
+                            rule_id: r.rule_id.clone(),
+                            name: name.clone(),
+                            value: *value,
+                            unit: meta.and_then(|m| m.unit.clone()),
+                            rule_title: Some(r.title.clone()),
+                            baseline_eligible: meta.is_some_and(|m| m.baseline_eligible),
+                            baseline: meta.and_then(|m| m.baseline.clone()),
+                        }
                     })
                 })
                 .filter(|m| m.value.is_finite())
@@ -1955,7 +2029,36 @@ impl SavedReport {
     }
 }
 
+fn baselines_for_ruleset(ruleset: &Ruleset, dir: Option<&Path>) -> BaselineStore {
+    if !ruleset.rules.iter().any(|r| r.baseline.is_some()) {
+        return BaselineStore::default();
+    }
+    if let Some(d) = dir {
+        if let Some(parent) = d.parent() {
+            let candidate = parent.join(baseline::BASELINES_FILE);
+            if candidate.is_file() {
+                return baseline::load_from(&candidate);
+            }
+        }
+        let direct = d.join(baseline::BASELINES_FILE);
+        if direct.is_file() {
+            return baseline::load_from(&direct);
+        }
+    }
+    baseline::load()
+}
+
 pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Report> {
+    let baselines = baselines_for_ruleset(ruleset, path.parent());
+    evaluate_log_with_baselines(path, ruleset, names, &baselines)
+}
+
+pub fn evaluate_log_with_baselines(
+    path: &Path,
+    ruleset: &Ruleset,
+    names: &Names,
+    baselines: &BaselineStore,
+) -> Result<Report> {
     let needs_timeline = ruleset.rules.iter().any(|r| {
         r.applies.runs_offline()
             && matches!(
@@ -1979,8 +2082,16 @@ pub fn evaluate_log(path: &Path, ruleset: &Ruleset, names: &Names) -> Result<Rep
         }),
         _ => None,
     };
-    let mut report =
-        evaluate_log_filtered(path, ruleset, names, None, None, None, tl_ctx.as_ref())?;
+    let mut report = evaluate_log_filtered(
+        path,
+        ruleset,
+        names,
+        None,
+        None,
+        None,
+        tl_ctx.as_ref(),
+        baselines,
+    )?;
     if let Some(ctx) = tl_ctx.as_ref() {
         if ruleset.rules.iter().any(|r| {
             r.applies.runs_offline()
@@ -2159,6 +2270,7 @@ fn load_hoot_firmware_cached<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_log_filtered(
     path: &Path,
     ruleset: &Ruleset,
@@ -2167,6 +2279,7 @@ fn evaluate_log_filtered(
     utility_mode: Option<&str>,
     range: Option<&[(u64, u64)]>,
     tl_ctx: Option<&TimelineEvalCtx<'_>>,
+    baselines: &BaselineStore,
 ) -> Result<Report> {
     let mut wanted = HashSet::new();
     wanted.insert(ruleset.header.utility_mode_field().to_string());
@@ -2298,6 +2411,7 @@ fn evaluate_log_filtered(
             names,
             path,
             tl_ctx,
+            baselines,
             &mut cache,
         );
         if result.verdict == Verdict::Fail {
@@ -2730,6 +2844,7 @@ pub fn maybe_write_session_reports_or_builtin(
         .last()
         .map(|s| s.mode.clone())
         .or_else(|| utility_mode_name(&probe_log, &ruleset));
+    let baselines = baselines_for_ruleset(&ruleset, Some(session));
     let report = evaluate_log_filtered(
         wpilog,
         &ruleset,
@@ -2738,6 +2853,7 @@ pub fn maybe_write_session_reports_or_builtin(
         mode.as_deref(),
         range_arg,
         tl_ctx.as_ref(),
+        &baselines,
     )?;
     let saved = SavedReport::from_eval(kind, &report, mode);
     if let Err(err) = saved.write(&dest) {
@@ -2861,6 +2977,10 @@ pub(crate) fn evaluate_match_pieces(
             .collect::<HashSet<_>>()
             .len(),
     });
+    let baselines = baselines_for_ruleset(
+        ruleset,
+        found.pieces.first().and_then(|(p, _, _)| p.parent()),
+    );
     let mut merged: Option<Report> = None;
     for (wpilog, start, end) in &found.pieces {
         let range = [(*start, *end)];
@@ -2872,6 +2992,7 @@ pub(crate) fn evaluate_match_pieces(
             None,
             Some(&range),
             tl_ctx.as_ref(),
+            &baselines,
         )?;
         report.event = found.event.clone();
         report.match_number = Some(found.match_number.clone());
@@ -3664,6 +3785,26 @@ pub fn maybe_write_day_reports_with_open_or_builtin(
     deploy: Option<&Path>,
     open_wpilogs: &HashSet<String>,
 ) -> Result<Option<SavedReport>> {
+    let (ruleset, _, _) = load_deploy_or_builtin(deploy)?;
+    let baselines = baselines_for_ruleset(&ruleset, Some(day));
+    maybe_write_day_reports_with_baselines_or_builtin(day, deploy, open_wpilogs, &baselines)
+}
+
+pub fn maybe_write_day_reports_with_baselines(
+    day: &Path,
+    deploy: &Path,
+    open_wpilogs: &HashSet<String>,
+    baselines: &BaselineStore,
+) -> Result<Option<SavedReport>> {
+    maybe_write_day_reports_with_baselines_or_builtin(day, Some(deploy), open_wpilogs, baselines)
+}
+
+pub fn maybe_write_day_reports_with_baselines_or_builtin(
+    day: &Path,
+    deploy: Option<&Path>,
+    open_wpilogs: &HashSet<String>,
+    baselines: &BaselineStore,
+) -> Result<Option<SavedReport>> {
     let (ruleset, names, _) = load_deploy_or_builtin(deploy)?;
     let mut timeline = timeline::rebuild(day)?;
     let logs = discover_wpilogs(day)?;
@@ -3793,6 +3934,7 @@ pub fn maybe_write_day_reports_with_open_or_builtin(
             Some(&found.mode),
             Some(&range),
             tl_ctx.as_ref(),
+            baselines,
         )?;
         enrich_versions_from_photon_window(
             &mut report,
@@ -4711,7 +4853,45 @@ fn friction_fit(
     })
 }
 
-fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleResult {
+fn bind_baseline_vars(
+    ctx: &mut cel::Context<'_, '_>,
+    vars: u64,
+    cmp: Option<&BaselineComparison>,
+) {
+    if vars & VAR_HAS_BASELINE != 0 {
+        ctx.add_variable_from_value("has_baseline", cmp.is_some());
+    }
+    if vars & VAR_BASELINE != 0 {
+        ctx.add_variable_from_value(
+            "baseline",
+            cmp.map(|c| c.baseline_value).unwrap_or(0.0),
+        );
+    }
+    if vars & VAR_BASELINE_DELTA != 0 {
+        ctx.add_variable_from_value("baseline_delta", cmp.map(|c| c.delta).unwrap_or(0.0));
+    }
+    if vars & VAR_BASELINE_PCT != 0 {
+        ctx.add_variable_from_value(
+            "baseline_pct",
+            cmp.and_then(|c| c.pct_delta).unwrap_or(0.0),
+        );
+    }
+}
+
+fn friction_metric_unit(metric: &str) -> Option<&'static str> {
+    match metric {
+        "i_static_a" | "ripple_a" | "asym_a" => Some("A"),
+        "temp_c" => Some("°C"),
+        _ => None,
+    }
+}
+
+fn eval_friction(
+    rule: &Rule,
+    akit: &LogData,
+    windows: &[(u64, u64)],
+    baselines: &BaselineStore,
+) -> RuleResult {
     let params = FrictionParams {
         settle_us: rule.settle_ms.unwrap_or(400).saturating_mul(1000),
         min_level_us: rule.min_level_ms.unwrap_or(700).saturating_mul(1000),
@@ -4723,10 +4903,16 @@ fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleRes
             .and_then(|f| akit.series.get(f))
             .map(Series::as_numeric_cow)
     };
+    let checked_metrics: Vec<&str> = match &rule.baseline {
+        Some(spec) if !spec.metrics.is_empty() => spec.metrics.iter().map(String::as_str).collect(),
+        Some(_) => vec!["i_static_a"],
+        None => Vec::new(),
+    };
     let mut passed = Vec::new();
     let mut failed = Vec::new();
     let mut skipped = Vec::new();
     let mut measured: Vec<(String, f64)> = Vec::new();
+    let mut meta: HashMap<String, MeasurementMeta> = HashMap::new();
     for m in &rule.motors {
         let (Some(vel), Some(cur), Some(volt)) = (
             numeric(&m.velocity),
@@ -4752,15 +4938,65 @@ fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleRes
                     .fold(f64::NAN, f64::max)
             })
             .unwrap_or(f64::NAN);
-        measured.push((format!("{} i_static_a", m.name), fit.i_static_a));
-        measured.push((format!("{} viscous", m.name), fit.viscous));
-        measured.push((format!("{} ripple_a", m.name), fit.ripple_a));
-        measured.push((format!("{} r2", m.name), fit.r2));
-        measured.push((format!("{} asym_a", m.name), fit.asym_a));
+
+        let mut metric_entries: Vec<(&str, String, f64)> = vec![
+            ("i_static_a", format!("{} i_static_a", m.name), fit.i_static_a),
+            ("viscous", format!("{} viscous", m.name), fit.viscous),
+            ("ripple_a", format!("{} ripple_a", m.name), fit.ripple_a),
+            ("r2", format!("{} r2", m.name), fit.r2),
+            ("asym_a", format!("{} asym_a", m.name), fit.asym_a),
+        ];
         if temp_c.is_finite() {
-            measured.push((format!("{} temp_c", m.name), temp_c));
+            metric_entries.push(("temp_c", format!("{} temp_c", m.name), temp_c));
         }
-        let ok = if rule.expr.is_some() {
+
+        let mut baseline_ok = true;
+        let mut baseline_fail_notes: Vec<String> = Vec::new();
+        let mut metric_cmps: HashMap<&str, BaselineComparison> = HashMap::new();
+        for (metric, key, val) in &metric_entries {
+            measured.push((key.clone(), *val));
+            let unit = friction_metric_unit(metric);
+            let eligible = rule.baseline.is_some() && checked_metrics.contains(metric);
+            let mut cmp_opt = None;
+            if let Some(spec) = &rule.baseline {
+                if eligible {
+                    if let Some((bl_val, bl_entry)) = baselines.value(&rule.id, key) {
+                        let (cmp, reason) = spec.evaluate(
+                            *val,
+                            bl_val,
+                            bl_entry.accepted_unix,
+                            bl_entry.note.as_deref(),
+                            unit,
+                        );
+                        if !cmp.ok {
+                            baseline_ok = false;
+                            if let Some(r) = reason {
+                                baseline_fail_notes.push(format!("{metric}: {r}"));
+                            }
+                        }
+                        metric_cmps.insert(metric, cmp.clone());
+                        cmp_opt = Some(cmp);
+                    } else if spec.when_missing == BaselineMissing::Fail {
+                        baseline_ok = false;
+                        baseline_fail_notes.push("no accepted baseline yet".into());
+                    }
+                }
+            }
+            meta.insert(
+                key.clone(),
+                MeasurementMeta {
+                    unit: unit.map(str::to_string),
+                    baseline_eligible: eligible,
+                    baseline: cmp_opt,
+                },
+            );
+        }
+
+        let primary_cmp = checked_metrics
+            .first()
+            .and_then(|m_name| metric_cmps.get(m_name));
+
+        let base_ok = if rule.expr.is_some() {
             match eval_cel_with(rule, |ctx, vars| {
                 if vars & VAR_VALUE != 0 {
                     ctx.add_variable_from_value("value", fit.i_static_a);
@@ -4789,31 +5025,46 @@ fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleRes
                 if vars & VAR_NAME != 0 {
                     ctx.add_variable_from_value("name", m.name.clone());
                 }
+                bind_baseline_vars(ctx, vars, primary_cmp);
             }) {
                 Ok(b) => b,
                 Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
             }
-        } else {
+        } else if rule.op.is_some() || rule.value.is_some() {
             compare(
                 fit.i_static_a,
                 rule.op.unwrap_or(Op::Lte),
                 rule.value.unwrap_or(f64::INFINITY),
             )
+        } else {
+            true
+        };
+        let ok = base_ok && baseline_ok;
+        let fmt_m = |metric: &str, val: f64, unit: Option<&str>| -> String {
+            match metric_cmps.get(metric) {
+                Some(cmp) => baseline::format_with_baseline(val, unit, cmp),
+                None => baseline::format_value(val, unit),
+            }
         };
         let temp = if temp_c.is_finite() {
             format!(", {temp_c:.0}°C")
         } else {
             String::new()
         };
-        let line = format!(
-            "{} static {:.2} A, ripple {:.2} A, asym {:.2} A, r² {:.2} ({} levels{temp})",
+        let mut line = format!(
+            "{} static {}, ripple {}, asym {}, r² {:.2} ({} levels{temp})",
             m.name,
-            fit.i_static_a,
-            fit.ripple_a,
-            fit.asym_a,
+            fmt_m("i_static_a", fit.i_static_a, Some("A")),
+            fmt_m("ripple_a", fit.ripple_a, Some("A")),
+            fmt_m("asym_a", fit.asym_a, Some("A")),
             fit.r2,
             fit.levels.len()
         );
+        if !baseline_fail_notes.is_empty() {
+            baseline_fail_notes.sort();
+            baseline_fail_notes.dedup();
+            line.push_str(&format!(" [{}]", baseline_fail_notes.join("; ")));
+        }
         if ok {
             passed.push(line);
         } else {
@@ -4825,7 +5076,7 @@ fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleRes
         if let Some(expr) = &rule.expr {
             detail.push_str(&format!(" (expr: {expr})"));
         }
-        return finish_rule_measured(rule, Verdict::Fail, detail, measured);
+        return finish_rule_with_meta(rule, Verdict::Fail, detail, measured, meta);
     }
     if passed.is_empty() {
         let why = if skipped.is_empty() {
@@ -4843,9 +5094,10 @@ fn eval_friction(rule: &Rule, akit: &LogData, windows: &[(u64, u64)]) -> RuleRes
     if !skipped.is_empty() {
         detail.push_str(&format!("; skipped: {}", skipped.join(", ")));
     }
-    finish_rule_measured(rule, Verdict::Pass, detail, measured)
+    finish_rule_with_meta(rule, Verdict::Pass, detail, measured, meta)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_path_resistance(
     rule: &Rule,
     names: &Names,
@@ -4853,6 +5105,7 @@ fn eval_path_resistance(
     enabled: &[(u64, u64)],
     wpilog: &Path,
     window_key: WindowKey,
+    baselines: &BaselineStore,
     cache: &mut EvalCache,
 ) -> RuleResult {
     let pdh = rule
@@ -4975,9 +5228,41 @@ fn eval_path_resistance(
         return finish_rule(rule, Verdict::Skip, format!("no resistance windows{extra}"));
     }
 
-    let mut failed: Vec<&PathResEntry> = Vec::new();
-    if rule.expr.is_some() {
-        for entry in measured {
+    let mut failed: Vec<(&PathResEntry, Option<BaselineComparison>, Option<String>, bool)> =
+        Vec::new();
+    let mut meta: HashMap<String, MeasurementMeta> = HashMap::new();
+    let unit_str = rule.unit.as_deref().unwrap_or("Ω");
+    for entry in measured {
+        let mut cmp_opt = None;
+        let mut bl_reason = None;
+        let mut bl_missing_fail = false;
+        let mut baseline_ok = true;
+        if let Some(spec) = &rule.baseline {
+            if let Some((bl_val, bl_entry)) = baselines.value(&rule.id, &entry.name) {
+                let (cmp, reason) = spec.evaluate(
+                    entry.ohms,
+                    bl_val,
+                    bl_entry.accepted_unix,
+                    bl_entry.note.as_deref(),
+                    Some(unit_str),
+                );
+                baseline_ok = cmp.ok;
+                cmp_opt = Some(cmp);
+                bl_reason = reason;
+            } else if spec.when_missing == BaselineMissing::Fail {
+                baseline_ok = false;
+                bl_missing_fail = true;
+            }
+        }
+        meta.insert(
+            entry.name.clone(),
+            MeasurementMeta {
+                unit: Some(unit_str.to_string()),
+                baseline_eligible: rule.baseline.is_some(),
+                baseline: cmp_opt.clone(),
+            },
+        );
+        let base_ok = if rule.expr.is_some() {
             match eval_cel_with(rule, |ctx, vars| {
                 if vars & VAR_VALUE != 0 {
                     ctx.add_variable_from_value("value", entry.ohms);
@@ -5003,49 +5288,68 @@ fn eval_path_resistance(
                 if vars & VAR_BUS != 0 {
                     ctx.add_variable_from_value("bus", entry.bus.clone());
                 }
+                bind_baseline_vars(ctx, vars, cmp_opt.as_ref());
             }) {
-                Ok(true) => {}
-                Ok(false) => failed.push(entry),
+                Ok(b) => b,
                 Err(err) => return finish_rule(rule, Verdict::Skip, err.to_string()),
             }
-        }
-    } else {
-        let threshold = rule.value.unwrap_or(0.05);
-        let op = rule.op.unwrap_or(Op::Lte);
-        for entry in measured {
-            if !compare(entry.ohms, op, threshold) {
-                failed.push(entry);
-            }
+        } else if rule.op.is_some() || rule.value.is_some() || rule.baseline.is_none() {
+            let threshold = rule.value.unwrap_or(0.05);
+            let op = rule.op.unwrap_or(Op::Lte);
+            compare(entry.ohms, op, threshold)
+        } else {
+            true
+        };
+        if !(base_ok && baseline_ok) {
+            failed.push((entry, cmp_opt, bl_reason, bl_missing_fail));
         }
     }
 
     let measured_vals: Vec<(String, f64)> =
         measured.iter().map(|e| (e.name.clone(), e.ohms)).collect();
     if failed.is_empty() {
-        finish_rule_measured(
+        finish_rule_with_meta(
             rule,
             Verdict::Pass,
             format!("{} paths ok", measured.len()),
             measured_vals,
+            meta,
         )
     } else {
         let detail = failed
             .iter()
-            .map(|e| format!("{} {:.0} mΩ (n={})", e.name, e.ohms * 1000.0, e.windows))
+            .map(|(e, cmp, reason, missing_fail)| {
+                let mut s = format!("{} {:.0} mΩ", e.name, e.ohms * 1000.0);
+                if let Some(c) = cmp {
+                    let delta = baseline::format_delta_summary(c, Some(unit_str));
+                    if let Some(r) = reason {
+                        s.push_str(&format!(" ({delta}; {r})"));
+                    } else {
+                        s.push_str(&format!(" ({delta})"));
+                    }
+                } else if *missing_fail {
+                    s.push_str(" (no accepted baseline yet)");
+                }
+                s.push_str(&format!(" (n={})", e.windows));
+                s
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let suffix = if let Some(expr) = &rule.expr {
-            format!("(expr: {expr})")
-        } else {
+            format!(" (expr: {expr})")
+        } else if rule.op.is_some() || rule.value.is_some() || rule.baseline.is_none() {
             let threshold = rule.value.unwrap_or(0.05);
             let op = rule.op.unwrap_or(Op::Lte);
-            format!("(need {} {:.0} mΩ)", op_label(op), threshold * 1000.0)
+            format!(" (need {} {:.0} mΩ)", op_label(op), threshold * 1000.0)
+        } else {
+            String::new()
         };
-        finish_rule_measured(
+        finish_rule_with_meta(
             rule,
             Verdict::Fail,
-            format!("{detail} {suffix}"),
+            format!("{detail}{suffix}"),
             measured_vals,
+            meta,
         )
     }
 }
@@ -5681,6 +5985,7 @@ fn eval_rule(
     names: &Names,
     wpilog: &Path,
     tl_ctx: Option<&TimelineEvalCtx<'_>>,
+    baselines: &BaselineStore,
     cache: &mut EvalCache,
 ) -> RuleResult {
     match rule.check {
@@ -5703,13 +6008,15 @@ fn eval_rule(
     let (windows, window_key) = rule_windows(rule, ruleset, enabled, range, utility_windows);
     let scoped = !windows.is_empty();
     if rule.check == CheckKind::PathResistance {
-        return eval_path_resistance(rule, names, log, &windows, wpilog, window_key, cache);
+        return eval_path_resistance(
+            rule, names, log, &windows, wpilog, window_key, baselines, cache,
+        );
     }
     if rule.check == CheckKind::Wiring {
         return eval_wiring(rule, names, log, enabled, &windows, wpilog, cache);
     }
     if rule.check == CheckKind::Friction {
-        return eval_friction(rule, log, &windows);
+        return eval_friction(rule, log, &windows, baselines);
     }
     if rule.check == CheckKind::CanIds {
         if tl_ctx.is_some() {
@@ -5743,14 +6050,14 @@ fn eval_rule(
     let mut missing = Vec::new();
     for field in fields {
         match log.series.get(field) {
-            None => missing.push(FieldOutcome {
-                field: field.to_string(),
-                ok: false,
-                status: FieldStatus::Missing,
-            }),
+            None => missing.push(FieldOutcome::plain(
+                field.to_string(),
+                false,
+                FieldStatus::Missing,
+            )),
             Some(samples) => {
                 match check_field_cached(
-                    rule, field, samples, &windows, scoped, window_key, names, cache,
+                    rule, field, samples, &windows, scoped, window_key, names, baselines, cache,
                 ) {
                     Ok(o) => outcomes.push(o),
                     Err(detail) => {
@@ -5762,6 +6069,7 @@ fn eval_rule(
     }
 
     let measured_vals = outcomes_measured(names, &outcomes);
+    let meta = outcomes_meta(names, &outcomes);
 
     if !missing.is_empty() && outcomes.is_empty() {
         let detail = format_outcomes(names, &missing);
@@ -5769,27 +6077,29 @@ fn eval_rule(
             OnMissing::Skip => Verdict::Skip,
             OnMissing::Fail => Verdict::Fail,
         };
-        return finish_rule_measured(rule, verdict, detail, measured_vals);
+        return finish_rule_with_meta(rule, verdict, detail, measured_vals, meta);
     }
 
     let failed: Vec<_> = outcomes.iter().filter(|o| !o.ok).cloned().collect();
     if failed.is_empty() && (missing.is_empty() || rule.on_missing == OnMissing::Skip) {
-        finish_rule_measured(
+        finish_rule_with_meta(
             rule,
             Verdict::Pass,
             format_outcomes(names, &outcomes),
             measured_vals,
+            meta,
         )
     } else {
         let mut shown = failed;
         if rule.on_missing == OnMissing::Fail {
             shown.extend(missing);
         }
-        finish_rule_measured(
+        finish_rule_with_meta(
             rule,
             Verdict::Fail,
             format_outcomes(names, &shown),
             measured_vals,
+            meta,
         )
     }
 }
@@ -5799,7 +6109,9 @@ fn outcomes_measured(names: &Names, outcomes: &[FieldOutcome]) -> Vec<(String, f
     for o in outcomes {
         let label = names.field(&o.field);
         match &o.status {
-            FieldStatus::Numeric { measured, .. } | FieldStatus::ExprNumeric { measured, .. } => {
+            FieldStatus::Numeric { measured, .. }
+            | FieldStatus::ExprNumeric { measured, .. }
+            | FieldStatus::BaselineOnly { measured } => {
                 out.push((label, *measured));
             }
             FieldStatus::Bool { bad_s, .. } => {
@@ -5807,6 +6119,25 @@ fn outcomes_measured(names: &Names, outcomes: &[FieldOutcome]) -> Vec<(String, f
             }
             FieldStatus::Missing | FieldStatus::NoSamples => {}
         }
+    }
+    out
+}
+
+fn outcomes_meta(names: &Names, outcomes: &[FieldOutcome]) -> HashMap<String, MeasurementMeta> {
+    let mut out = HashMap::new();
+    for o in outcomes {
+        if o.unit.is_none() && !o.baseline_eligible && o.baseline.is_none() {
+            continue;
+        }
+        let label = names.field(&o.field);
+        out.insert(
+            label,
+            MeasurementMeta {
+                unit: o.unit.clone(),
+                baseline_eligible: o.baseline_eligible,
+                baseline: o.baseline.clone(),
+            },
+        );
     }
     out
 }
@@ -5821,6 +6152,23 @@ fn format_outcomes(names: &Names, outcomes: &[FieldOutcome]) -> String {
 
 fn format_outcome(names: &Names, outcome: &FieldOutcome) -> String {
     let name = names.field(&outcome.field);
+    let unit = outcome.unit.as_deref();
+    let baseline_suffix = |cmp: Option<&BaselineComparison>,
+                           reason: Option<&str>,
+                           missing_failed: bool|
+     -> String {
+        if let Some(c) = cmp {
+            let delta = baseline::format_delta_summary(c, unit);
+            match reason {
+                Some(r) => format!(" ({delta}; {r})"),
+                None => format!(" ({delta})"),
+            }
+        } else if missing_failed {
+            " (no accepted baseline yet)".to_string()
+        } else {
+            String::new()
+        }
+    };
     match &outcome.status {
         FieldStatus::Missing => format!("{name} missing"),
         FieldStatus::NoSamples => format!("{name} no samples"),
@@ -5848,17 +6196,53 @@ fn format_outcome(names: &Names, outcome: &FieldOutcome) -> String {
             measured,
             op,
             threshold,
-        } => format!(
-            "{name} {stat}={} (need {} {})",
-            format_number(*measured),
-            op_label(*op),
-            format_number(*threshold)
-        ),
+        } => {
+            let val = if unit.is_some() {
+                baseline::format_value(*measured, unit)
+            } else {
+                format_number(*measured)
+            };
+            let bl = baseline_suffix(
+                outcome.baseline.as_ref(),
+                outcome.baseline_reason.as_deref(),
+                outcome.baseline_missing_failed,
+            );
+            format!(
+                "{name} {stat}={val}{bl} (need {} {})",
+                op_label(*op),
+                format_number(*threshold)
+            )
+        }
         FieldStatus::ExprNumeric {
             stat,
             measured,
             expr,
-        } => format!("{name} {stat}={} (expr: {expr})", format_number(*measured),),
+        } => {
+            let val = if unit.is_some() {
+                baseline::format_value(*measured, unit)
+            } else {
+                format_number(*measured)
+            };
+            let bl = baseline_suffix(
+                outcome.baseline.as_ref(),
+                outcome.baseline_reason.as_deref(),
+                outcome.baseline_missing_failed,
+            );
+            format!("{name} {stat}={val}{bl} (expr: {expr})")
+        }
+        FieldStatus::BaselineOnly { measured } => {
+            let val = baseline::format_value(*measured, unit);
+            let bl = baseline_suffix(
+                outcome.baseline.as_ref(),
+                outcome.baseline_reason.as_deref(),
+                outcome.baseline_missing_failed,
+            );
+            if bl.is_empty() {
+                format!("{name} {val} (no baseline yet)")
+            } else {
+                format!("{name} {val}{bl}")
+            }
+        }
     }
 }
 
@@ -5872,6 +6256,16 @@ fn finish_rule_measured(
     detail: String,
     measured: Vec<(String, f64)>,
 ) -> RuleResult {
+    finish_rule_with_meta(rule, verdict, detail, measured, HashMap::new())
+}
+
+fn finish_rule_with_meta(
+    rule: &Rule,
+    verdict: Verdict,
+    detail: String,
+    measured: Vec<(String, f64)>,
+    measurement_meta: HashMap<String, MeasurementMeta>,
+) -> RuleResult {
     RuleResult {
         rule_id: rule.id.clone(),
         title: rule.title.clone(),
@@ -5879,6 +6273,7 @@ fn finish_rule_measured(
         detail,
         note: rule.note.clone(),
         measured,
+        measurement_meta,
         wiring: None,
         when_unix: Vec::new(),
         lanes_unix: Vec::new(),
@@ -6130,6 +6525,7 @@ fn compute_bool_stats_in_scope(series: &Series, intervals: &[(u64, u64)]) -> Opt
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_field_cached(
     rule: &Rule,
     field: &str,
@@ -6138,6 +6534,7 @@ fn check_field_cached(
     scoped: bool,
     window_key: WindowKey,
     names: &Names,
+    baselines: &BaselineStore,
     cache: &mut EvalCache,
 ) -> Result<FieldOutcome> {
     let key = (field.to_string(), window_key);
@@ -6151,11 +6548,7 @@ fn check_field_cached(
                 }
             });
             let Some(stats) = stats else {
-                return Ok(FieldOutcome {
-                    field: field.into(),
-                    ok: false,
-                    status: FieldStatus::NoSamples,
-                });
+                return Ok(FieldOutcome::plain(field.into(), false, FieldStatus::NoSamples));
             };
             eval_bool_stats(rule, field, stats, names)
         }
@@ -6172,15 +6565,11 @@ fn check_field_cached(
             });
             let Some(stats) = stats else {
                 if !any_sample {
-                    return Ok(FieldOutcome {
-                        field: field.into(),
-                        ok: false,
-                        status: FieldStatus::NoSamples,
-                    });
+                    return Ok(FieldOutcome::plain(field.into(), false, FieldStatus::NoSamples));
                 }
                 return Err(format!("{field}: not numeric").into());
             };
-            eval_numeric_stats(rule, field, stats, names)
+            eval_numeric_stats(rule, field, stats, names, baselines)
         }
         CheckKind::PathResistance
         | CheckKind::Reboot
@@ -6238,15 +6627,15 @@ fn eval_bool_stats(
     } else {
         default_ok
     };
-    Ok(FieldOutcome {
-        field: field.into(),
+    Ok(FieldOutcome::plain(
+        field.into(),
         ok,
-        status: FieldStatus::Bool {
+        FieldStatus::Bool {
             bad_s,
             dropped,
             expr: rule.expr.clone(),
         },
-    })
+    ))
 }
 
 fn eval_numeric_stats(
@@ -6254,6 +6643,7 @@ fn eval_numeric_stats(
     field: &str,
     stats: NumericStats,
     names: &Names,
+    baselines: &BaselineStore,
 ) -> Result<FieldOutcome> {
     let measured = match rule.check {
         CheckKind::Min => stats.min,
@@ -6262,8 +6652,33 @@ fn eval_numeric_stats(
         CheckKind::Delta => stats.delta,
         _ => unreachable!(),
     };
+    let label = names.field(field);
+    let unit = rule.unit.as_deref();
+    let baseline_eligible = rule.baseline.is_some();
+    let mut baseline_cmp = None;
+    let mut baseline_reason = None;
+    let mut baseline_missing_failed = false;
+    let mut baseline_ok = true;
+    if let Some(spec) = &rule.baseline {
+        if let Some((bl_val, bl_entry)) = baselines.value(&rule.id, &label) {
+            let (cmp, reason) = spec.evaluate(
+                measured,
+                bl_val,
+                bl_entry.accepted_unix,
+                bl_entry.note.as_deref(),
+                unit,
+            );
+            baseline_ok = cmp.ok;
+            baseline_cmp = Some(cmp);
+            baseline_reason = reason;
+        } else if spec.when_missing == BaselineMissing::Fail {
+            baseline_ok = false;
+            baseline_missing_failed = true;
+        }
+    }
+
     if let Some(expr) = &rule.expr {
-        let ok = eval_cel_with(rule, |ctx, vars| {
+        let base_ok = eval_cel_with(rule, |ctx, vars| {
             if vars & VAR_VALUE != 0 {
                 ctx.add_variable_from_value("value", measured);
             }
@@ -6289,44 +6704,65 @@ fn eval_numeric_stats(
                 ctx.add_variable_from_value("field", field.to_string());
             }
             if vars & VAR_NAME != 0 {
-                ctx.add_variable_from_value("name", names.field(field));
+                ctx.add_variable_from_value("name", label.clone());
             }
+            bind_baseline_vars(ctx, vars, baseline_cmp.as_ref());
         })?;
         return Ok(FieldOutcome {
             field: field.into(),
-            ok,
+            ok: base_ok && baseline_ok,
             status: FieldStatus::ExprNumeric {
                 stat: check_label(rule.check),
                 measured,
                 expr: expr.clone(),
             },
+            unit: rule.unit.clone(),
+            baseline_eligible,
+            baseline: baseline_cmp,
+            baseline_reason,
+            baseline_missing_failed,
         });
     }
-    let threshold = rule.value.ok_or("numeric check needs value:")?;
-    let op = rule.op.ok_or("numeric check needs op:")?;
-    let ok = compare(measured, op, threshold);
-    Ok(FieldOutcome {
-        field: field.into(),
-        ok,
-        status: FieldStatus::Numeric {
-            stat: check_label(rule.check),
-            measured,
-            op,
-            threshold,
-        },
-    })
+    if let (Some(op), Some(threshold)) = (rule.op, rule.value) {
+        let base_ok = compare(measured, op, threshold);
+        return Ok(FieldOutcome {
+            field: field.into(),
+            ok: base_ok && baseline_ok,
+            status: FieldStatus::Numeric {
+                stat: check_label(rule.check),
+                measured,
+                op,
+                threshold,
+            },
+            unit: rule.unit.clone(),
+            baseline_eligible,
+            baseline: baseline_cmp,
+            baseline_reason,
+            baseline_missing_failed,
+        });
+    }
+    if rule.baseline.is_some() {
+        return Ok(FieldOutcome {
+            field: field.into(),
+            ok: baseline_ok,
+            status: FieldStatus::BaselineOnly { measured },
+            unit: rule.unit.clone(),
+            baseline_eligible: true,
+            baseline: baseline_cmp,
+            baseline_reason,
+            baseline_missing_failed,
+        });
+    }
+    Err("numeric check needs op+value, expr, or baseline:".into())
 }
 
 #[cfg(test)]
 fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutcome> {
     if series.is_empty() {
-        return Ok(FieldOutcome {
-            field: field.into(),
-            ok: false,
-            status: FieldStatus::NoSamples,
-        });
+        return Ok(FieldOutcome::plain(field.into(), false, FieldStatus::NoSamples));
     }
     let names = Names::default();
+    let baselines = BaselineStore::default();
     match rule.check {
         CheckKind::NeverTrue | CheckKind::AlwaysTrue => {
             let stats = compute_bool_stats(series).unwrap();
@@ -6335,7 +6771,7 @@ fn check_samples(rule: &Rule, field: &str, series: &Series) -> Result<FieldOutco
         CheckKind::Min | CheckKind::Max | CheckKind::Last | CheckKind::Delta => {
             let stats =
                 compute_numeric_stats(series).ok_or_else(|| format!("{field}: not numeric"))?;
-            eval_numeric_stats(rule, field, stats, &names)
+            eval_numeric_stats(rule, field, stats, &names, &baselines)
         }
         CheckKind::PathResistance
         | CheckKind::Reboot
@@ -6758,6 +7194,8 @@ mod tests {
             min_level_ms: None,
             min_volts: None,
             ignore_codes: Vec::new(),
+            unit: None,
+            baseline: None,
         };
         let out =
             eval_bool_stats(&rule, "/Drive/Gyro/Connected", stats, &Names::default()).unwrap();
@@ -6806,6 +7244,8 @@ mod tests {
             min_level_ms: None,
             min_volts: None,
             ignore_codes: Vec::new(),
+            unit: None,
+            baseline: None,
         };
         let series = Series::Number(vec![(0, 11.0), (10, 8.0)]);
         let out = check_samples(&rule, "/SystemStats/BatteryVoltage", &series).unwrap();
@@ -7248,6 +7688,7 @@ mod tests {
             &Names::default(),
             Path::new("x.wpilog"),
             None,
+            &BaselineStore::default(),
             &mut EvalCache::default(),
         );
         assert_eq!(r.verdict, Verdict::Skip);
@@ -7291,13 +7732,14 @@ rules:
                 series,
             }
         };
-        let good = eval_friction(rule, &log_for(1.0), &[]);
+        let empty_bl = BaselineStore::default();
+        let good = eval_friction(rule, &log_for(1.0), &[], &empty_bl);
         assert_eq!(good.verdict, Verdict::Pass, "{}", good.detail);
         assert!(good
             .measured
             .iter()
             .any(|(n, v)| n == "Hopper indexer i_static_a" && (v - 1.0).abs() < 1e-6));
-        let bad = eval_friction(rule, &log_for(2.0), &[]);
+        let bad = eval_friction(rule, &log_for(2.0), &[], &empty_bl);
         assert_eq!(bad.verdict, Verdict::Fail, "{}", bad.detail);
         let none = eval_friction(
             rule,
@@ -7306,6 +7748,7 @@ rules:
                 series: BTreeMap::new(),
             },
             &[],
+            &empty_bl,
         );
         assert_eq!(none.verdict, Verdict::Skip);
     }
@@ -7552,6 +7995,7 @@ rules:
             &names,
             dummy_path,
             None,
+            &BaselineStore::default(),
             &mut cache,
         );
         assert_eq!(r0.verdict, Verdict::Pass, "detail={}", r0.detail);
@@ -7566,6 +8010,7 @@ rules:
             &names,
             dummy_path,
             None,
+            &BaselineStore::default(),
             &mut cache,
         );
         assert_eq!(r1.verdict, Verdict::Fail, "detail={}", r1.detail);
@@ -7581,6 +8026,7 @@ rules:
             &names,
             dummy_path,
             None,
+            &BaselineStore::default(),
             &mut cache,
         );
         assert_eq!(r2.verdict, Verdict::Pass, "detail={}", r2.detail);
@@ -7595,6 +8041,7 @@ rules:
             &names,
             dummy_path,
             None,
+            &BaselineStore::default(),
             &mut cache,
         );
         assert_eq!(r3.verdict, Verdict::Fail, "detail={}", r3.detail);
@@ -7707,6 +8154,7 @@ rules:
             &names,
             dummy,
             Some(&tl_ctx),
+            &BaselineStore::default(),
             &mut cache,
         );
         assert_eq!(reboot.verdict, Verdict::Fail, "detail={}", reboot.detail);
@@ -7722,6 +8170,7 @@ rules:
             &names,
             dummy,
             Some(&tl_ctx),
+            &BaselineStore::default(),
             &mut cache,
         );
         assert_eq!(gap.verdict, Verdict::Fail, "detail={}", gap.detail);
@@ -7780,6 +8229,7 @@ rules:
                 &Names::default(),
                 Path::new("dummy.wpilog"),
                 Some(&ctx),
+                &BaselineStore::default(),
                 &mut EvalCache::default(),
             )
         };
@@ -7945,6 +8395,7 @@ rules:
             &Names::default(),
             Path::new("dummy.wpilog"),
             None,
+            &BaselineStore::default(),
             &mut cache,
         );
         // Hold-last at ts=100 carries 7.0 into [100, 200], wait: check what happens if voltage recovers at ts=95!
@@ -7966,6 +8417,7 @@ rules:
             &Names::default(),
             Path::new("dummy.wpilog"),
             None,
+            &BaselineStore::default(),
             &mut cache2,
         );
         assert_eq!(res2.verdict, Verdict::Pass, "detail={}", res2.detail);
@@ -8088,6 +8540,7 @@ rules:
 
             let t_eval = Instant::now();
             let mut cache = EvalCache::default();
+            let empty_bl = BaselineStore::default();
             for r in &ruleset.rules {
                 let _ = eval_rule(
                     r,
@@ -8099,6 +8552,7 @@ rules:
                     &names,
                     cc_q67,
                     None,
+                    &empty_bl,
                     &mut cache,
                 );
             }
@@ -8161,6 +8615,7 @@ rules:
         let names = Names::default();
         let dummy = Path::new("dummy.wpilog");
 
+        let empty_bl = BaselineStore::default();
         let t1 = Instant::now();
         let mut cache = EvalCache::default();
         for r in &ruleset.rules {
@@ -8174,6 +8629,7 @@ rules:
                 &names,
                 dummy,
                 None,
+                &empty_bl,
                 &mut cache,
             );
         }
@@ -8191,6 +8647,7 @@ rules:
                 &names,
                 dummy,
                 None,
+                &empty_bl,
                 &mut cache,
             );
         }
@@ -8509,5 +8966,414 @@ rules:
         assert!(reloaded.using_builtin_rules);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn baseline_numeric_rule_missing_pass_then_drift_pass_and_fail() {
+        let yaml = r#"
+name: test
+rules:
+  - id: friction_elevator_ks
+    title: Elevator Static Voltage
+    field: /RealOutputs/SelfTest/Friction/Elevator/StaticVolts
+    check: last
+    unit: V
+    baseline:
+      max_pct_increase: 25
+    when: prematch
+    utility_mode: SelfTestFriction
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let names = Names::default();
+        let dummy = Path::new("dummy.wpilog");
+        let make_log = |volts: f64| {
+            let mut series = BTreeMap::new();
+            series.insert(
+                "/RealOutputs/SelfTest/Friction/Elevator/StaticVolts".into(),
+                Series::Number(vec![(100, volts)]),
+            );
+            LogData {
+                leftover: 0,
+                series,
+            }
+        };
+
+        // 1. No accepted baseline yet: records measurement, marks baseline_eligible, stays PASS.
+        let empty = BaselineStore::default();
+        let first = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &make_log(0.304),
+            &[],
+            None,
+            &[],
+            &names,
+            dummy,
+            None,
+            &empty,
+            &mut EvalCache::default(),
+        );
+        assert_eq!(first.verdict, Verdict::Pass, "detail={}", first.detail);
+        assert!(first.detail.contains("no baseline yet"));
+        let meta = first.measurement_meta.get("StaticVolts").unwrap();
+        assert!(meta.baseline_eligible);
+        assert!(meta.baseline.is_none());
+        assert_eq!(meta.unit.as_deref(), Some("V"));
+
+        // 2. Accept the first run as baseline (Jan 18 2026 PST, with hardware note).
+        let rep = Report {
+            log_path: dummy.to_path_buf(),
+            ruleset_name: "test".into(),
+            event: None,
+            match_number: None,
+            enabled_s: None,
+            leftover: 0,
+            hoots: vec![],
+            results: vec![first],
+            enabled_unix: vec![],
+            auto_unix: vec![],
+        };
+        let saved = SavedReport::from_eval(
+            ReportKind::Prematch,
+            &rep,
+            Some("SelfTestFriction".into()),
+        );
+        let mut store = BaselineStore::default();
+        let jan18 = 1_768_752_000;
+        let accepted = store.accept_from_report(&saved, None, Some("new elevator belts"), jan18);
+        assert_eq!(accepted, 1);
+
+        // 3. Subsequent run within +25% (+15%) -> PASS with delta recorded.
+        let ok_res = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &make_log(0.35),
+            &[],
+            None,
+            &[],
+            &names,
+            dummy,
+            None,
+            &store,
+            &mut EvalCache::default(),
+        );
+        assert_eq!(ok_res.verdict, Verdict::Pass, "detail={}", ok_res.detail);
+        let ok_cmp = ok_res
+            .measurement_meta
+            .get("StaticVolts")
+            .unwrap()
+            .baseline
+            .as_ref()
+            .unwrap();
+        assert!(ok_cmp.ok);
+
+        // 4. Subsequent run at 0.42 V (+38% vs Jan 18 baseline) -> FAIL with delta in detail.
+        let bad_res = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &make_log(0.42),
+            &[],
+            None,
+            &[],
+            &names,
+            dummy,
+            None,
+            &store,
+            &mut EvalCache::default(),
+        );
+        assert_eq!(bad_res.verdict, Verdict::Fail, "detail={}", bad_res.detail);
+        assert!(
+            bad_res.detail.contains("0.42 V (+38% vs Jan 18 baseline"),
+            "unexpected detail: {}",
+            bad_res.detail
+        );
+        let bad_cmp = bad_res
+            .measurement_meta
+            .get("StaticVolts")
+            .unwrap()
+            .baseline
+            .as_ref()
+            .unwrap();
+        assert!(!bad_cmp.ok);
+    }
+
+    #[test]
+    fn baseline_when_missing_fail_blocks_until_accepted() {
+        let yaml = r#"
+name: test
+rules:
+  - id: strict_bl
+    title: Strict Friction
+    field: /Friction/StaticVolts
+    check: last
+    unit: V
+    baseline:
+      max_abs_increase: 0.10
+      when_missing: fail
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let mut series = BTreeMap::new();
+        series.insert(
+            "/Friction/StaticVolts".into(),
+            Series::Number(vec![(100, 0.30)]),
+        );
+        let log = LogData {
+            leftover: 0,
+            series,
+        };
+        let r = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &log,
+            &[],
+            None,
+            &[],
+            &Names::default(),
+            Path::new("dummy.wpilog"),
+            None,
+            &BaselineStore::default(),
+            &mut EvalCache::default(),
+        );
+        assert_eq!(r.verdict, Verdict::Fail);
+        assert!(r.detail.contains("no accepted baseline yet"));
+    }
+
+    #[test]
+    fn friction_rule_combines_absolute_guardrail_and_baseline_drift() {
+        let yaml = r#"
+name: t
+rules:
+  - id: friction_endeffector_pq
+    title: EndEffector Friction Sweep
+    check: friction
+    motors:
+      - name: EndEffector
+        prefix: /EndEffector/
+    expr: "i_static_a < 10.0 && ripple_a < 8.0"
+    baseline:
+      metrics: [i_static_a, ripple_a]
+      max_pct_increase: 25
+    when: prematch
+    utility_mode: SelfTestFriction
+    on_missing: skip
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let rule = &ruleset.rules[0];
+        let log_for = |static_a: f64, wobble: f64| {
+            let (vel, cur, volt) = friction_log(static_a, wobble);
+            let mut series = BTreeMap::new();
+            series.insert("/EndEffector/Velocity".to_string(), Series::Number(vel));
+            series.insert("/EndEffector/StatorCurrent".to_string(), Series::Number(cur));
+            series.insert(
+                "/EndEffector/AppliedVoltage".to_string(),
+                Series::Number(volt),
+            );
+            LogData {
+                leftover: 0,
+                series,
+            }
+        };
+
+        // Without baseline: healthy run PASSES, broken run (12A > 10A) still FAILS on guardrail.
+        let empty = BaselineStore::default();
+        let first = eval_friction(rule, &log_for(2.0, 0.2), &[], &empty);
+        assert_eq!(first.verdict, Verdict::Pass, "{}", first.detail);
+        let jammed = eval_friction(rule, &log_for(12.0, 0.2), &[], &empty);
+        assert_eq!(jammed.verdict, Verdict::Fail, "{}", jammed.detail);
+
+        // Accept first run as baseline.
+        let rep = Report {
+            log_path: PathBuf::from("dummy.wpilog"),
+            ruleset_name: "t".into(),
+            event: None,
+            match_number: None,
+            enabled_s: None,
+            leftover: 0,
+            hoots: vec![],
+            results: vec![first],
+            enabled_unix: vec![],
+            auto_unix: vec![],
+        };
+        let saved = SavedReport::from_eval(
+            ReportKind::Prematch,
+            &rep,
+            Some("SelfTestFriction".into()),
+        );
+        let mut store = BaselineStore::default();
+        store.accept_from_report(&saved, None, Some("fresh belts"), 1_768_752_000);
+
+        // +15% static current (2.3 A vs 2.0 A) -> PASS.
+        let ok = eval_friction(rule, &log_for(2.3, 0.2), &[], &store);
+        assert_eq!(ok.verdict, Verdict::Pass, "{}", ok.detail);
+        assert!(ok.detail.contains("vs Jan 18 baseline"));
+
+        // +40% static current (2.8 A vs 2.0 A, still well under absolute 10A guardrail!) -> FAIL.
+        let drifted = eval_friction(rule, &log_for(2.8, 0.2), &[], &store);
+        assert_eq!(drifted.verdict, Verdict::Fail, "{}", drifted.detail);
+        assert!(
+            drifted.detail.contains("+40% vs Jan 18 baseline"),
+            "detail={}",
+            drifted.detail
+        );
+        assert!(drifted.detail.contains("limit +25%"));
+    }
+
+    #[test]
+    fn feedforward_rules_work_completely_without_baselines() {
+        let yaml = r#"
+name: ChillOutRobot
+rules:
+  - id: ff_elevator_rms_v
+    title: Elevator Feedforward RMS Voltage Error
+    field: /RealOutputs/SelfTest/Feedforward/Elevator/RmsVoltageErrorV
+    check: last
+    op: lte
+    value: 0.85
+    when: prematch
+    utility_mode: SelfTestFeedforward
+    on_missing: skip
+  - id: ff_elevator_vel_ratio
+    title: Elevator Reversed-FF Velocity Match
+    field: /RealOutputs/SelfTest/Feedforward/Elevator/VelocityMatchRatio
+    check: last
+    expr: "value >= 0.75 && value <= 1.25"
+    when: prematch
+    utility_mode: SelfTestFeedforward
+    on_missing: skip
+"#;
+        let ruleset = parse_ruleset(yaml).unwrap();
+        let mut series = BTreeMap::new();
+        series.insert(
+            "/RealOutputs/SelfTest/Feedforward/Elevator/RmsVoltageErrorV".into(),
+            Series::Number(vec![(100, 0.35)]),
+        );
+        series.insert(
+            "/RealOutputs/SelfTest/Feedforward/Elevator/VelocityMatchRatio".into(),
+            Series::Number(vec![(100, 1.02)]),
+        );
+        let log = LogData {
+            leftover: 0,
+            series,
+        };
+        let names = Names::default();
+        let dummy = Path::new("dummy.wpilog");
+        let empty = BaselineStore::default();
+        let mut results = Vec::new();
+        for rule in &ruleset.rules {
+            let r = eval_rule(
+                rule,
+                &ruleset,
+                &log,
+                &[],
+                None,
+                &[],
+                &names,
+                dummy,
+                None,
+                &empty,
+                &mut EvalCache::default(),
+            );
+            assert_eq!(r.verdict, Verdict::Pass, "rule {} failed: {}", r.rule_id, r.detail);
+            assert!(
+                r.measurement_meta.values().all(|m| !m.baseline_eligible),
+                "feedforward rule {} must not be baseline_eligible",
+                r.rule_id
+            );
+            results.push(r);
+        }
+
+        let rep = Report {
+            log_path: dummy.to_path_buf(),
+            ruleset_name: "ChillOutRobot".into(),
+            event: None,
+            match_number: None,
+            enabled_s: None,
+            leftover: 0,
+            hoots: vec![],
+            results,
+            enabled_unix: vec![],
+            auto_unix: vec![],
+        };
+        let saved = SavedReport::from_eval(
+            ReportKind::Prematch,
+            &rep,
+            Some("SelfTestFeedforward".into()),
+        );
+        assert_eq!(saved.verdict, "green");
+        assert!(saved.measurements.iter().all(|m| !m.baseline_eligible));
+        let mut store = BaselineStore::default();
+        assert_eq!(
+            store.accept_from_report(&saved, None, Some("should ignore"), 1_768_752_000),
+            0
+        );
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn baseline_cel_variables_and_invalid_spec_rejected() {
+        let bad_yaml = r#"
+name: test
+rules:
+  - id: neg
+    title: Neg
+    field: /A
+    check: last
+    baseline:
+      max_pct_increase: -5
+"#;
+        assert!(parse_ruleset(bad_yaml).is_err());
+
+        let cel_yaml = r#"
+name: test
+rules:
+  - id: cel_bl
+    title: CEL Baseline
+    field: /Mech/StaticVolts
+    check: last
+    unit: V
+    expr: "!has_baseline || (baseline_delta <= 0.05 || baseline_pct <= 20.0)"
+    baseline: {}
+"#;
+        let ruleset = parse_ruleset(cel_yaml).unwrap();
+        let mut series = BTreeMap::new();
+        series.insert("/Mech/StaticVolts".into(), Series::Number(vec![(10, 0.30)]));
+        let log = LogData {
+            leftover: 0,
+            series,
+        };
+        let r_no_bl = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &log,
+            &[],
+            None,
+            &[],
+            &Names::default(),
+            Path::new("dummy.wpilog"),
+            None,
+            &BaselineStore::default(),
+            &mut EvalCache::default(),
+        );
+        assert_eq!(r_no_bl.verdict, Verdict::Pass);
+
+        let mut store = BaselineStore::default();
+        let mut vals = BTreeMap::new();
+        vals.insert("StaticVolts".into(), 0.20);
+        store.accept_rule("cel_bl", None, None, vals, None, 1_768_752_000);
+        // 0.30 vs 0.20 => delta=0.10 (>0.05) and pct=+50% (>20%) => FAIL
+        let r_fail = eval_rule(
+            &ruleset.rules[0],
+            &ruleset,
+            &log,
+            &[],
+            None,
+            &[],
+            &Names::default(),
+            Path::new("dummy.wpilog"),
+            None,
+            &store,
+            &mut EvalCache::default(),
+        );
+        assert_eq!(r_fail.verdict, Verdict::Fail);
     }
 }

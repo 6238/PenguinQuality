@@ -4,6 +4,7 @@
 pub mod advantagescope;
 pub mod background;
 pub mod backtest;
+pub mod baseline;
 pub mod can_ids;
 pub mod can_presence;
 pub mod checklist;
