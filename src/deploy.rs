@@ -1186,6 +1186,7 @@ mod tests {
                     wiring: false,
                     when: vec![],
                     lanes: vec![],
+                    fields: vec![],
                 })
                 .collect(),
             silenced: vec![],
@@ -1198,8 +1199,14 @@ mod tests {
                     rule_id: rule_id.into(),
                     name: name.into(),
                     value,
+                    unit: None,
+                    rule_title: None,
+                    baseline_eligible: false,
+                    baseline: None,
                 })
                 .collect(),
+            using_builtin_rules: false,
+            log_files: vec![],
             deploy,
         };
         SessionEntry {
@@ -1213,6 +1220,7 @@ mod tests {
             prematch: (kind == "prematch").then(|| rep.clone()),
             postmatch: (kind == "postmatch").then_some(rep),
             ended_unix: Some(ended),
+            report_file: None,
         }
     }
 

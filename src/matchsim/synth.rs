@@ -90,6 +90,117 @@ pub fn plan(ruleset: &Ruleset) -> Plan {
     }
 }
 
+pub fn postmatch_plan(ruleset: &Ruleset) -> Plan {
+    let samples = report::healthy_postmatch_samples(ruleset);
+    Plan {
+        fields: samples.len(),
+        broken_field: samples.first().map(|s| s.0.clone()),
+    }
+}
+
+/// Write `akit_<UTC stamp>_practice_<mode>.wpilog` into `dir` for a shop Practice Match
+/// Utility Mode (no FMS) that ran Auto (`auto_s`) + Teleop (`teleop_s`) starting at `start_unix`.
+pub fn write_practice_match_log(
+    dir: &Path,
+    ruleset: &Ruleset,
+    mode: &str,
+    start_unix: i64,
+    auto_s: u32,
+    teleop_s: u32,
+    healthy: bool,
+) -> std::io::Result<PathBuf> {
+    let mut w = Writer::new();
+    let utility = w.start(report::ruleset_utility_mode_field(ruleset), "string");
+    let enabled = w.start(report::ruleset_enabled_field(ruleset), "boolean");
+    let fms = w.start(report::FMS_ATTACHED_FIELD, "boolean");
+    let auto = w.start(report::AUTONOMOUS_FIELD, "boolean");
+    let event = w.start("/DriverStation/EventName", "string");
+    let match_num = w.start("/DriverStation/MatchNumber", "int64");
+    let samples = report::healthy_postmatch_samples(ruleset);
+    let ids: Vec<u32> = samples
+        .iter()
+        .map(|(name, v, _)| {
+            w.start(
+                name,
+                match v {
+                    SampleValue::Bool(_) => "boolean",
+                    SampleValue::Double(_) => "double",
+                },
+            )
+        })
+        .collect();
+
+    let mode_on = START_US + 1_000_000;
+    let auto_dur_us = auto_s as u64 * 1_000_000;
+    let teleop_start = mode_on + auto_dur_us;
+    let total_run_s = (auto_s + teleop_s).max(1) as u64;
+    let mode_off = mode_on + total_run_s * 1_000_000;
+    let end = mode_off + 1_000_000;
+
+    w.string(utility, START_US, "");
+    w.boolean(fms, START_US, false);
+    w.boolean(enabled, START_US, false);
+    w.boolean(auto, START_US, false);
+    w.string(event, START_US, "");
+    w.record(match_num, START_US, &0i64.to_le_bytes());
+
+    w.string(utility, mode_on, mode);
+    w.boolean(enabled, mode_on, true);
+    w.boolean(auto, mode_on, auto_s > 0);
+    let mut ts = mode_on;
+    let mut first = true;
+    let mut switched_teleop = auto_s == 0;
+    while ts <= mode_off {
+        if !switched_teleop && ts >= teleop_start {
+            w.boolean(auto, ts, false);
+            switched_teleop = true;
+        }
+        for (i, (_, a, b)) in samples.iter().enumerate() {
+            let mut v = if first { a.clone() } else { b.clone() };
+            if !healthy && i == 0 {
+                v = match v {
+                    SampleValue::Bool(x) => SampleValue::Bool(!x),
+                    SampleValue::Double(x) => SampleValue::Double(x + 1e6),
+                };
+            }
+            w.sample(ids[i], ts, &v);
+        }
+        first = false;
+        ts += 500_000;
+    }
+    w.boolean(auto, mode_off, false);
+    w.boolean(enabled, mode_off, false);
+    w.string(utility, mode_off, "");
+    w.boolean(fms, end, false);
+
+    let stamp = Utc
+        .timestamp_opt(start_unix, 0)
+        .single()
+        .map(|t| t.format("%Y%m%d_%H%M%S").to_string())
+        .unwrap_or_default();
+    let clean: String = mode
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("akit_{stamp}_practice_{clean}.wpilog"));
+    let tmp = dir.join(format!(".akit_{stamp}.part"));
+    fs::File::create(&tmp)?.write_all(&w.buf)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Seconds a written Practice Match log covers (for the simulator's robot clock).
+pub fn practice_log_len_s(auto_s: u32, teleop_s: u32) -> i64 {
+    (auto_s + teleop_s).max(1) as i64 + 2
+}
+
 /// Write `akit_<UTC stamp>_prematch_<mode>.wpilog` into `dir` for a Utility Mode that ran for
 /// `run_s` seconds starting at `start_unix`. Returns its path.
 pub fn write_prematch_log(
@@ -237,5 +348,45 @@ rules:
         assert_eq!(r.verdict, "red");
         assert_eq!(r.failures.len(), 1);
         assert_eq!(r.failures[0].rule_id.as_deref(), Some("cameras"));
+    }
+
+    #[test]
+    fn healthy_and_broken_practice_match_logs_produce_postmatch_verdicts() {
+        for (name, healthy, want_verdict) in [
+            ("practice-green", true, "green"),
+            ("practice-red", false, "red"),
+        ] {
+            let root = std::env::temp_dir()
+                .join(format!("pq-synth-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let deploy = root.join("deploy");
+            fs::create_dir_all(&deploy).unwrap();
+            fs::write(deploy.join("rules.yaml"), RULES).unwrap();
+            let rs = report::load_ruleset(&deploy.join("rules.yaml")).unwrap();
+            let day = root.join("2026-12-03");
+            let log_path = write_practice_match_log(
+                &day,
+                &rs,
+                "PracticeMatch",
+                1_796_340_000,
+                3,
+                5,
+                healthy,
+            )
+            .unwrap();
+            let spans = report::log_spans(&log_path, &rs).unwrap();
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].practice_match);
+            let r = report::maybe_write_day_reports(&day, &deploy)
+                .unwrap()
+                .expect("a Practice Match Postmatch Report");
+            assert_eq!(r.kind, "postmatch");
+            assert!(r.is_practice_match());
+            assert_eq!(r.utility_mode.as_deref(), Some("PracticeMatch"));
+            assert_eq!(r.verdict, want_verdict, "{:?}", r.failures);
+            assert!(r.clock.and_then(|c| c.auto_s).is_some());
+            assert!(!day.join("prematch-PracticeMatch.json").exists());
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

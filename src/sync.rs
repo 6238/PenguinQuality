@@ -65,6 +65,8 @@ pub struct LiveStatus {
     pub prematch_note: Option<String>,
     /// A Match is running or just ended and its Postmatch isn't written yet.
     pub match_pending: bool,
+    /// A Practice Match Utility Mode is actively running on NT4 right now.
+    pub practice_match_active: bool,
     /// FMS was attached at the last robot read.
     pub fms_attached: bool,
     pub update_requested: bool,
@@ -140,6 +142,7 @@ impl Default for LiveStatus {
             report_seq: 0,
             prematch_note: None,
             match_pending: false,
+            practice_match_active: false,
             fms_attached: false,
             update_requested: false,
             update_paused: false,
@@ -888,6 +891,7 @@ async fn watch(
             update_status(status.as_ref(), on_update.as_ref(), |st| {
                 st.phase = "Waiting for robot".into();
                 st.active_utility_mode = None;
+                st.practice_match_active = false;
                 st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
@@ -920,9 +924,15 @@ async fn watch(
             live_cfg.deploy.as_deref(),
             &live_cfg.photon_logs,
         );
-        let utility_field = report::load_deploy_or_builtin(live_cfg.deploy.as_deref())
-            .map(|(r, _, _)| report::ruleset_utility_mode_field(&r).to_string())
-            .unwrap_or_else(|_| report::UTILITY_MODE_FIELD.to_string());
+        let loaded_ruleset = report::load_deploy_or_builtin(live_cfg.deploy.as_deref())
+            .ok()
+            .map(|(r, _, _)| r);
+        let utility_field = loaded_ruleset
+            .as_ref()
+            .map(|r| report::ruleset_utility_mode_field(r).to_string())
+            .unwrap_or_else(|| report::UTILITY_MODE_FIELD.to_string());
+        let is_practice_mode =
+            |mode: &str| report::is_practice_match_mode(loaded_ruleset.as_ref(), mode);
 
         let mut immediate_sync = false;
         let mut ended_utility: Option<String> = None;
@@ -949,6 +959,7 @@ async fn watch(
                     update_status(status.as_ref(), on_update.as_ref(), |st| {
                         st.phase = "In Match (FMS)".into();
                         st.active_utility_mode = None;
+                        st.practice_match_active = false;
                         st.game_piece_prompt = None;
                         st.match_pending = true;
                         st.postmatch_note = None;
@@ -984,13 +995,29 @@ async fn watch(
             }
             match (&active_utility, state.utility_mode) {
                 (None, Some(mode)) => {
-                    println!("Utility Mode '{mode}' active — waiting for it to finish");
+                    let practice = is_practice_mode(&mode);
+                    if practice {
+                        println!("Practice Match '{mode}' active — waiting for it to finish");
+                    } else {
+                        println!("Utility Mode '{mode}' active — waiting for it to finish");
+                    }
                     update_status(status.as_ref(), on_update.as_ref(), |st| {
-                        st.phase = format!("Running {mode}");
-                        st.active_utility_mode = Some(mode.clone());
-                        st.game_piece_prompt = state.game_piece_prompt.clone();
-                        st.analyzing_utility_mode = None;
-                        st.prematch_note = None;
+                        if practice {
+                            st.phase = "In Practice Match".into();
+                            st.active_utility_mode = Some(mode.clone());
+                            st.practice_match_active = true;
+                            st.match_pending = true;
+                            st.game_piece_prompt = None;
+                            st.analyzing_utility_mode = None;
+                            st.postmatch_note = None;
+                        } else {
+                            st.phase = format!("Running {mode}");
+                            st.active_utility_mode = Some(mode.clone());
+                            st.practice_match_active = false;
+                            st.game_piece_prompt = state.game_piece_prompt.clone();
+                            st.analyzing_utility_mode = None;
+                            st.prematch_note = None;
+                        }
                     });
                     active_utility = Some(mode);
                     pending_sync_req =
@@ -998,10 +1025,20 @@ async fn watch(
                     continue;
                 }
                 (Some(_), Some(mode)) => {
+                    let practice = is_practice_mode(&mode);
                     update_status(status.as_ref(), on_update.as_ref(), |st| {
-                        st.phase = format!("Running {mode}");
-                        st.active_utility_mode = Some(mode.clone());
-                        st.game_piece_prompt = state.game_piece_prompt.clone();
+                        if practice {
+                            st.phase = "In Practice Match".into();
+                            st.active_utility_mode = Some(mode.clone());
+                            st.practice_match_active = true;
+                            st.match_pending = true;
+                            st.game_piece_prompt = None;
+                        } else {
+                            st.phase = format!("Running {mode}");
+                            st.active_utility_mode = Some(mode.clone());
+                            st.practice_match_active = false;
+                            st.game_piece_prompt = state.game_piece_prompt.clone();
+                        }
                     });
                     active_utility = Some(mode);
                     pending_sync_req =
@@ -1009,7 +1046,11 @@ async fn watch(
                     continue;
                 }
                 (Some(prev), None) => {
-                    println!("Utility Mode '{prev}' ended — syncing immediately");
+                    if is_practice_mode(prev) {
+                        println!("Practice Match '{prev}' ended — syncing Postmatch immediately");
+                    } else {
+                        println!("Utility Mode '{prev}' ended — syncing immediately");
+                    }
                     ended_utility = Some(prev.clone());
                     active_utility = None;
                     immediate_sync = true;
@@ -1025,18 +1066,30 @@ async fn watch(
             active_utility = None;
             utility_unconfirmed = false;
             if let Some(mode) = &ended_utility {
-                println!("Utility Mode '{mode}' ended (live) — syncing immediately");
+                if is_practice_mode(mode) {
+                    println!("Practice Match '{mode}' ended (live) — syncing Postmatch immediately");
+                } else {
+                    println!("Utility Mode '{mode}' ended (live) — syncing immediately");
+                }
             }
             immediate_sync = true;
         }
 
+        let ended_is_practice = ended_utility.as_deref().is_some_and(is_practice_mode);
+        let ended_prematch = if ended_is_practice {
+            None
+        } else {
+            ended_utility.clone()
+        };
+
         // Skip coprocessors that recently timed out (and skip slow photon probes during an
-        // immediate Prematch sync so the pit crew gets the verdict right away).
+        // immediate Prematch sync so the pit crew gets the verdict right away; Practice Matches
+        // run full Postmatch checks including PhotonVision & hoots).
         live_cfg.photons.retain(|p| {
             !photon_backoff
                 .get(&p.host)
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(PHOTON_BACKOFF_SECS))
-                && ended_utility.is_none()
+                && ended_prematch.is_none()
         });
 
         if rio_up
@@ -1053,6 +1106,7 @@ async fn watch(
             update_status(status.as_ref(), on_update.as_ref(), |st| {
                 st.phase = "Watching".into();
                 st.active_utility_mode = None;
+                st.practice_match_active = false;
                 st.game_piece_prompt = None;
                 st.analyzing_utility_mode = None;
             });
@@ -1061,18 +1115,29 @@ async fn watch(
         }
 
         update_status(status.as_ref(), on_update.as_ref(), |st| {
-            st.phase = if let Some(m) = &ended_utility {
-                format!("Analyzing {m}…")
+            if ended_is_practice {
+                st.phase = "Syncing Practice Match…".into();
+                st.active_utility_mode = None;
+                st.practice_match_active = false;
+                st.game_piece_prompt = None;
+                st.analyzing_utility_mode = None;
+                st.match_pending = true;
+                st.postmatch_note = None;
             } else {
-                "Syncing…".into()
-            };
-            st.active_utility_mode = None;
-            st.game_piece_prompt = None;
-            st.analyzing_utility_mode = ended_utility.clone();
+                st.phase = if let Some(m) = &ended_prematch {
+                    format!("Analyzing {m}…")
+                } else {
+                    "Syncing…".into()
+                };
+                st.active_utility_mode = None;
+                st.practice_match_active = false;
+                st.game_piece_prompt = None;
+                st.analyzing_utility_mode = ended_prematch.clone();
+            }
         });
 
         let report_before = report_key(status.as_ref());
-        let prematch_fast = ended_utility.is_some();
+        let prematch_fast = ended_prematch.is_some();
         let force_os_current = immediate_sync && !prematch_fast;
         let mut result = sync_once(
             &live_cfg,
@@ -1084,13 +1149,13 @@ async fn watch(
         )
         .await;
         // If AdvantageKit on a real robot hadn't flushed its final sample yet when we ran at 0 ms,
-        // give it one brief 200 ms retry before reporting no Prematch.
+        // give it one brief 200 ms retry before reporting no Prematch / no Practice Match.
         let mut got_prematch = status
             .as_ref()
             .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
             .is_some_and(|(_, r)| r.kind == "prematch")
             && report_key(status.as_ref()) != report_before;
-        if ended_utility.is_some() && !got_prematch {
+        if ended_prematch.is_some() && !got_prematch {
             tokio::time::sleep(Duration::from_millis(200)).await;
             result = sync_once(
                 &live_cfg,
@@ -1107,8 +1172,34 @@ async fn watch(
                 .is_some_and(|(_, r)| r.kind == "prematch")
                 && report_key(status.as_ref()) != report_before;
         }
+        let mut got_practice_postmatch = ended_is_practice
+            && report_key(status.as_ref()) != report_before
+            && status
+                .as_ref()
+                .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+                .is_some_and(|(_, r)| r.kind == "postmatch");
+        if ended_is_practice && !got_practice_postmatch {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            result = sync_once(
+                &live_cfg,
+                status.as_ref(),
+                on_update.as_ref(),
+                &mut done,
+                force_os_current,
+                prematch_fast,
+            )
+            .await;
+            got_practice_postmatch = report_key(status.as_ref()) != report_before
+                && status
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|st| st.last_report.clone()))
+                    .is_some_and(|(_, r)| r.kind == "postmatch");
+        }
+        if got_practice_postmatch {
+            let _ = crate::background::take_sync_request();
+        }
         // Only the app tracks Reports in LiveStatus; the CLI prints each Report itself.
-        if let (Some(mode), Some(_)) = (&ended_utility, status.as_ref()) {
+        if let (Some(mode), Some(_)) = (&ended_prematch, status.as_ref()) {
             if got_prematch {
                 // Consume any duplicate live sync-now written by the GUI for this same Utility Mode.
                 let _ = crate::background::take_sync_request();
@@ -1127,7 +1218,7 @@ async fn watch(
                 st.prematch_note = note
             });
         }
-        // The first Sync after a Match settles it: a Postmatch, or a note saying why not.
+        // The first Sync after a Match or Practice Match settles it: a Postmatch, or a note saying why not.
         if let Some(st) = status
             .as_ref()
             .and_then(|s| s.lock().ok())
@@ -1141,10 +1232,17 @@ async fn watch(
                     .is_some_and(|(_, r)| r.kind == "postmatch");
             if got_postmatch || result.is_ok() {
                 let note = (!got_postmatch).then(|| {
-                    "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
+                    if let Some(mode) = ended_utility.as_deref().filter(|_| ended_is_practice) {
+                        format!(
+                            "Practice Match '{mode}' ended, but the synced robot logs have no Practice Match in them yet. The robot code has to log the Utility Mode to {utility_field}."
+                        )
+                    } else {
+                        "The Match ended, but the synced robot logs have no Match in them yet. Penguin Quality checks again on the next Sync.".to_string()
+                    }
                 });
                 update_status(status.as_ref(), on_update.as_ref(), |st| {
                     st.match_pending = false;
+                    st.practice_match_active = false;
                     st.postmatch_note = note;
                 });
             }
@@ -1686,6 +1784,7 @@ async fn sync_once(
                 st.phase = "Watching".into();
                 if saved.kind == "postmatch" {
                     st.match_pending = false;
+                    st.practice_match_active = false;
                     st.postmatch_note = None;
                 }
             });
@@ -4720,5 +4819,283 @@ rules:
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn practice_match_utility_mode_runs_postmatch_and_publishes_verdict_without_fms() {
+        use crate::matchsim::nt_server::{NtServer, Val};
+        use crate::matchsim::synth;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const CHILD: &str = "PQ_PRACTICE_MATCH_SYNC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = std::env::temp_dir()
+                .join(format!("pq-practice-match-sync-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&home);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sync::tests::practice_match_utility_mode_runs_postmatch_and_publishes_verdict_without_fms",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PENGUIN_QUALITY_HOME", &home)
+                .env("PENGUIN_QUALITY_CLOUD", "off")
+                .env("PENGUIN_QUALITY_SANDBOX", "1")
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&home);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            print!("{stdout}");
+            eprint!("{stderr}");
+            assert!(
+                output.status.success(),
+                "child test failed:\n{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let home = PathBuf::from(std::env::var_os("PENGUIN_QUALITY_HOME").unwrap());
+        let robot_logs = home.join("robot").join("logs");
+        let deploy = home.join("robot").join("src").join("main").join("deploy");
+        let ds = home.join("ds");
+        let out = home.join("sessions");
+        for d in [&robot_logs, &deploy, &ds, &out] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let rules_yaml = r#"
+name: sim
+version: 1
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: reboot_during_match
+    title: Reboot during Match
+    check: reboot
+    expr: "play_reboots == 0 && play_max_gap_s <= 5.0"
+    when: postmatch
+  - id: comms_disable
+    title: Comms
+    field: /SystemStats/CommsDisableCount
+    check: last
+    op: eq
+    value: 0
+    when: postmatch
+  - id: cameras
+    title: Cameras Connected
+    fields: [/Vision/Camera0/Connected]
+    check: always_true
+  - id: prematch_only
+    title: Prematch Only
+    field: /Prematch/Missing
+    check: always_true
+    when: prematch
+"#;
+        fs::write(deploy.join("rules.yaml"), rules_yaml).unwrap();
+        let ruleset = report::load_ruleset(&deploy.join("rules.yaml")).unwrap();
+
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr = format!("127.0.0.1:{port}");
+        let nt_srv = NtServer::start(port);
+        nt_srv.set("/FMSInfo/FMSControlData", Val::Int(32));
+        nt_srv.set("/FMSInfo/EventName", Val::Str(String::new()));
+        nt_srv.set("/DriverStation/FMSAttached", Val::Bool(false));
+        nt_srv.set("/DriverStation/Enabled", Val::Bool(false));
+        nt_srv.set(report::UTILITY_MODE_FIELD, Val::Str(String::new()));
+        nt_srv.set(nt::GAME_PIECE_PROMPT_FIELD, Val::Str(String::new()));
+
+        let live = Arc::new(Mutex::new(LiveStatus::default()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<SavedReport>();
+        let live_cb = Arc::clone(&live);
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let saved = live_cb.lock().ok().and_then(|st| {
+                if !st.match_pending && !st.practice_match_active {
+                    st.last_report
+                        .as_ref()
+                        .filter(|(_, r)| r.kind == "postmatch")
+                        .map(|(_, r)| r.clone())
+                } else {
+                    None
+                }
+            });
+            if let Some(rep) = saved {
+                if !fired_cb.swap(true, Ordering::SeqCst) {
+                    let _ = done_tx.send(rep);
+                }
+            }
+        });
+
+        let cfg = SyncConfig {
+            robot: addr.clone(),
+            robot_logs: ROBOT_LOGS.into(),
+            robot_deploy: None,
+            from: Some(robot_logs.clone()),
+            cli_from: false,
+            photons: vec![],
+            photon_logs: PHOTON_LOGS.into(),
+            photon_from: None,
+            cli_photon_from: false,
+            no_photon: true,
+            cli_photons: vec![],
+            ds,
+            out: out.clone(),
+            cloud: None,
+            deploy: Some(deploy.clone()),
+            cli_deploy: Some(deploy.clone()),
+            cli_robot: true,
+            cli_ds: true,
+            cli_out: true,
+            cli_cloud: true,
+            dry_run: false,
+            once: false,
+            background: false,
+            help: false,
+        };
+
+        let live_bg = Arc::clone(&live);
+        let wake_bg = Arc::clone(&wake);
+        let on_upd_bg = Arc::clone(&on_update);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _ = rt.block_on(watch(&cfg, Some(live_bg), Some(wake_bg), Some(on_upd_bg)));
+        });
+
+        let (saw_running_tx, saw_running_rx) = std::sync::mpsc::channel::<()>();
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let stop_watch_bg = Arc::clone(&stop_watch);
+        let wake_lw = Arc::clone(&wake);
+        let addr_lw = addr.clone();
+        std::thread::spawn(move || {
+            let mut prev_mode: Option<String> = None;
+            let mut announced_running = false;
+            crate::live_watch::watch(&addr_lw, 0, |snap| {
+                if stop_watch_bg.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if snap.utility_mode.as_deref() == Some("PracticeMatch") && !announced_running {
+                    announced_running = true;
+                    let _ = saw_running_tx.send(());
+                }
+                if prev_mode.is_some() && snap.utility_mode.is_none() {
+                    if let Some(prev) = &prev_mode {
+                        crate::background::request_sync_now(Some(prev));
+                        wake_lw.notify_one();
+                    }
+                }
+                prev_mode = snap.utility_mode.clone();
+                true
+            });
+        });
+
+        let wait_conn = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < wait_conn {
+            if live.lock().unwrap().phase == "Watching" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Start PracticeMatch on NT4 with FMSAttached = false.
+        nt_srv.set("/DriverStation/Enabled", Val::Bool(true));
+        nt_srv.set(report::UTILITY_MODE_FIELD, Val::Str("PracticeMatch".into()));
+        saw_running_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Live Watch saw PracticeMatch running");
+
+        // Wait for Sync to observe the running Practice Match state.
+        let wait_running = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < wait_running {
+            let st = live.lock().unwrap().clone();
+            if st.practice_match_active {
+                assert!(st.match_pending);
+                assert!(!st.fms_attached);
+                assert_eq!(st.phase, "In Practice Match");
+                assert_eq!(st.analyzing_utility_mode, None);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            live.lock().unwrap().practice_match_active,
+            "Sync did not enter live Practice Match state"
+        );
+
+        // End PracticeMatch: drop log and clear UtilityMode on NT4.
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        synth::write_practice_match_log(
+            &robot_logs,
+            &ruleset,
+            "PracticeMatch",
+            now_unix - 10,
+            2,
+            6,
+            true,
+        )
+        .unwrap();
+        nt_srv.set("/DriverStation/Enabled", Val::Bool(false));
+        nt_srv.set(report::UTILITY_MODE_FIELD, Val::Str(String::new()));
+
+        let saved = done_rx
+            .recv_timeout(Duration::from_secs(4))
+            .expect("Practice Match Postmatch verdict did not arrive");
+        stop_watch.store(true, Ordering::Relaxed);
+
+        assert_eq!(saved.kind, "postmatch");
+        assert_eq!(saved.verdict, "green", "failures={:?}", saved.failures);
+        assert!(saved.is_practice_match());
+        assert_eq!(saved.utility_mode.as_deref(), Some("PracticeMatch"));
+        assert!(saved
+            .match_number
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Practice Match #1")));
+
+        let final_st = live.lock().unwrap().clone();
+        assert!(!final_st.match_pending);
+        assert!(!final_st.practice_match_active);
+        assert_eq!(final_st.prematch_note, None);
+        assert_eq!(final_st.postmatch_note, None);
+
+        // Verify LED verdict was published as postmatch green.
+        let wait_led = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < wait_led {
+            if nt_srv.client_value("/PenguinQuality/Verdict").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            nt_srv.client_value("/PenguinQuality/Verdict").as_deref(),
+            Some("green")
+        );
+        assert_eq!(
+            nt_srv.client_value("/PenguinQuality/VerdictKind").as_deref(),
+            Some("postmatch")
+        );
+
+        // Ensure no prematch-*.json was written anywhere in the Library.
+        for day_entry in fs::read_dir(&out).unwrap().flatten() {
+            if day_entry.path().is_dir() {
+                for f in fs::read_dir(day_entry.path()).unwrap().flatten() {
+                    let name = f.file_name().to_string_lossy().into_owned();
+                    assert!(
+                        !name.starts_with("prematch"),
+                        "unexpected Prematch report written for PracticeMatch: {name}"
+                    );
+                }
+            }
+        }
     }
 }

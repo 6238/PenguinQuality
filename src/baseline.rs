@@ -607,6 +607,9 @@ mod tests {
             eval_ms: None,
             wiring: None,
             clock: None,
+            using_builtin_rules: false,
+            log_files: vec![],
+            deploy: None,
             measurements: vec![
                 SavedMeasurement {
                     rule_id: "ff_elevator_rms_v".into(),

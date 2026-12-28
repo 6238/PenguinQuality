@@ -29,7 +29,9 @@ const MAX_DEPTH: usize = 6;
 pub enum EntryKind {
     /// Has at least one FMS Match.
     Match,
-    /// Only Utility Mode (Prematch) windows.
+    /// Utility Mode Practice Match (Postmatch without FMS).
+    PracticeMatch,
+    /// Only Prematch Utility Mode windows.
     Prematch,
     /// Neither; Penguin Quality will sync it but write no Report.
     Log,
@@ -48,6 +50,8 @@ pub struct Span {
     pub event: Option<String>,
     pub match_number: Option<String>,
     pub utility_mode: Option<String>,
+    #[serde(default)]
+    pub practice_match: bool,
     /// Seconds from the start of the wpilog.
     pub start_s: i64,
     pub end_s: i64,
@@ -266,6 +270,8 @@ fn build_entry(group: Vec<RobotLog>, files: &[(PathBuf, FileRole, i64)], folder:
         .collect();
     let kind = if spans.iter().any(|s| s.match_number.is_some()) {
         EntryKind::Match
+    } else if spans.iter().any(|s| s.practice_match) {
+        EntryKind::PracticeMatch
     } else if spans.iter().any(|s| s.utility_mode.is_some()) {
         EntryKind::Prematch
     } else {
@@ -285,6 +291,12 @@ fn build_entry(group: Vec<RobotLog>, files: &[(PathBuf, FileRole, i64)], folder:
     };
     entry.label = match kind {
         EntryKind::Match => entry.match_labels().join(", "),
+        EntryKind::PracticeMatch => format!(
+            "Practice Match · {}",
+            entry
+                .utility_mode()
+                .unwrap_or(report::DEFAULT_PRACTICE_MATCH_MODE)
+        ),
         EntryKind::Prematch => format!(
             "Prematch · {}",
             entry.utility_mode().unwrap_or("Utility Mode")
@@ -341,6 +353,7 @@ fn cached_spans(cache: &mut ScanCache, wpilog: &Path, ruleset: &Ruleset) -> Vec<
                     event: s.event,
                     match_number: s.match_number,
                     utility_mode: s.utility_mode,
+                    practice_match: s.practice_match,
                     start_s: relative_secs(min_ts, s.start_us),
                     end_s: relative_secs(min_ts, s.end_us),
                 })
@@ -546,6 +559,7 @@ mod tests {
                 event: None,
                 match_number: Some("Q1".into()),
                 utility_mode: None,
+                practice_match: false,
                 start_s: 200,
                 end_s: 400,
             }],
@@ -563,6 +577,7 @@ mod tests {
             event: Some("CANCMP".into()),
             match_number: Some(n.into()),
             utility_mode: None,
+            practice_match: false,
             start_s: a,
             end_s: b,
         }

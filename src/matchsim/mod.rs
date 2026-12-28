@@ -224,6 +224,8 @@ enum Phase {
     Teleop,
     PostMatch,
     Utility,
+    PracticeAuto,
+    PracticeTeleop,
 }
 
 impl Phase {
@@ -235,6 +237,8 @@ impl Phase {
             Phase::Teleop => "Teleop",
             Phase::PostMatch => "Match over · FMS still attached",
             Phase::Utility => "Utility Mode running",
+            Phase::PracticeAuto => "Practice Match · Autonomous",
+            Phase::PracticeTeleop => "Practice Match · Teleop",
         }
     }
 
@@ -289,7 +293,8 @@ struct SimApp {
     pq: Option<PqChild>,
     utility_field: String,
     manual_mode: String,
-    /// The test Prematch log passes every Rule (else one field is flipped to fail).
+    practice_mode: String,
+    /// The test Prematch / Practice Match log passes every Rule (else one field is flipped to fail).
     prematch_healthy: bool,
     /// The manual Utility Mode is a Game Piece test: it asks Penguin Quality for a Game Piece first.
     game_piece: bool,
@@ -348,6 +353,7 @@ impl SimApp {
             pq: None,
             utility_field: report::UTILITY_MODE_FIELD.to_string(),
             manual_mode: "PitCheck".into(),
+            practice_mode: report::DEFAULT_PRACTICE_MATCH_MODE.to_string(),
             prematch_healthy: true,
             game_piece: false,
             waiting_piece: false,
@@ -396,6 +402,9 @@ impl SimApp {
         }
         if let Some(rs) = self.ruleset() {
             self.utility_field = report::ruleset_utility_mode_field(&rs).to_string();
+            self.practice_mode = report::default_practice_match_mode(Some(&rs));
+        } else {
+            self.practice_mode = report::DEFAULT_PRACTICE_MATCH_MODE.to_string();
         }
         self.wiring.load(&self.sandbox.robot_deploy());
     }
@@ -443,14 +452,21 @@ impl SimApp {
             self.phase,
             Phase::Queued | Phase::Auto | Phase::Teleop | Phase::PostMatch
         );
-        let enabled = matches!(self.phase, Phase::Auto | Phase::Teleop | Phase::Utility);
+        let enabled = matches!(
+            self.phase,
+            Phase::Auto
+                | Phase::Teleop
+                | Phase::Utility
+                | Phase::PracticeAuto
+                | Phase::PracticeTeleop
+        );
         if fms {
             word |= FMS_ATTACHED;
         }
         if enabled {
             word |= FMS_ENABLED;
         }
-        if self.phase == Phase::Auto {
+        if matches!(self.phase, Phase::Auto | Phase::PracticeAuto) {
             word |= FMS_AUTO;
         }
         let entry = self.playing.and_then(|i| self.entries.get(i));
@@ -461,12 +477,14 @@ impl SimApp {
             .map(|n| n.chars().filter(char::is_ascii_digit).collect::<String>())
             .and_then(|d| d.parse::<i64>().ok())
             .unwrap_or(0);
-        let mode = if self.phase == Phase::Utility {
-            entry
+        let mode = match self.phase {
+            Phase::Utility => entry
                 .and_then(|e| e.utility_mode().map(str::to_string))
-                .unwrap_or_else(|| self.manual_mode.clone())
-        } else {
-            String::new()
+                .unwrap_or_else(|| self.manual_mode.clone()),
+            Phase::PracticeAuto | Phase::PracticeTeleop => entry
+                .and_then(|e| e.utility_mode().map(str::to_string))
+                .unwrap_or_else(|| self.practice_mode.clone()),
+            _ => String::new(),
         };
         self.nt.set("/FMSInfo/FMSControlData", Val::Int(word));
         self.nt.set(
@@ -526,6 +544,15 @@ impl SimApp {
         if entry.kind == EntryKind::Prematch {
             self.say(format!("Prematch: {label} — Utility Mode starts"));
             self.enter(Phase::Utility, self.cfg.utility_s);
+        } else if entry.kind == EntryKind::PracticeMatch {
+            self.say(format!(
+                "Practice Match: {label} — Utility Mode starts (no FMS)"
+            ));
+            if self.cfg.auto_s > 0 {
+                self.enter(Phase::PracticeAuto, self.cfg.auto_s);
+            } else {
+                self.enter(Phase::PracticeTeleop, self.cfg.teleop_s.max(1));
+            }
         } else {
             self.say(format!("Queued: {label} — FMS attached"));
             self.enter(Phase::Queued, self.cfg.queue_s);
@@ -570,18 +597,24 @@ impl SimApp {
         }
         self.playing = None;
         self.cursor = idx + 1;
-        self.say(if entry.kind == EntryKind::Prematch {
-            "Utility Mode ended — Penguin Quality should sync now"
-        } else {
-            "FMS detached — Penguin Quality should sync now"
+        self.say(match entry.kind {
+            EntryKind::Prematch => "Utility Mode ended — Penguin Quality should sync now",
+            EntryKind::PracticeMatch => {
+                "Practice Match Utility Mode ended — Penguin Quality should sync Postmatch now"
+            }
+            _ => "FMS detached — Penguin Quality should sync now",
         });
         self.enter(Phase::Pit, 0);
     }
 
-    /// A Utility Mode run from the Utility Mode box ended: write its test Prematch log onto the
-    /// robot, then clear the mode (that's when Penguin Quality syncs).
+    /// A Utility Mode run from the Utility Mode box ended: write its test Prematch (or Practice
+    /// Match) log onto the robot, then clear the mode (that's when Penguin Quality syncs).
     fn finish_utility(&mut self) {
         let mode = self.manual_mode.trim().to_string();
+        if report::is_practice_match_mode(self.ruleset().as_ref(), &mode) {
+            self.finish_practice_match_with_mode(&mode);
+            return;
+        }
         match self.ruleset() {
             Some(rs) => {
                 let len = synth::log_len_s(self.cfg.utility_s);
@@ -618,6 +651,51 @@ impl SimApp {
         self.enter(Phase::Pit, 0);
     }
 
+    fn finish_practice_match(&mut self) {
+        let mode = self.practice_mode.trim().to_string();
+        self.finish_practice_match_with_mode(&mode);
+    }
+
+    fn finish_practice_match_with_mode(&mut self, mode: &str) {
+        match self.ruleset() {
+            Some(rs) => {
+                let len = synth::practice_log_len_s(self.cfg.auto_s, self.cfg.teleop_s);
+                let start = (now_unix() - len).max(self.robot_clock_end + 10);
+                match synth::write_practice_match_log(
+                    &self.sandbox.robot_logs(),
+                    &rs,
+                    mode,
+                    start,
+                    self.cfg.auto_s,
+                    self.cfg.teleop_s,
+                    self.prematch_healthy,
+                ) {
+                    Ok(path) => {
+                        self.robot_clock_end = start + len;
+                        let plan = synth::postmatch_plan(&rs);
+                        let how = if self.prematch_healthy {
+                            format!("{} Postmatch field(s) passing", plan.fields)
+                        } else {
+                            format!(
+                                "broken: {} fails",
+                                plan.broken_field.unwrap_or_else(|| "nothing to break".into())
+                            )
+                        };
+                        self.say(format!(
+                            "Practice Match '{mode}' ended: wrote {} ({how}) — Penguin Quality should sync Postmatch now",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("log")
+                        ));
+                    }
+                    Err(e) => self.say(format!("Writing the Practice Match log failed: {e}")),
+                }
+            }
+            None => self.say(
+                "Practice Match ended, but there's no Deploy Directory, so no Practice Match log was written",
+            ),
+        }
+        self.enter(Phase::Pit, 0);
+    }
+
     fn abort(&mut self) {
         if self.phase != Phase::Pit {
             self.say("Aborted — no Log Files dropped");
@@ -647,7 +725,12 @@ impl SimApp {
             .map(|(e, n)| report_file("postmatch", e.as_deref(), Some(&n)))
             .collect();
         let prematch_prefix = entry.utility_mode().map(|m| {
-            report_file("prematch", None, Some(m))
+            let prefix = if entry.kind == EntryKind::PracticeMatch {
+                "postmatch"
+            } else {
+                "prematch"
+            };
+            report_file(prefix, None, Some(m))
                 .trim_end_matches(".json")
                 .to_string()
         });
@@ -716,6 +799,10 @@ impl SimApp {
                 self.say("Match over — disabled, FMS still attached");
                 self.enter(Phase::PostMatch, self.cfg.post_s);
             }
+            Phase::PracticeAuto if now >= self.phase_until => {
+                self.say("Practice Match — Teleop");
+                self.enter(Phase::PracticeTeleop, self.cfg.teleop_s.max(1));
+            }
             Phase::Utility if self.waiting_piece => {
                 if self.nt.client_value(nt::GAME_PIECE_LOADED_FIELD).as_deref() == Some("true") {
                     self.waiting_piece = false;
@@ -723,9 +810,11 @@ impl SimApp {
                     self.enter(Phase::Utility, self.cfg.utility_s);
                 }
             }
-            Phase::PostMatch | Phase::Utility if now >= self.phase_until => {
+            Phase::PostMatch | Phase::Utility | Phase::PracticeTeleop if now >= self.phase_until => {
                 if self.playing.is_some() {
                     self.finish();
+                } else if self.phase == Phase::PracticeTeleop {
+                    self.finish_practice_match();
                 } else {
                     self.finish_utility();
                 }
@@ -1134,6 +1223,10 @@ impl SimApp {
                 if button(ui, "⏩ End now", false, !in_pit) {
                     if self.playing.is_some() {
                         self.finish();
+                    } else if matches!(self.phase, Phase::PracticeAuto | Phase::PracticeTeleop) {
+                        self.finish_practice_match();
+                    } else if self.phase == Phase::Utility {
+                        self.finish_utility();
                     } else {
                         self.enter(Phase::Pit, 0);
                     }
@@ -1197,6 +1290,25 @@ impl SimApp {
                         self.say("Waiting for Penguin Quality: Game Piece loaded?");
                     }
                     self.enter(Phase::Utility, self.cfg.utility_s);
+                }
+                if button(
+                    ui,
+                    &format!("▶ Practice Match ({})", self.practice_mode),
+                    false,
+                    in_pit && !self.practice_mode.trim().is_empty(),
+                ) {
+                    if self.cfg.deploy.as_deref().is_some_and(|d| self.sandbox.deploy_stale(d)) {
+                        self.apply_deploy();
+                    }
+                    self.playing = None;
+                    self.waiting_piece = false;
+                    let mode = self.practice_mode.clone();
+                    self.say(format!("Practice Match '{mode}' started (no FMS)"));
+                    if self.cfg.auto_s > 0 {
+                        self.enter(Phase::PracticeAuto, self.cfg.auto_s);
+                    } else {
+                        self.enter(Phase::PracticeTeleop, self.cfg.teleop_s.max(1));
+                    }
                 }
             });
             if changed {
@@ -1289,6 +1401,7 @@ impl SimApp {
                         };
                         let kind = match e.kind {
                             EntryKind::Match => ("Match", ICE),
+                            EntryKind::PracticeMatch => ("Practice", ICE),
                             EntryKind::Prematch => ("Prematch", AMBER),
                             EntryKind::Log => ("Log", MUTED),
                         };

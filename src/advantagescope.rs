@@ -1163,7 +1163,9 @@ mod tests {
                 start_log_s: Some(42.0),
             }),
             measurements: Vec::new(),
+            using_builtin_rules: false,
             log_files: Vec::new(),
+            deploy: None,
         }
     }
 
@@ -1379,6 +1381,7 @@ mod tests {
                     size: 6,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
                 TimelineFile {
                     name: "akit_26-04-10_14-01-30.wpilog".into(),
@@ -1388,8 +1391,10 @@ mod tests {
                     size: 6,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
             ],
+            deploys: Vec::new(),
             reports: vec![TimelineReport {
                 file: "postmatch-2026cawr-Q12.json".into(),
                 kind: "postmatch".into(),
@@ -1603,6 +1608,7 @@ devices:
                     size: 6,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
                 TimelineFile {
                     name: "akit_26-04-10_10-00-00.wpilog".into(),
@@ -1612,8 +1618,10 @@ devices:
                     size: 6,
                     name_zone_s: None,
                     shifted_s: None,
+                    deploy: None,
                 },
             ],
+            deploys: Vec::new(),
             reports: vec![
                 TimelineReport {
                     file: "prematch-SelfTest.json".into(),

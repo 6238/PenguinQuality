@@ -33,6 +33,7 @@ pub const PREMATCH_REPORT: &str = "prematch.json";
 pub const POSTMATCH_REPORT: &str = "postmatch.json";
 pub const UTILITY_MODE_FIELD: &str = "/PenguinQuality/UtilityMode";
 pub const REAL_OUTPUTS_UTILITY_MODE_FIELD: &str = "/RealOutputs/PenguinQuality/UtilityMode";
+pub const DEFAULT_PRACTICE_MATCH_MODE: &str = "PracticeMatch";
 pub const FMS_ATTACHED_FIELD: &str = "/DriverStation/FMSAttached";
 /// AdvantageKit's autonomous flag, for the auto / teleop split on a Report's time axis.
 pub const AUTONOMOUS_FIELD: &str = "/DriverStation/Autonomous";
@@ -399,6 +400,10 @@ pub struct Ruleset {
     pub photon: Vec<PhotonHostSpec>,
     #[serde(default)]
     header: HeaderFields,
+    #[serde(default)]
+    practice_match_mode: Option<String>,
+    #[serde(default)]
+    practice_match_modes: Vec<String>,
     enabled_field: Option<String>,
     #[serde(default)]
     only_when_enabled: bool,
@@ -677,6 +682,74 @@ struct HeaderFields {
     utility_mode: Option<String>,
     #[serde(default)]
     utility_modes: Vec<String>,
+    #[serde(default)]
+    practice_match_mode: Option<String>,
+    #[serde(default)]
+    practice_match_modes: Vec<String>,
+}
+
+impl Ruleset {
+    /// Utility Mode names that run Postmatch checks without FMS. Defaults to `["PracticeMatch"]`.
+    /// Setting `practice_match_mode: ""` or `"none"` with no `practice_match_modes` disables it.
+    pub fn practice_match_modes(&self) -> Vec<String> {
+        let single = self
+            .header
+            .practice_match_mode
+            .as_deref()
+            .or(self.practice_match_mode.as_deref());
+        let list_configured =
+            !self.header.practice_match_modes.is_empty() || !self.practice_match_modes.is_empty();
+        if single.is_none() && !list_configured {
+            return vec![DEFAULT_PRACTICE_MATCH_MODE.to_string()];
+        }
+        let mut out: Vec<String> = Vec::new();
+        for raw in single
+            .into_iter()
+            .chain(self.header.practice_match_modes.iter().map(String::as_str))
+            .chain(self.practice_match_modes.iter().map(String::as_str))
+        {
+            let t = raw.trim();
+            if !t.is_empty()
+                && !t.eq_ignore_ascii_case("none")
+                && !t.eq_ignore_ascii_case("false")
+                && !out.iter().any(|m| m.eq_ignore_ascii_case(t))
+            {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn is_practice_match_mode(&self, raw: &str) -> bool {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        self.practice_match_modes()
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(t))
+    }
+}
+
+pub fn is_practice_match_mode(ruleset: Option<&Ruleset>, raw: &str) -> bool {
+    match ruleset {
+        Some(rs) => rs.is_practice_match_mode(raw),
+        None => raw.trim().eq_ignore_ascii_case(DEFAULT_PRACTICE_MATCH_MODE),
+    }
+}
+
+pub fn default_practice_match_mode(ruleset: Option<&Ruleset>) -> String {
+    ruleset
+        .and_then(|rs| rs.practice_match_modes().into_iter().next())
+        .unwrap_or_else(|| DEFAULT_PRACTICE_MATCH_MODE.to_string())
+}
+
+pub fn practice_match_label(seq: usize, start_unix: i64) -> String {
+    if let Some(hm) = timeline::pacific_hm(start_unix) {
+        format!("Practice Match #{seq} · {hm}")
+    } else {
+        format!("Practice Match #{seq}")
+    }
 }
 
 impl HeaderFields {
@@ -2024,6 +2097,15 @@ impl SavedReport {
         self.verdict == "red"
     }
 
+    pub fn is_practice_match(&self) -> bool {
+        self.kind == "postmatch"
+            && self
+                .utility_mode
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    }
+
     pub fn load(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
         serde_json::from_str(&text).ok()
@@ -2362,9 +2444,9 @@ fn evaluate_log_filtered(
         .and_then(|f| log.series.get(f))
         .map(|s| true_intervals(s))
         .unwrap_or_default();
-    let pre_spans = prematch_spans(&log, ruleset);
-    let log_modes: Vec<String> = pre_spans.iter().map(|p| p.mode.clone()).collect();
-    let utility_windows: Vec<(u64, u64)> = pre_spans
+    let all_utility_spans = utility_mode_spans_opts(&log, ruleset, true);
+    let log_modes: Vec<String> = all_utility_spans.iter().map(|p| p.mode.clone()).collect();
+    let utility_windows: Vec<(u64, u64)> = all_utility_spans
         .into_iter()
         .map(|p| (p.start_us, p.end_us))
         .collect();
@@ -2740,7 +2822,13 @@ pub(crate) fn parse_candidate_ruleset(yaml: &str, base: Option<&Ruleset>) -> Res
                 match_alias: None,
                 utility_mode: None,
                 utility_modes: Vec::new(),
+                practice_match_mode: None,
+                practice_match_modes: Vec::new(),
             }),
+        practice_match_mode: base.and_then(|b| b.practice_match_mode.clone()),
+        practice_match_modes: base
+            .map(|b| b.practice_match_modes.clone())
+            .unwrap_or_default(),
         enabled_field: base
             .and_then(|b| b.enabled_field.clone())
             .or_else(|| Some("/DriverStation/Enabled".into())),
@@ -2771,11 +2859,19 @@ fn utility_mode_name(log: &LogData, ruleset: &Ruleset) -> Option<String> {
     let text = last_text(log, Some(field))
         .or_else(|| last_text(log, Some(REAL_OUTPUTS_UTILITY_MODE_FIELD)))?;
     let t = text.trim();
-    if ruleset.header.is_utility_mode_active(t) {
+    if !ruleset.is_practice_match_mode(t) && ruleset.header.is_utility_mode_active(t) {
         Some(t.to_string())
     } else {
         None
     }
+}
+
+fn practice_match_mode_name(log: &LogData, ruleset: &Ruleset) -> Option<String> {
+    let field = ruleset.header.utility_mode_field();
+    let text = last_text(log, Some(field))
+        .or_else(|| last_text(log, Some(REAL_OUTPUTS_UTILITY_MODE_FIELD)))?;
+    let t = text.trim();
+    ruleset.is_practice_match_mode(t).then(|| t.to_string())
 }
 
 fn nonempty(value: &Option<String>) -> bool {
@@ -2791,10 +2887,15 @@ fn detect_kind(
     event: &Option<String>,
     match_number: &Option<String>,
 ) -> Option<ReportKind> {
-    let has_match = nonempty(match_number);
+    let has_match = nonempty(match_number) && match_number.as_deref().map(str::trim) != Some("0");
     let fms = any_true(log, FMS_ATTACHED_FIELD);
     // Older AdvantageKit logs may lack FMSAttached but still carry EventName + MatchNumber.
     if has_match && (fms || nonempty(event)) {
+        return Some(ReportKind::Postmatch);
+    }
+    if !practice_match_spans_opts(log, ruleset, true).is_empty()
+        || practice_match_mode_name(log, ruleset).is_some()
+    {
         return Some(ReportKind::Postmatch);
     }
     if !prematch_spans(log, ruleset).is_empty() || utility_mode_name(log, ruleset).is_some() {
@@ -2845,36 +2946,62 @@ pub fn maybe_write_session_reports_or_builtin(
         }
     }
     let tl = timeline::scan_dir_readonly(session);
-    let tl_ctx = tl.file_span(wpilog).map(|(start, end)| TimelineEvalCtx {
-        timeline: &tl,
-        start,
-        end,
-        match_pieces: 1,
-        play_start: None,
-    });
-    let pre_spans = prematch_spans(&probe_log, &ruleset);
-    let pre_range: Vec<(u64, u64)> = pre_spans.iter().map(|s| (s.start_us, s.end_us)).collect();
-    let range_arg = if kind == ReportKind::Prematch && !pre_range.is_empty() {
-        Some(pre_range.as_slice())
+    let has_fms_match = nonempty(&match_number)
+        && match_number.as_deref().map(str::trim) != Some("0")
+        && (any_true(&probe_log, FMS_ATTACHED_FIELD) || nonempty(&event));
+    let practice_spans = practice_match_spans_opts(&probe_log, &ruleset, true);
+    let is_practice_match =
+        kind == ReportKind::Postmatch && !has_fms_match && !practice_spans.is_empty();
+    let saved = if is_practice_match {
+        let span = practice_spans.last().unwrap();
+        let pieces = vec![(wpilog.clone(), span.start_us, span.end_us)];
+        let (unix_start, _) = report_unix_range(&tl, &pieces);
+        let label = practice_match_label(1, unix_start);
+        let found = FoundMatch {
+            event: None,
+            match_number: label,
+            pieces,
+            play: 1,
+            practice_mode: Some(span.mode.clone()),
+        };
+        let (report, _, _) = evaluate_match_pieces(&found, &tl, &ruleset, &names)?;
+        SavedReport::from_eval(ReportKind::Postmatch, &report, Some(span.mode.clone()))
     } else {
-        None
+        let tl_ctx = tl.file_span(wpilog).map(|(start, end)| TimelineEvalCtx {
+            timeline: &tl,
+            start,
+            end,
+            match_pieces: 1,
+            play_start: None,
+        });
+        let pre_spans = prematch_spans(&probe_log, &ruleset);
+        let pre_range: Vec<(u64, u64)> = pre_spans.iter().map(|s| (s.start_us, s.end_us)).collect();
+        let range_arg = if kind == ReportKind::Prematch && !pre_range.is_empty() {
+            Some(pre_range.as_slice())
+        } else {
+            None
+        };
+        let mode = if kind == ReportKind::Prematch {
+            pre_spans
+                .last()
+                .map(|s| s.mode.clone())
+                .or_else(|| utility_mode_name(&probe_log, &ruleset))
+        } else {
+            None
+        };
+        let baselines = baselines_for_ruleset(&ruleset, Some(session));
+        let report = evaluate_log_filtered(
+            wpilog,
+            &ruleset,
+            &names,
+            Some(kind),
+            mode.as_deref(),
+            range_arg,
+            tl_ctx.as_ref(),
+            &baselines,
+        )?;
+        SavedReport::from_eval(kind, &report, mode)
     };
-    let mode = pre_spans
-        .last()
-        .map(|s| s.mode.clone())
-        .or_else(|| utility_mode_name(&probe_log, &ruleset));
-    let baselines = baselines_for_ruleset(&ruleset, Some(session));
-    let report = evaluate_log_filtered(
-        wpilog,
-        &ruleset,
-        &names,
-        Some(kind),
-        mode.as_deref(),
-        range_arg,
-        tl_ctx.as_ref(),
-        &baselines,
-    )?;
-    let saved = SavedReport::from_eval(kind, &report, mode);
     if let Err(err) = saved.write(&dest) {
         eprintln!("could not write {}: {err}", dest.display());
     }
@@ -2915,6 +3042,7 @@ pub(crate) fn discover_dir_matches(
                     match_number: span.match_number,
                     pieces: vec![(wpilog.clone(), span.start_us, span.end_us)],
                     play: 1,
+                    practice_mode: None,
                 });
             }
         }
@@ -3008,7 +3136,7 @@ pub(crate) fn evaluate_match_pieces(
             ruleset,
             names,
             Some(ReportKind::Postmatch),
-            None,
+            found.practice_mode.as_deref(),
             Some(&range),
             tl_ctx.as_ref(),
             &baselines,
@@ -3095,10 +3223,15 @@ fn explain_from_photon(
         return;
     }
     let all = crate::photon_log::sessions_near(day);
+    let pv_match_number = if found.practice_mode.is_some() {
+        ""
+    } else {
+        found.match_number.as_str()
+    };
     let sessions = crate::photon_log::for_match(
         &all,
         found.event.as_deref(),
-        &found.match_number,
+        pv_match_number,
         (unix_start, unix_end.unwrap_or(unix_start)),
     );
     add_photon_sessions_to_inventory(&mut report.version_inventory, &sessions);
@@ -3680,17 +3813,18 @@ fn photonlib_version(
     version
 }
 
-/// A Match or Prematch window found inside one wpilog, in log timestamps (microseconds).
+/// A Match, Practice Match, or Prematch window found inside one wpilog, in log timestamps (microseconds).
 #[derive(Debug, Clone)]
 pub struct LogSpan {
     pub event: Option<String>,
     pub match_number: Option<String>,
     pub utility_mode: Option<String>,
+    pub practice_match: bool,
     pub start_us: u64,
     pub end_us: u64,
 }
 
-/// The Matches and Prematch Utility Modes in a wpilog, read the same way Sync finds them.
+/// The Matches, Practice Matches, and Prematch Utility Modes in a wpilog, read the same way Sync finds them.
 pub fn log_spans(wpilog: &Path, ruleset: &Ruleset) -> Result<Vec<LogSpan>> {
     let mut wanted = HashSet::new();
     wanted.insert(ruleset.header.utility_mode_field().to_string());
@@ -3703,20 +3837,40 @@ pub fn log_spans(wpilog: &Path, ruleset: &Ruleset) -> Result<Vec<LogSpan>> {
         wanted.insert(f.to_string());
     }
     let log = read_wpilog(wpilog, &wanted)?;
-    let mut out: Vec<LogSpan> = match_spans_in(&log, ruleset, wpilog)
-        .into_iter()
+    let fms_spans = match_spans_in(&log, ruleset, wpilog);
+    let mut out: Vec<LogSpan> = fms_spans
+        .iter()
         .map(|m| LogSpan {
-            event: m.event,
-            match_number: Some(m.match_number),
+            event: m.event.clone(),
+            match_number: Some(m.match_number.clone()),
             utility_mode: None,
+            practice_match: false,
             start_us: m.start_us,
             end_us: m.end_us,
         })
         .collect();
+    out.extend(
+        practice_match_spans_opts(&log, ruleset, true)
+            .into_iter()
+            .filter(|p| {
+                !fms_spans
+                    .iter()
+                    .any(|m| m.start_us < p.end_us && p.start_us < m.end_us)
+            })
+            .map(|p| LogSpan {
+                event: None,
+                match_number: None,
+                utility_mode: Some(p.mode),
+                practice_match: true,
+                start_us: p.start_us,
+                end_us: p.end_us,
+            }),
+    );
     out.extend(prematch_spans(&log, ruleset).into_iter().map(|p| LogSpan {
         event: None,
         match_number: None,
         utility_mode: Some(p.mode),
+        practice_match: false,
         start_us: p.start_us,
         end_us: p.end_us,
     }));
@@ -3735,9 +3889,21 @@ pub enum SampleValue {
 /// last value that passes the Rule's `op`/`value`. Rules that read hoots or the Timeline, and
 /// CEL-only numeric checks, are left out — a test log can't satisfy those honestly.
 pub fn healthy_prematch_samples(ruleset: &Ruleset) -> Vec<(String, SampleValue, SampleValue)> {
+    healthy_samples_for_kind(ruleset, ReportKind::Prematch)
+}
+
+/// Like [`healthy_prematch_samples`], for a synthetic Practice Match (Postmatch) test log.
+pub fn healthy_postmatch_samples(ruleset: &Ruleset) -> Vec<(String, SampleValue, SampleValue)> {
+    healthy_samples_for_kind(ruleset, ReportKind::Postmatch)
+}
+
+fn healthy_samples_for_kind(
+    ruleset: &Ruleset,
+    kind: ReportKind,
+) -> Vec<(String, SampleValue, SampleValue)> {
     let mut out: Vec<(String, SampleValue, SampleValue)> = Vec::new();
     for rule in &ruleset.rules {
-        if !rule.applies.runs(ReportKind::Prematch) {
+        if !rule.applies.runs(kind) {
             continue;
         }
         let target = |v: f64| match rule.op {
@@ -3832,6 +3998,7 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
     let mut timeline = timeline::rebuild(day)?;
     let logs = discover_wpilogs(day)?;
     let mut matches: Vec<FoundMatch> = Vec::new();
+    let mut practice_spans_found: Vec<FoundPracticeSpan> = Vec::new();
     let mut prematches: Vec<FoundPrematch> = Vec::new();
     for wpilog in &logs {
         let mut wanted = HashSet::new();
@@ -3848,7 +4015,8 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
             wanted.insert(f.clone());
         }
         let log = read_wpilog(wpilog, &wanted)?;
-        for span in match_spans_in(&log, &ruleset, wpilog) {
+        let fms_spans = match_spans_in(&log, &ruleset, wpilog);
+        for span in &fms_spans {
             if let Some(existing) = matches
                 .iter_mut()
                 .find(|m| m.match_number == span.match_number && m.event == span.event)
@@ -3858,10 +4026,11 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
                     .push((wpilog.clone(), span.start_us, span.end_us));
             } else {
                 matches.push(FoundMatch {
-                    event: span.event,
-                    match_number: span.match_number,
+                    event: span.event.clone(),
+                    match_number: span.match_number.clone(),
                     pieces: vec![(wpilog.clone(), span.start_us, span.end_us)],
                     play: 1,
+                    practice_mode: None,
                 });
             }
         }
@@ -3869,6 +4038,21 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| open_wpilogs.contains(n));
+        for pm in practice_match_spans_opts(&log, &ruleset, include_unclosed) {
+            if fms_spans
+                .iter()
+                .any(|m| m.start_us < pm.end_us && pm.start_us < m.end_us)
+            {
+                continue;
+            }
+            practice_spans_found.push(FoundPracticeSpan {
+                mode: pm.mode,
+                start_us: pm.start_us,
+                end_us: pm.end_us,
+                open: pm.open,
+                wpilog: wpilog.clone(),
+            });
+        }
         for pre in prematch_spans_opts(&log, &ruleset, include_unclosed) {
             prematches.push(FoundPrematch {
                 mode: pre.mode,
@@ -3881,7 +4065,7 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
 
     let mut latest_written: Option<(i64, SavedReport)> = None;
     let archived_deploys = deploys_near_day(day);
-    let active_deploy_info = crate::deploy::read_deploy_dir_info(deploy);
+    let active_deploy_info = deploy.and_then(crate::deploy::read_deploy_dir_info);
 
     for found in split_plays(matches, &timeline) {
         let file = report_file_name(
@@ -3928,6 +4112,59 @@ pub fn maybe_write_day_reports_with_baselines_or_builtin(
             kind: "postmatch".into(),
             event: found.event,
             match_number: Some(found.match_number),
+            start: unix_start,
+            end: unix_end,
+        });
+    }
+
+    let mut practice_mode_counts: HashMap<String, usize> = HashMap::new();
+    for (seq_idx, (mode, pieces)) in group_practice_matches(practice_spans_found, &timeline)
+        .into_iter()
+        .enumerate()
+    {
+        let seq = seq_idx + 1;
+        let mode_idx = {
+            let c = practice_mode_counts
+                .entry(mode.to_ascii_lowercase())
+                .or_insert(0);
+            *c += 1;
+            *c
+        };
+        let suffix = (mode_idx > 1).then_some(mode_idx);
+        let file = report_file_name(ReportKind::Postmatch, None, None, Some(&mode), suffix);
+        let dest = day.join(&file);
+        if dest.exists() {
+            continue;
+        }
+        let started = Instant::now();
+        let (unix_start, _) = report_unix_range(&timeline, &pieces);
+        let label = practice_match_label(seq, unix_start);
+        let found = FoundMatch {
+            event: None,
+            match_number: label.clone(),
+            pieces,
+            play: mode_idx,
+            practice_mode: Some(mode.clone()),
+        };
+        let (report, unix_start, unix_end) =
+            evaluate_match_pieces(&found, &timeline, &ruleset, &names)?;
+        let mut saved = SavedReport::from_eval(ReportKind::Postmatch, &report, Some(mode.clone()));
+        let day_name = day.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let match_key = format!("{day_name}|practice|{mode}#{mode_idx}");
+        crate::silence::apply(&mut saved, Some(&match_key), unix_end);
+        saved.eval_ms = Some(started.elapsed().as_millis() as u64);
+        saved.write(&dest)?;
+        if latest_written
+            .as_ref()
+            .is_none_or(|(t, _)| unix_start >= *t)
+        {
+            latest_written = Some((unix_start, saved));
+        }
+        timeline.upsert_report(TimelineReport {
+            file,
+            kind: "postmatch".into(),
+            event: None,
+            match_number: Some(label),
             start: unix_start,
             end: unix_end,
         });
@@ -4046,6 +4283,8 @@ pub(crate) struct FoundMatch {
     pub pieces: Vec<(PathBuf, u64, u64)>,
     /// 1 for the first time this Match was played today, 2 for a replay, and so on.
     pub play: usize,
+    /// Set when this Match came from a Practice Match Utility Mode instead of FMS.
+    pub practice_mode: Option<String>,
 }
 
 /// A gap this long between pieces of the same event and Match number means the Match was played
@@ -4082,10 +4321,64 @@ fn split_plays(matches: Vec<FoundMatch>, timeline: &Timeline) -> Vec<FoundMatch>
                 match_number: found.match_number.clone(),
                 pieces,
                 play: i + 1,
+                practice_mode: found.practice_mode.clone(),
             });
         }
     }
     out
+}
+
+struct FoundPracticeSpan {
+    mode: String,
+    start_us: u64,
+    end_us: u64,
+    open: bool,
+    wpilog: PathBuf,
+}
+
+/// Order Practice Match spans chronologically, merging two spans across a mid-Practice-Match
+/// reboot (previous log ended while the Practice Match Utility Mode was still open, and the next
+/// log resumed the same mode within `REPLAY_GAP_S`). Cleanly ended back-to-back Practice Matches
+/// stay separate.
+fn group_practice_matches(
+    spans: Vec<FoundPracticeSpan>,
+    timeline: &Timeline,
+) -> Vec<(String, Vec<(PathBuf, u64, u64)>)> {
+    let mut items: Vec<((i64, i64), FoundPracticeSpan)> = spans
+        .into_iter()
+        .map(|s| {
+            let p = (s.wpilog.clone(), s.start_us, s.end_us);
+            let (a, b) = report_unix_range(timeline, std::slice::from_ref(&p));
+            ((a, b.unwrap_or(a)), s)
+        })
+        .collect();
+    items.sort_by(|((a1, _), s1), ((a2, _), s2)| {
+        a1.cmp(a2)
+            .then_with(|| s1.wpilog.cmp(&s2.wpilog))
+            .then_with(|| s1.start_us.cmp(&s2.start_us))
+    });
+    let mut grouped: Vec<(String, i64, bool, Vec<(PathBuf, u64, u64)>)> = Vec::new();
+    for ((a, b), span) in items {
+        let piece = (span.wpilog, span.start_us, span.end_us);
+        let merge = grouped.last().is_some_and(|(mode, end, prev_open, list)| {
+            *prev_open
+                && mode.eq_ignore_ascii_case(&span.mode)
+                && list.last().is_some_and(|(p, _, _)| *p != piece.0)
+                && (a == 0 || a.saturating_sub(*end) <= REPLAY_GAP_S)
+        });
+        if merge {
+            let last = grouped.last_mut().unwrap();
+            last.1 = last.1.max(b);
+            last.2 = span.open;
+            last.3.push(piece);
+        } else {
+            grouped.push((span.mode, b, span.open, vec![piece]));
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(mode, _, _, pieces)| (mode, pieces))
+        .collect()
 }
 
 struct FoundPrematch {
@@ -4110,6 +4403,7 @@ struct PrematchSpan {
     mode: String,
     start_us: u64,
     end_us: u64,
+    open: bool,
 }
 
 fn report_file_name(
@@ -4270,6 +4564,31 @@ fn prematch_spans_opts(
     ruleset: &Ruleset,
     include_unclosed: bool,
 ) -> Vec<PrematchSpan> {
+    utility_mode_spans_opts(log, ruleset, include_unclosed)
+        .into_iter()
+        .filter(|s| {
+            !ruleset.is_practice_match_mode(&s.mode)
+                && ruleset.header.is_utility_mode_active(&s.mode)
+        })
+        .collect()
+}
+
+fn practice_match_spans_opts(
+    log: &LogData,
+    ruleset: &Ruleset,
+    include_unclosed: bool,
+) -> Vec<PrematchSpan> {
+    utility_mode_spans_opts(log, ruleset, include_unclosed)
+        .into_iter()
+        .filter(|s| ruleset.is_practice_match_mode(&s.mode))
+        .collect()
+}
+
+fn utility_mode_spans_opts(
+    log: &LogData,
+    ruleset: &Ruleset,
+    include_unclosed: bool,
+) -> Vec<PrematchSpan> {
     let Some(series) = log
         .series
         .get(ruleset.header.utility_mode_field())
@@ -4287,7 +4606,8 @@ fn prematch_spans_opts(
         let ts = series.ts_at(i);
         last_ts = ts;
         let text = series.text_at(i);
-        let active = ruleset.header.is_utility_mode_active(&text);
+        let active =
+            ruleset.header.is_utility_mode_active(&text) || ruleset.is_practice_match_mode(&text);
         let mode = text.trim().to_string();
         match (cur.take(), active) {
             (None, true) => cur = Some((ts, mode)),
@@ -4297,6 +4617,7 @@ fn prematch_spans_opts(
                     mode: prev_mode,
                     start_us: t0,
                     end_us: ts.max(t0 + 1),
+                    open: false,
                 });
                 cur = Some((ts, mode));
             }
@@ -4305,6 +4626,7 @@ fn prematch_spans_opts(
                     mode: prev_mode,
                     start_us: t0,
                     end_us: ts.max(t0 + 1),
+                    open: false,
                 });
             }
             (None, false) => {}
@@ -4316,6 +4638,7 @@ fn prematch_spans_opts(
                 mode,
                 start_us: t0,
                 end_us: last_ts.max(t0 + 1),
+                open: true,
             });
         }
     }
@@ -7482,6 +7805,7 @@ mod tests {
                 match_number: f.name.clone(),
                 pieces: vec![(path, lo, hi)],
                 play: 1,
+                practice_mode: None,
             };
             let (report, start, end) =
                 evaluate_match_pieces(&found, &timeline, &ruleset, &names).unwrap();
@@ -7993,7 +8317,11 @@ rules:
                 match_alias: None,
                 utility_mode: None,
                 utility_modes: vec![],
+                practice_match_mode: None,
+                practice_match_modes: vec![],
             },
+            practice_match_mode: None,
+            practice_match_modes: vec![],
             enabled_field: None,
             only_when_enabled: true,
             live_defaults: None,
@@ -8034,7 +8362,11 @@ rules:
                 match_alias: None,
                 utility_mode: None,
                 utility_modes: vec![],
+                practice_match_mode: None,
+                practice_match_modes: vec![],
             },
+            practice_match_mode: None,
+            practice_match_modes: vec![],
             enabled_field: None,
             only_when_enabled: true,
             live_defaults: None,
@@ -9152,7 +9484,9 @@ rules:
         // 2. Accept the first run as baseline (Jan 18 2026 PST, with hardware note).
         let rep = Report {
             log_path: dummy.to_path_buf(),
+            log_paths: vec![],
             ruleset_name: "test".into(),
+            using_builtin_rules: false,
             event: None,
             match_number: None,
             enabled_s: None,
@@ -9161,6 +9495,9 @@ rules:
             results: vec![first],
             enabled_unix: vec![],
             auto_unix: vec![],
+            version_inventory: VersionInventory::default(),
+            first_enable_log_s: None,
+            deploy: None,
         };
         let saved = SavedReport::from_eval(
             ReportKind::Prematch,
@@ -9313,7 +9650,9 @@ rules:
         // Accept first run as baseline.
         let rep = Report {
             log_path: PathBuf::from("dummy.wpilog"),
+            log_paths: vec![],
             ruleset_name: "t".into(),
+            using_builtin_rules: false,
             event: None,
             match_number: None,
             enabled_s: None,
@@ -9322,6 +9661,9 @@ rules:
             results: vec![first],
             enabled_unix: vec![],
             auto_unix: vec![],
+            version_inventory: VersionInventory::default(),
+            first_enable_log_s: None,
+            deploy: None,
         };
         let saved = SavedReport::from_eval(
             ReportKind::Prematch,
@@ -9413,7 +9755,9 @@ rules:
 
         let rep = Report {
             log_path: dummy.to_path_buf(),
+            log_paths: vec![],
             ruleset_name: "ChillOutRobot".into(),
+            using_builtin_rules: false,
             event: None,
             match_number: None,
             enabled_s: None,
@@ -9422,6 +9766,9 @@ rules:
             results,
             enabled_unix: vec![],
             auto_unix: vec![],
+            version_inventory: VersionInventory::default(),
+            first_enable_log_s: None,
+            deploy: None,
         };
         let saved = SavedReport::from_eval(
             ReportKind::Prematch,
@@ -9611,6 +9958,362 @@ rules:
                 .and_then(|d| d.commit_subject.as_deref()),
             Some("Tune shooter")
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn practice_match_default_and_custom_mode_configuration() {
+        let default_rs = parse_ruleset(
+            r#"
+name: test
+rules:
+  - id: ok
+    title: Ok
+    field: /X
+    check: always_true
+"#,
+        )
+        .unwrap();
+        assert!(default_rs.is_practice_match_mode("PracticeMatch"));
+        assert!(default_rs.is_practice_match_mode("practicematch"));
+        assert!(!default_rs.is_practice_match_mode("PitCheck"));
+        assert!(!default_rs.is_practice_match_mode(""));
+        assert!(!default_rs.is_practice_match_mode("none"));
+
+        let custom_rs = parse_ruleset(
+            r#"
+name: test
+header:
+  utility_modes: [PrematchFull]
+  practice_match_mode: ShopMatch
+rules:
+  - id: ok
+    title: Ok
+    field: /X
+    check: always_true
+"#,
+        )
+        .unwrap();
+        assert!(custom_rs.is_practice_match_mode("ShopMatch"));
+        assert!(custom_rs.is_practice_match_mode("shopmatch"));
+        assert!(!custom_rs.is_practice_match_mode("PracticeMatch"));
+        assert!(!custom_rs.is_practice_match_mode("PrematchFull"));
+
+        let multi_rs = parse_ruleset(
+            r#"
+name: test
+header:
+  practice_match_modes: [ShopMatch, Scrimmage]
+rules:
+  - id: ok
+    title: Ok
+    field: /X
+    check: always_true
+"#,
+        )
+        .unwrap();
+        assert!(multi_rs.is_practice_match_mode("ShopMatch"));
+        assert!(multi_rs.is_practice_match_mode("Scrimmage"));
+        assert!(!multi_rs.is_practice_match_mode("PracticeMatch"));
+
+        let disabled_rs = parse_ruleset(
+            r#"
+name: test
+header:
+  practice_match_mode: none
+rules:
+  - id: ok
+    title: Ok
+    field: /X
+    check: always_true
+"#,
+        )
+        .unwrap();
+        assert!(!disabled_rs.is_practice_match_mode("PracticeMatch"));
+        assert!(disabled_rs.practice_match_modes().is_empty());
+    }
+
+    #[test]
+    fn practice_match_runs_postmatch_rules_not_prematch_and_does_not_double_write() {
+        let root = std::env::temp_dir().join(format!(
+            "pq-practice-match-day-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let deploy = root.join("deploy");
+        let day = root.join("2026-12-28");
+        fs::create_dir_all(&deploy).unwrap();
+        fs::create_dir_all(&day).unwrap();
+        fs::write(
+            deploy.join("rules.yaml"),
+            r#"
+name: 6238
+version: 1
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: reboot_during_match
+    title: Reboot during Match
+    check: reboot
+    expr: "play_reboots == 0 && play_max_gap_s <= 5.0"
+    when: postmatch
+  - id: comms_disable
+    title: Communication Disabled
+    field: /SystemStats/CommsDisableCount
+    check: last
+    op: eq
+    value: 0
+    when: postmatch
+  - id: cameras
+    title: Cameras Connected
+    fields: [/Vision/Camera0/Connected]
+    check: always_true
+  - id: prematch_only_fail
+    title: Prematch Only Rule
+    field: /Prematch/OnlySignal
+    check: always_true
+    when: prematch
+"#,
+        )
+        .unwrap();
+        let rs = load_ruleset(&deploy.join("rules.yaml")).unwrap();
+
+        // First healthy Practice Match (note: /Prematch/OnlySignal is absent, so if Prematch
+        // rules mistakenly ran it would fail or write a prematch JSON).
+        crate::matchsim::synth::write_practice_match_log(
+            &day,
+            &rs,
+            "PracticeMatch",
+            1_798_480_800,
+            3,
+            5,
+            true,
+        )
+        .unwrap();
+
+        let saved = maybe_write_day_reports(&day, &deploy)
+            .unwrap()
+            .expect("Postmatch report written for PracticeMatch");
+        assert_eq!(saved.kind, "postmatch");
+        assert_eq!(saved.verdict, "green", "failures={:?}", saved.failures);
+        assert!(saved.is_practice_match());
+        assert_eq!(saved.utility_mode.as_deref(), Some("PracticeMatch"));
+        assert_eq!(saved.event, None);
+        let label = saved.match_number.as_deref().expect("Practice Match label");
+        assert!(
+            label.starts_with("Practice Match #1"),
+            "unexpected label: {label}"
+        );
+        assert_ne!(label, "0");
+        assert_ne!(label, "Q0");
+        assert!(day.join("postmatch-PracticeMatch.json").is_file());
+        // Must NOT double-write a Prematch report for the Practice Match span.
+        let report_files: Vec<String> = fs::read_dir(&day)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| n.ends_with(".json") && n != timeline::TIMELINE_FILE)
+            .collect();
+        assert_eq!(report_files, vec!["postmatch-PracticeMatch.json"]);
+
+        // Second failing Practice Match in the same Day gets sequence #2 and verdict "red".
+        crate::matchsim::synth::write_practice_match_log(
+            &day,
+            &rs,
+            "PracticeMatch",
+            1_798_481_200,
+            3,
+            5,
+            false,
+        )
+        .unwrap();
+        let saved2 = maybe_write_day_reports(&day, &deploy)
+            .unwrap()
+            .expect("Second PracticeMatch Postmatch report");
+        assert_eq!(saved2.kind, "postmatch");
+        assert_eq!(saved2.verdict, "red");
+        assert!(saved2
+            .match_number
+            .as_deref()
+            .is_some_and(|s| s.starts_with("Practice Match #2")));
+        assert!(day.join("postmatch-PracticeMatch-2.json").is_file());
+
+        // scan_day returns both as Postmatch entries (newest first) and zero Prematch entries.
+        let entries = scan_day(&day);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.postmatch.is_some() && e.prematch.is_none()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn practice_match_custom_mode_and_prematch_stay_isolated_and_honor_open_wpilog() {
+        let root = std::env::temp_dir().join(format!(
+            "pq-practice-custom-open-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let deploy = root.join("deploy");
+        let day = root.join("2026-12-28");
+        fs::create_dir_all(&deploy).unwrap();
+        fs::create_dir_all(&day).unwrap();
+        fs::write(
+            deploy.join("rules.yaml"),
+            r#"
+name: 6238
+version: 1
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+  practice_match_mode: ShopPractice
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: cameras
+    title: Cameras Connected
+    fields: [/Vision/Camera0/Connected]
+    check: always_true
+  - id: comms_disable
+    title: Comms
+    field: /SystemStats/CommsDisableCount
+    check: last
+    op: eq
+    value: 0
+    when: postmatch
+"#,
+        )
+        .unwrap();
+        let rs = load_ruleset(&deploy.join("rules.yaml")).unwrap();
+
+        // Write a Prematch PitCheck log and a custom ShopPractice log in the same Day.
+        crate::matchsim::synth::write_prematch_log(&day, &rs, "PitCheck", 1_798_480_000, 4, true)
+            .unwrap();
+        let practice_path = crate::matchsim::synth::write_practice_match_log(
+            &day,
+            &rs,
+            "ShopPractice",
+            1_798_480_400,
+            2,
+            4,
+            true,
+        )
+        .unwrap();
+
+        // Check open_wpilogs guard on unclosed Practice Match spans at the span helper level.
+        let mut series = BTreeMap::new();
+        series.insert(
+            UTILITY_MODE_FIELD.to_string(),
+            Series::Text(vec![
+                (1_000_000, "PitCheck".into()),
+                (3_000_000, "".into()),
+                (5_000_000, "ShopPractice".into()),
+                (9_000_000, "ShopPractice".into()),
+            ]),
+        );
+        let log = LogData {
+            leftover: 0,
+            series,
+        };
+        assert_eq!(prematch_spans_opts(&log, &rs, false).len(), 1);
+        assert_eq!(prematch_spans_opts(&log, &rs, false)[0].mode, "PitCheck");
+        assert!(practice_match_spans_opts(&log, &rs, false).is_empty());
+        assert_eq!(practice_match_spans_opts(&log, &rs, true).len(), 1);
+        assert_eq!(
+            practice_match_spans_opts(&log, &rs, true)[0].mode,
+            "ShopPractice"
+        );
+
+        // Full Day evaluation writes exactly one Prematch (PitCheck) and one Postmatch (ShopPractice).
+        let _ = maybe_write_day_reports(&day, &deploy).unwrap();
+        assert!(day.join("prematch-PitCheck.json").is_file());
+        assert!(day.join("postmatch-ShopPractice.json").is_file());
+        assert!(!day.join("prematch-ShopPractice.json").exists());
+        assert!(!day.join("postmatch-PitCheck.json").exists());
+
+        // log_spans marks ShopPractice as practice_match = true.
+        let spans = log_spans(&practice_path, &rs).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].practice_match);
+        assert_eq!(spans[0].utility_mode.as_deref(), Some("ShopPractice"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn practice_match_runs_wiring_and_can_ids_checks() {
+        let root = std::env::temp_dir().join(format!(
+            "pq-practice-wiring-can-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let deploy = root.join("deploy");
+        let day = root.join("2026-12-28");
+        fs::create_dir_all(&deploy).unwrap();
+        fs::create_dir_all(&day).unwrap();
+        fs::write(
+            deploy.join("rules.yaml"),
+            r#"
+name: 6238
+version: 1
+header:
+  event: /DriverStation/EventName
+  match: /DriverStation/MatchNumber
+enabled_field: /DriverStation/Enabled
+only_when_enabled: true
+rules:
+  - id: wiring
+    title: CAN wiring
+    check: wiring
+  - id: can_ids
+    title: CAN device IDs and buses
+    check: can_ids
+    when: postmatch
+"#,
+        )
+        .unwrap();
+        fs::write(
+            deploy.join("names.yaml"),
+            r#"
+devices:
+  - name: FL Drive
+    can: 1
+    bus: canivore
+buses:
+  - name: canivore
+    kind: canivore
+    chain:
+      - FL Drive
+"#,
+        )
+        .unwrap();
+        let rs = load_ruleset(&deploy.join("rules.yaml")).unwrap();
+        crate::matchsim::synth::write_practice_match_log(
+            &day,
+            &rs,
+            "PracticeMatch",
+            1_798_482_000,
+            2,
+            4,
+            true,
+        )
+        .unwrap();
+
+        let saved = maybe_write_day_reports(&day, &deploy)
+            .unwrap()
+            .expect("PracticeMatch report written");
+        assert_eq!(saved.kind, "postmatch");
+        // Without a .hoot file, both wiring and can_ids ran and reported the missing hoot log
+        // (proving both Postmatch CAN & Wiring checks execute on Practice Match spans).
+        let ids: Vec<&str> = saved
+            .failures
+            .iter()
+            .filter_map(|f| f.rule_id.as_deref())
+            .collect();
+        assert!(ids.contains(&"wiring"), "failures={:?}", saved.failures);
+        assert!(ids.contains(&"can_ids"), "failures={:?}", saved.failures);
 
         let _ = fs::remove_dir_all(&root);
     }
