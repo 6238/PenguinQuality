@@ -4,9 +4,10 @@
 //! Every screen says what is happening now: while a Match runs or its logs load, Postmatch shows
 //! that instead of the previous Match, and Prematch takes over when a Utility Mode starts.
 
+use crate::baseline::{self, BaselineStore};
 use crate::checklist::{self, ChecklistConfig, MatchChecklist};
 use crate::nt;
-use crate::report::{self, MatchClock, SavedFailure, SavedReport, SessionEntry};
+use crate::report::{self, MatchClock, SavedFailure, SavedMeasurement, SavedReport, SessionEntry};
 use crate::settings::{self, DeploySource, Settings};
 use crate::silence::{self, Silence};
 use crate::sync::{self, LiveStatus};
@@ -236,6 +237,9 @@ struct App {
     sync_started: bool,
     wiring: WiringTab,
     silences: Vec<Silence>,
+    baselines: BaselineStore,
+    baseline_note_input: String,
+    baseline_feedback: Option<(Instant, String)>,
     recent: RecentScan,
     /// The live status `refresh` built the sessions from. Screens draw from this, never from a
     /// fresher read, so "done loading" and the new result always appear in the same frame.
@@ -341,6 +345,12 @@ struct BodyAction {
     close_folder: bool,
     /// The crew pressed "Game Piece loaded".
     game_piece_loaded: bool,
+    /// Accept all baseline-eligible Rules from this Prematch Report with an optional hardware note.
+    accept_baseline_all: Option<(SavedReport, String)>,
+    /// Accept/replace one Rule's baseline from this Prematch Report with an optional hardware note.
+    accept_baseline_rule: Option<(SavedReport, String, String)>,
+    /// Clear the active baseline for this Rule.
+    clear_baseline_rule: Option<String>,
 }
 
 /// Choices offered for "Silence for N Matches".
@@ -393,6 +403,9 @@ impl App {
             sync_started: false,
             wiring: WiringTab::new(),
             silences: Vec::new(),
+            baselines: baseline::load(),
+            baseline_note_input: String::new(),
+            baseline_feedback: None,
             recent: RecentScan::new(),
             shown: LiveStatus::default(),
             logo,
@@ -763,6 +776,7 @@ impl App {
 
         self.reload_checklist();
         self.silences = silence::active();
+        self.baselines = baseline::load();
         self.last_scan = Instant::now();
     }
 
@@ -864,6 +878,63 @@ impl App {
                     }
                 }
             });
+        }
+        if let Some((rep, note)) = action.accept_baseline_all {
+            match baseline::accept_from_report(&rep, None, Some(&note)) {
+                Ok(n) if n > 0 => {
+                    self.baselines = baseline::load();
+                    let label = if n == 1 {
+                        "Accepted baseline for 1 check.".to_string()
+                    } else {
+                        format!("Accepted baselines for {n} checks.")
+                    };
+                    self.baseline_feedback = Some((Instant::now(), label));
+                    self.baseline_note_input.clear();
+                    crate::diagnostics::record(
+                        "baseline_accepted",
+                        serde_json::json!({
+                            "scope": "all",
+                            "count": n,
+                            "utility_mode": rep.utility_mode,
+                        }),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => self.error_banner = Some(format!("baseline: {err}")),
+            }
+        }
+        if let Some((rep, rule_id, note)) = action.accept_baseline_rule {
+            match baseline::accept_from_report(&rep, Some(&rule_id), Some(&note)) {
+                Ok(n) if n > 0 => {
+                    self.baselines = baseline::load();
+                    self.baseline_feedback = Some((Instant::now(), "Baseline updated.".into()));
+                    self.baseline_note_input.clear();
+                    crate::diagnostics::record(
+                        "baseline_accepted",
+                        serde_json::json!({
+                            "scope": "rule",
+                            "rule_id": rule_id,
+                            "utility_mode": rep.utility_mode,
+                        }),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => self.error_banner = Some(format!("baseline: {err}")),
+            }
+        }
+        if let Some(rule_id) = action.clear_baseline_rule {
+            match baseline::remove_rule(&rule_id) {
+                Ok(true) => {
+                    self.baselines = baseline::load();
+                    self.baseline_feedback = Some((Instant::now(), "Baseline cleared.".into()));
+                    crate::diagnostics::record(
+                        "baseline_cleared",
+                        serde_json::json!({ "rule_id": rule_id }),
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => self.error_banner = Some(format!("baseline: {err}")),
+            }
         }
     }
 
@@ -3306,9 +3377,25 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             ui.add_space(18.0);
+            let mut shown_baseline_rules: Vec<String> = Vec::new();
             if let Some(r) = report {
                 report_body(ui, r, &app.silences, "pre", &mut action);
+                shown_baseline_rules = prematch_baselines_card(
+                    ui,
+                    r,
+                    &app.baselines,
+                    &mut app.baseline_note_input,
+                    app.baseline_feedback.as_ref(),
+                    &mut action,
+                );
             }
+            saved_baselines_card(
+                ui,
+                &app.baselines,
+                &shown_baseline_rules,
+                shown_baseline_rules.is_empty(),
+                &mut action,
+            );
         } else {
             card(CARD, LINE).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -3327,9 +3414,299 @@ fn prematch_view(ui: &mut Ui, app: &mut App) {
             });
             ui.add_space(18.0);
             silences_card(ui, &app.silences, &[], &mut action);
+            saved_baselines_card(ui, &app.baselines, &[], false, &mut action);
         }
     });
     app.handle(action);
+}
+
+/// Baseline measurements & "Accept as baseline" controls for Prematch Reports that contain
+/// baseline-enabled Rules. Returns the `rule_id`s rendered (empty for feedforward or other
+/// non-baseline tests, so those stay completely uncluttered).
+fn prematch_baselines_card(
+    ui: &mut Ui,
+    r: &SavedReport,
+    store: &BaselineStore,
+    note_input: &mut String,
+    feedback: Option<&(Instant, String)>,
+    action: &mut BodyAction,
+) -> Vec<String> {
+    let mut groups: Vec<(String, String, Vec<&SavedMeasurement>)> = Vec::new();
+    for m in r.measurements.iter().filter(|m| m.baseline_eligible) {
+        if let Some((_, _, list)) = groups.iter_mut().find(|(id, _, _)| id == &m.rule_id) {
+            list.push(m);
+        } else {
+            let title = m
+                .rule_title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| m.rule_id.clone());
+            groups.push((m.rule_id.clone(), title, vec![m]));
+        }
+    }
+    if groups.is_empty() {
+        return Vec::new();
+    }
+
+    let missing_any = groups.iter().any(|(id, _, _)| store.get(id).is_none());
+    let edge = if missing_any { YELLOW_EDGE } else { LINE };
+
+    ui.add_space(18.0);
+    card(CARD, edge).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Baselines").color(TEXT).size(18.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if missing_any {
+                    badge(
+                        ui,
+                        "Baseline needed",
+                        ICE,
+                        Color32::from_rgb(42, 35, 0),
+                    );
+                } else {
+                    let count = groups.len();
+                    let label = if count == 1 {
+                        "1 active".to_string()
+                    } else {
+                        format!("{count} active")
+                    };
+                    badge(ui, &label, GREEN, GREEN_BG);
+                }
+            });
+        });
+        if missing_any {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "No baseline accepted yet for this self-test. Review the measurements below and accept a healthy run as your reference.",
+                )
+                .color(MUTED)
+                .size(13.5),
+            );
+        }
+        ui.add_space(10.0);
+
+        for (idx, (rule_id, title, items)) in groups.iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+            }
+            let active = store.get(rule_id);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).color(TEXT).size(15.0).strong());
+                    match active {
+                        Some(b) => {
+                            let mut meta = format!(
+                                "Active baseline · {} ({})",
+                                baseline::short_date(b.accepted_unix),
+                                ago(b.accepted_unix)
+                            );
+                            if let Some(n) = &b.note {
+                                meta.push_str(&format!(" · {n}"));
+                            }
+                            ui.label(RichText::new(meta).color(MUTED).size(12.5));
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("No baseline accepted yet")
+                                    .color(DIM)
+                                    .size(12.5),
+                            );
+                        }
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if active.is_some()
+                        && ui
+                            .link(RichText::new("Clear").color(MUTED).size(13.0))
+                            .on_hover_text("Remove the accepted baseline for this check.")
+                            .clicked()
+                    {
+                        action.clear_baseline_rule = Some(rule_id.clone());
+                    }
+                    let btn_label = if active.is_some() {
+                        "Replace"
+                    } else {
+                        "Accept"
+                    };
+                    if secondary(ui, btn_label)
+                        .on_hover_text("Save this run's measurements as the baseline for this check.")
+                        .clicked()
+                    {
+                        action.accept_baseline_rule =
+                            Some((r.clone(), rule_id.clone(), note_input.clone()));
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            for m in items {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(&m.name).color(MUTED).size(14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (text, color) = if let Some(cmp) = &m.baseline {
+                            let c = if cmp.ok { GREEN } else { RED };
+                            (
+                                baseline::format_with_baseline(
+                                    m.value,
+                                    m.unit.as_deref(),
+                                    cmp,
+                                ),
+                                c,
+                            )
+                        } else if let Some((bl_val, bl_entry)) = store.value(rule_id, &m.name) {
+                            let cmp = baseline::BaselineComparison {
+                                baseline_value: bl_val,
+                                delta: m.value - bl_val,
+                                pct_delta: baseline::compute_pct_delta(m.value, bl_val),
+                                accepted_unix: bl_entry.accepted_unix,
+                                note: bl_entry.note.clone(),
+                                ok: true,
+                            };
+                            (
+                                baseline::format_with_baseline(
+                                    m.value,
+                                    m.unit.as_deref(),
+                                    &cmp,
+                                ),
+                                MUTED,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "{} (no baseline yet)",
+                                    baseline::format_value(m.value, m.unit.as_deref())
+                                ),
+                                TEXT,
+                            )
+                        };
+                        ui.label(RichText::new(text).color(color).size(14.0).strong());
+                    });
+                });
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(note_input)
+                    .hint_text("Optional note (e.g. new elevator belts)")
+                    .font(FontId::proportional(14.0))
+                    .desired_width(260.0),
+            );
+            let btn_text = if missing_any {
+                "Accept as baseline"
+            } else {
+                "Replace baseline"
+            };
+            let clicked = if missing_any && !r.is_red() {
+                ui.add(
+                    egui::Button::new(
+                        RichText::new(btn_text)
+                            .color(Color32::BLACK)
+                            .size(14.0)
+                            .strong(),
+                    )
+                    .fill(ICE)
+                    .corner_radius(8)
+                    .min_size(Vec2::new(0.0, 36.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            } else {
+                secondary(ui, btn_text)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            };
+            if clicked {
+                action.accept_baseline_all = Some((r.clone(), note_input.clone()));
+            }
+        });
+        if let Some((when, msg)) = feedback.filter(|(t, _)| t.elapsed() < Duration::from_secs(6)) {
+            let _ = when;
+            ui.add_space(6.0);
+            ui.label(RichText::new(msg).color(GREEN).size(13.0));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+    });
+
+    groups.into_iter().map(|(id, _, _)| id).collect()
+}
+
+/// View and clear saved baselines not already shown in the active Prematch Report's card.
+/// Collapsed by default when viewing a non-baseline test (such as Feedforward) so it stays
+/// completely out of the way.
+fn saved_baselines_card(
+    ui: &mut Ui,
+    store: &BaselineStore,
+    exclude_rule_ids: &[String],
+    collapsed_default: bool,
+    action: &mut BodyAction,
+) {
+    let entries: Vec<&baseline::RuleBaseline> = store
+        .rules
+        .values()
+        .filter(|b| !exclude_rule_ids.iter().any(|id| id == &b.rule_id))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    ui.add_space(18.0);
+    let header_label = format!("Saved baselines ({})", entries.len());
+    egui::CollapsingHeader::new(RichText::new(header_label).color(MUTED).size(15.0).strong())
+        .id_salt("saved-baselines-panel")
+        .default_open(!collapsed_default)
+        .show(ui, |ui| {
+            ui.add_space(6.0);
+            card(BG, LINE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (i, b) in entries.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                    }
+                    let title = b.title.as_deref().unwrap_or(&b.rule_id);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(title).color(TEXT).size(14.5).strong());
+                            let mut meta = format!(
+                                "Accepted {} ({})",
+                                baseline::short_date(b.accepted_unix),
+                                ago(b.accepted_unix)
+                            );
+                            if let Some(mode) = &b.utility_mode {
+                                meta.push_str(&format!(" · {mode}"));
+                            }
+                            if let Some(note) = &b.note {
+                                meta.push_str(&format!(" · {note}"));
+                            }
+                            ui.label(RichText::new(meta).color(MUTED).size(12.5));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary(ui, "Clear").clicked() {
+                                action.clear_baseline_rule = Some(b.rule_id.clone());
+                            }
+                        });
+                    });
+                    let summary = b
+                        .values
+                        .iter()
+                        .map(|(k, v)| format!("{k}: {}", baseline::format_value(*v, None)))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    if !summary.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(summary).color(DIM).size(12.5));
+                    }
+                }
+            });
+        });
 }
 
 /// A Game Piece Utility Mode is waiting: the crew loads what the robot asked for, then says so.
@@ -3782,5 +4159,81 @@ mod tests {
             measurements: vec![],
         };
         assert_eq!(match_name(&rep), "SelfTestFriction");
+    }
+
+    #[test]
+    fn prematch_baselines_card_hides_on_feedforward_and_renders_for_baseline_rules() {
+        let ff_rep = SavedReport {
+            kind: "prematch".into(),
+            verdict: "green".into(),
+            event: None,
+            match_number: None,
+            utility_mode: Some("SelfTestFeedforward".into()),
+            failures: vec![],
+            silenced: vec![],
+            eval_ms: None,
+            wiring: None,
+            clock: None,
+            measurements: vec![SavedMeasurement {
+                rule_id: "ff_elevator_rms_v".into(),
+                name: "RmsVoltageErrorV".into(),
+                value: 0.24,
+                unit: Some("V".into()),
+                rule_title: Some("Elevator FF RMS".into()),
+                baseline_eligible: false,
+                baseline: None,
+            }],
+        };
+        let friction_rep = SavedReport {
+            kind: "prematch".into(),
+            verdict: "red".into(),
+            event: None,
+            match_number: None,
+            utility_mode: Some("SelfTestFriction".into()),
+            failures: vec![],
+            silenced: vec![],
+            eval_ms: None,
+            wiring: None,
+            clock: None,
+            measurements: vec![SavedMeasurement {
+                rule_id: "friction_elevator_ks".into(),
+                name: "StaticVolts".into(),
+                value: 0.42,
+                unit: Some("V".into()),
+                rule_title: Some("Elevator Static Voltage".into()),
+                baseline_eligible: true,
+                baseline: Some(baseline::BaselineComparison {
+                    baseline_value: 0.304,
+                    delta: 0.116,
+                    pct_delta: Some(38.15),
+                    accepted_unix: 1_768_752_000,
+                    note: Some("new elevator belts".into()),
+                    ok: false,
+                }),
+            }],
+        };
+
+        let ctx = egui::Context::default();
+        let store = BaselineStore::default();
+        let mut note = String::new();
+        let mut ff_shown = Vec::new();
+        let mut fr_shown = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut action = BodyAction::default();
+                ff_shown =
+                    prematch_baselines_card(ui, &ff_rep, &store, &mut note, None, &mut action);
+                fr_shown = prematch_baselines_card(
+                    ui,
+                    &friction_rep,
+                    &store,
+                    &mut note,
+                    None,
+                    &mut action,
+                );
+            });
+        });
+        assert!(ff_shown.is_empty());
+        assert_eq!(fr_shown, vec!["friction_elevator_ks".to_string()]);
     }
 }

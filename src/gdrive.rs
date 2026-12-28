@@ -661,13 +661,55 @@ pub fn sync_library(
     }
     save_synced_index(&idx);
 
+    let mut uploaded = 0usize;
+    let baselines_path = library.join(crate::baseline::BASELINES_FILE);
+    if baselines_path.is_file() {
+        if let Ok(meta) = baselines_path.metadata() {
+            let size = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if size > 0 {
+                let remote_root = list_child_files(&token, &root_id)?;
+                let remote = remote_root.get(crate::baseline::BASELINES_FILE);
+                let mtime_key = format!("{}#mtime", crate::baseline::BASELINES_FILE);
+                let needs = remote.is_none_or(|(_, rs)| *rs != size)
+                    || idx.files.get(&mtime_key).copied() != Some(mtime);
+                if needs {
+                    if remote.is_some() {
+                        println!("    gdrive replace {}", crate::baseline::BASELINES_FILE);
+                    } else {
+                        println!("    gdrive {}", crate::baseline::BASELINES_FILE);
+                    }
+                    if !dry_run {
+                        let _ = upload_resumable(
+                            &token,
+                            &root_id,
+                            crate::baseline::BASELINES_FILE,
+                            &baselines_path,
+                            size,
+                            remote.map(|(id, _)| id.as_str()),
+                        )?;
+                        idx.files
+                            .insert(crate::baseline::BASELINES_FILE.to_string(), size);
+                        idx.files.insert(mtime_key, mtime);
+                        save_synced_index(&idx);
+                    }
+                    uploaded += 1;
+                }
+            }
+        }
+    }
+
     if uploads.is_empty() {
-        return Ok((0, days_status));
+        return Ok((uploaded, days_status));
     }
 
     on_backing_up(days_status.clone());
 
-    let mut uploaded = 0usize;
     for item in uploads {
         let token = ensure_access_token(&mut auth)?;
         let day_folder_id = match remote_days.get(&item.day) {

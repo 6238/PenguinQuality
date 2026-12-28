@@ -2407,7 +2407,9 @@ fn mirror_walk(
             Some(parent) if !parent.as_os_str().is_empty() => to.join(parent),
             _ => to.to_path_buf(),
         };
-        if !cloud_needs_copy(&dest_dir, &name, size, dirty(&name)) {
+        let baselines_updated = name == crate::baseline::BASELINES_FILE
+            && src_newer_or_diff_size(&path, &dest_dir.join(&name));
+        if !baselines_updated && !cloud_needs_copy(&dest_dir, &name, size, dirty(&name)) {
             continue;
         }
         let dest = dest_dir.join(&name);
@@ -2459,9 +2461,26 @@ fn copy_whole(src: &Path, dest: &Path) -> std::io::Result<()> {
     result
 }
 
+fn src_newer_or_diff_size(src: &Path, dest: &Path) -> bool {
+    let Ok(sm) = src.metadata() else {
+        return false;
+    };
+    let Ok(dm) = dest.metadata() else {
+        return true;
+    };
+    if sm.len() != dm.len() {
+        return true;
+    }
+    match (sm.modified(), dm.modified()) {
+        (Ok(st), Ok(dt)) => st > dt,
+        _ => false,
+    }
+}
+
 fn should_mirror(name: &str) -> bool {
     classify_name(name, false).is_some()
         || name == crate::timeline::TIMELINE_FILE
+        || name == crate::baseline::BASELINES_FILE
         || ((name.starts_with("prematch")
             || name.starts_with("postmatch")
             || name.starts_with("checklist-"))
@@ -4565,5 +4584,43 @@ rules:
             "Prematch check took {} ms (expected < 200 ms)",
             elapsed.as_millis()
         );
+    }
+
+    #[test]
+    fn baselines_json_is_mirrored_to_cloud_and_updated_on_change() {
+        assert!(should_mirror(crate::baseline::BASELINES_FILE));
+        let root = std::env::temp_dir().join(format!(
+            "pq-sync-baselines-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lib = root.join("lib");
+        let cloud = root.join("cloud");
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&cloud).unwrap();
+
+        let src = lib.join(crate::baseline::BASELINES_FILE);
+        fs::write(&src, r#"{"version":1,"rules":{"a":{"rule_id":"a","accepted_unix":1,"values":{"x":1.0}}}}"#).unwrap();
+
+        let n1 = mirror_store(&lib, &cloud, false, &|_| false, &|_| false).unwrap();
+        assert_eq!(n1, 1);
+        assert!(cloud.join(crate::baseline::BASELINES_FILE).is_file());
+
+        // Unchanged file is skipped.
+        let n2 = mirror_store(&lib, &cloud, false, &|_| false, &|_| false).unwrap();
+        assert_eq!(n2, 0);
+
+        // Updated file (even shorter!) is mirrored again.
+        fs::write(&src, r#"{"version":1,"rules":{}}"#).unwrap();
+        let n3 = mirror_store(&lib, &cloud, false, &|_| false, &|_| false).unwrap();
+        assert_eq!(n3, 1);
+        assert_eq!(
+            fs::read_to_string(cloud.join(crate::baseline::BASELINES_FILE)).unwrap(),
+            r#"{"version":1,"rules":{}}"#
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
