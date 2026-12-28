@@ -213,6 +213,7 @@ mod tests {
                     wiring: false,
                     when: Vec::new(),
                     lanes: Vec::new(),
+                    fields: Vec::new(),
                 })
                 .collect(),
             silenced: Vec::new(),
@@ -221,6 +222,7 @@ mod tests {
             clock: None,
             measurements: Vec::new(),
             using_builtin_rules: false,
+            log_files: Vec::new(),
         }
     }
 
