@@ -54,9 +54,45 @@ rules:
 
   - id: photon_version
     title: PhotonVision Version
-    check: photon_version
-    when: postmatch
+    check: versions
+    component: photonvision
+    expect:
+      match: photonlib
+      same_across: true
+    on_missing: skip
+    when: all
     note: The coprocessor's PhotonVision and the robot code's PhotonLib (vendordeps/photonlib.json) should be the same version.
+
+  - id: os_image_version
+    title: Robot OS image version
+    check: versions
+    component: os_image
+    expect:
+      year_of: wpilib
+    on_missing: skip
+    when: all
+    note: SystemCore / roboRIO OS image season must match WPILib.
+
+  - id: java_version
+    title: Java runtime version
+    check: versions
+    component: java
+    expect:
+      min_of: java_target
+    on_missing: skip
+    when: all
+    note: Robot Java runtime must be at least as new as the Gradle build target.
+
+  - id: phoenix_firmware
+    title: Phoenix device firmware
+    check: versions
+    component: phoenix_firmware
+    expect:
+      compatible_with: phoenix6
+      same_per_model: true
+    on_missing: skip
+    when: all
+    note: All Phoenix devices of a model (TalonFX, CANcoder, Pigeon2) must share compatible, uniform firmware.
 
   - id: motors
     title: Motors Connected
@@ -121,3 +157,51 @@ rules:
   #   min_level_ms: 1000
   #   when: prematch
   #   on_missing: skip
+
+  # --- Live Watch checks (runs continuously while connected) -----------------
+
+  - id: live_never_answered
+    title: Never answered
+    check: never_answered
+    timeout_s: 5.0
+    when: live
+    note: Devices the robot code addresses that never reply.
+
+  - id: live_device_dropout
+    title: Device dropout
+    check: device_dropout
+    timeout_s: 1.0
+    missing_scans: 2
+    when: live
+    note: Devices that were answering and stopped mid-run.
+
+  - id: live_brownout
+    title: Brownout
+    check: brownout
+    when: live
+    note: Controller voltage brownout or brownout fault count rose.
+
+  - id: live_can_bus_off
+    title: CAN bus off
+    check: can_bus_off
+    when: live
+    note: CAN bus went bus-off or fault count rose.
+
+  - id: live_comms_disable
+    title: Comms disable
+    check: comms_disable
+    grace_ms: 500
+    when: live
+    note: Driver Station comms lost while enabled.
+
+  - id: live_code_crash
+    title: Code crash
+    check: code_crash
+    when: live
+    note: Unhandled exception or robot program quit unexpectedly.
+
+  - id: live_reboot
+    title: Robot program restarted
+    check: reboot
+    when: live
+    note: Robot program started again while connected.

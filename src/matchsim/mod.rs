@@ -377,9 +377,9 @@ impl SimApp {
     }
 
     fn ruleset(&self) -> Option<report::Ruleset> {
-        let deploy = self.cfg.deploy.as_deref()?;
-        let path = report::rules_path_in_deploy(deploy)?;
-        report::load_ruleset(&path).ok()
+        report::load_deploy_or_builtin(self.cfg.deploy.as_deref())
+            .ok()
+            .map(|(rs, _, _)| rs)
     }
 
     fn apply_deploy(&mut self) {

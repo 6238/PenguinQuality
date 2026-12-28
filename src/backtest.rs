@@ -232,10 +232,8 @@ fn load_candidate_and_names(cfg: &BacktestConfig) -> Result<(Ruleset, Names)> {
     } else if let Some((rs, names)) = base_deploy {
         (rs, names)
     } else {
-        return Err(
-            "no candidate Rule or Deploy Directory — pass --rule-yaml, --rule-file, or --deploy"
-                .into(),
-        );
+        let (rs, names, _) = report::load_deploy_or_builtin(deploy.as_deref())?;
+        (rs, names)
     };
 
     if let Some(id) = &cfg.rule_id {
