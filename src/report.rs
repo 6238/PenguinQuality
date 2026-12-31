@@ -2450,8 +2450,9 @@ fn evaluate_log_filtered(
         .into_iter()
         .map(|p| (p.start_us, p.end_us))
         .collect();
+    let has_enabled = has_enabled_series(&log, ruleset);
     let display_windows = match range {
-        Some(r) if !enabled.is_empty() => intersect_intervals(&enabled, r),
+        Some(r) if has_enabled => intersect_intervals(&enabled, r),
         Some(r) => r.to_vec(),
         None => enabled.clone(),
     };
@@ -2477,11 +2478,18 @@ fn evaluate_log_filtered(
     );
 
     let clock = LogClock::of(path, tl_ctx.map(|c| c.timeline));
-    let auto_windows = log
-        .series
-        .get(AUTONOMOUS_FIELD)
-        .map(|s| intersect_intervals(&true_intervals(s), &display_windows))
-        .unwrap_or_default();
+    let auto_windows = if display_windows.is_empty() {
+        Vec::new()
+    } else {
+        let play_span = [(
+            display_windows.iter().map(|w| w.0).min().unwrap(),
+            display_windows.iter().map(|w| w.1).max().unwrap(),
+        )];
+        log.series
+            .get(AUTONOMOUS_FIELD)
+            .map(|s| intersect_intervals(&true_intervals(s), &play_span))
+            .unwrap_or_default()
+    };
 
     let mut cache = EvalCache::default();
     if needs_versions {
@@ -2591,7 +2599,13 @@ fn failure_spans(
             .collect();
         return vec![(String::new(), spans)];
     }
-    let (mut windows, _) = rule_windows(rule, ruleset, enabled, range, utility_windows);
+    let has_enabled = has_enabled_series(log, ruleset);
+    let (mut windows, _) =
+        rule_windows(rule, ruleset, enabled, has_enabled, range, utility_windows);
+    if has_enabled && rule.effective_window(ruleset) == SampleWindow::Enabled && windows.is_empty()
+    {
+        return Vec::new();
+    }
     if windows.is_empty() {
         windows = range.map(|r| r.to_vec()).unwrap_or_default();
     }
@@ -4494,12 +4508,18 @@ fn merge_eval(mut a: Report, b: Report) -> Report {
     }
     let a_first_unix = a.enabled_unix.iter().map(|w| w.0).reduce(f64::min);
     let b_first_unix = b.enabled_unix.iter().map(|w| w.0).reduce(f64::min);
-    if match (a_first_unix, b_first_unix) {
+    let b_is_primary = match (a_first_unix, b_first_unix) {
         (None, Some(_)) => true,
         (Some(au), Some(bu)) => bu < au,
         _ => false,
-    } {
+    };
+    if b_is_primary {
         a.first_enable_log_s = b.first_enable_log_s;
+        a.log_path = b.log_path.clone();
+        if let Some(idx) = a.log_paths.iter().position(|p| p == &b.log_path) {
+            let primary = a.log_paths.remove(idx);
+            a.log_paths.insert(0, primary);
+        }
     } else if a.first_enable_log_s.is_none() {
         a.first_enable_log_s = b.first_enable_log_s;
     }
@@ -6450,7 +6470,9 @@ fn eval_rule(
         }
         _ => {}
     }
-    let (windows, window_key) = rule_windows(rule, ruleset, enabled, range, utility_windows);
+    let has_enabled = has_enabled_series(log, ruleset);
+    let (windows, window_key) =
+        rule_windows(rule, ruleset, enabled, has_enabled, range, utility_windows);
     let scoped = !windows.is_empty();
     if rule.check == CheckKind::PathResistance {
         return eval_path_resistance(
@@ -6485,6 +6507,14 @@ fn eval_rule(
         );
         r.photonlib = Some(photonlib_version(ruleset.dir.as_deref(), sha.as_deref()));
         return r;
+    }
+    if has_enabled && rule.effective_window(ruleset) == SampleWindow::Enabled && windows.is_empty()
+    {
+        return finish_rule(
+            rule,
+            Verdict::Skip,
+            "robot was not enabled in this window".into(),
+        );
     }
     let fields = rule.field_names();
     if fields.is_empty() {
@@ -7290,10 +7320,18 @@ fn last_text(log: &LogData, field: Option<&str>) -> Option<String> {
     log.series.get(field)?.last_text()
 }
 
+fn has_enabled_series(log: &LogData, ruleset: &Ruleset) -> bool {
+    ruleset
+        .enabled_field
+        .as_ref()
+        .is_some_and(|f| log.series.contains_key(f))
+}
+
 fn rule_windows(
     rule: &Rule,
     ruleset: &Ruleset,
     enabled: &[(u64, u64)],
+    has_enabled: bool,
     range: Option<&[(u64, u64)]>,
     utility_windows: &[(u64, u64)],
 ) -> (Vec<(u64, u64)>, WindowKey) {
@@ -7301,8 +7339,8 @@ fn rule_windows(
         SampleWindow::Enabled => {
             let w = match range {
                 None => enabled.to_vec(),
-                Some(r) if enabled.is_empty() => r.to_vec(),
-                Some(r) => intersect_intervals(enabled, r),
+                Some(r) if has_enabled => intersect_intervals(enabled, r),
+                Some(r) => r.to_vec(),
             };
             (w, WindowKey::Enabled)
         }
@@ -10314,6 +10352,178 @@ buses:
             .collect();
         assert!(ids.contains(&"wiring"), "failures={:?}", saved.failures);
         assert!(ids.contains(&"can_ids"), "failures={:?}", saved.failures);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Regression for CANCMP Q17: a pre-Auto reboot leaves an earlier FMS-attached log where
+    /// `/DriverStation/Enabled` stayed false the entire time. That disabled piece must not drag
+    /// match clock 0:00 back before Auto or fabricate a fake `auto_s`, and `comms_disable` must
+    /// still fire with accurate match-relative timing even when `Enabled` drops before the counter
+    /// increments.
+    #[test]
+    fn pre_auto_disabled_piece_does_not_skew_match_clock_or_hide_comms_disable() {
+        let root = std::env::temp_dir().join(format!(
+            "pq-q17-clock-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let day = root.join("2026-04-10");
+        fs::create_dir_all(&day).unwrap();
+
+        let write_log = |name: &str,
+                         epoch_s: i64,
+                         recs: Vec<(&str, &str, u64, Vec<u8>)>| {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"WPILOG");
+            b.extend_from_slice(&0x0100u16.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            let mut ids: std::collections::HashMap<&str, u32> = Default::default();
+            let mut next_id = 1u32;
+            let push_rec = |buf: &mut Vec<u8>, id: u32, ts: u64, data: &[u8]| {
+                buf.push(0x03 | (0x03 << 2) | (0x07 << 4));
+                buf.extend_from_slice(&id.to_le_bytes());
+                buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&ts.to_le_bytes());
+                buf.extend_from_slice(data);
+            };
+            let ensure = |buf: &mut Vec<u8>,
+                          ids: &mut std::collections::HashMap<&'static str, u32>,
+                          next_id: &mut u32,
+                          field: &'static str,
+                          typ: &str|
+             -> u32 {
+                if let Some(&id) = ids.get(field) {
+                    return id;
+                }
+                let id = *next_id;
+                *next_id += 1;
+                let mut payload = vec![0u8];
+                payload.extend_from_slice(&id.to_le_bytes());
+                payload.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                payload.extend_from_slice(field.as_bytes());
+                payload.extend_from_slice(&(typ.len() as u32).to_le_bytes());
+                payload.extend_from_slice(typ.as_bytes());
+                payload.extend_from_slice(&0u32.to_le_bytes());
+                push_rec(buf, 0, 0, &payload);
+                ids.insert(field, id);
+                id
+            };
+            let valid_id = ensure(&mut b, &mut ids, &mut next_id, "/SystemStats/SystemTimeValid", "boolean");
+            let epoch_id = ensure(&mut b, &mut ids, &mut next_id, "/SystemStats/EpochTimeMicros", "int64");
+            push_rec(&mut b, valid_id, 1_000_000, &[1]);
+            // Startup sample (skipped by wpilog_times), then real anchor at 2s.
+            push_rec(&mut b, epoch_id, 1_000_000, &((epoch_s + 1) * 1_000_000).to_le_bytes());
+            push_rec(&mut b, epoch_id, 2_000_000, &((epoch_s + 2) * 1_000_000).to_le_bytes());
+            for (field, typ, ts, payload) in recs {
+                let id = if let Some(&id) = ids.get(field) {
+                    id
+                } else {
+                    let id = next_id;
+                    next_id += 1;
+                    let mut ctrl = vec![0u8];
+                    ctrl.extend_from_slice(&id.to_le_bytes());
+                    ctrl.extend_from_slice(&(field.len() as u32).to_le_bytes());
+                    ctrl.extend_from_slice(field.as_bytes());
+                    ctrl.extend_from_slice(&(typ.len() as u32).to_le_bytes());
+                    ctrl.extend_from_slice(typ.as_bytes());
+                    ctrl.extend_from_slice(&0u32.to_le_bytes());
+                    push_rec(&mut b, 0, 0, &ctrl);
+                    ids.insert(Box::leak(field.to_string().into_boxed_str()), id);
+                    id
+                };
+                push_rec(&mut b, id, ts, &payload);
+            }
+            fs::write(day.join(name), b).unwrap();
+        };
+
+        // Piece 1: FMS attached for Q17, Autonomous=true while DISABLED, then reboots before Auto.
+        let t0 = 1_775_858_216i64;
+        write_log(
+            "akit_26-04-10_21-58-05_cancmp_q17.wpilog",
+            t0,
+            vec![
+                ("/DriverStation/EventName", "string", 66_000_000, b"CANCMP".to_vec()),
+                ("/DriverStation/MatchNumber", "int64", 66_000_000, 17i64.to_le_bytes().to_vec()),
+                ("/DriverStation/FMSAttached", "boolean", 65_000_000, vec![1]),
+                ("/DriverStation/Autonomous", "boolean", 65_000_000, vec![1]),
+                ("/DriverStation/Enabled", "boolean", 65_000_000, vec![0]),
+                ("/SystemStats/CommsDisableCount", "int64", 65_000_000, 0i64.to_le_bytes().to_vec()),
+                ("/DriverStation/FMSAttached", "boolean", 81_000_000, vec![0]),
+                ("/DriverStation/Autonomous", "boolean", 81_000_000, vec![0]),
+                ("/DriverStation/FMSAttached", "boolean", 91_000_000, vec![1]),
+                ("/DriverStation/Autonomous", "boolean", 91_000_000, vec![1]),
+                ("/DriverStation/Enabled", "boolean", 206_000_000, vec![0]),
+            ],
+        );
+
+        // Piece 2: reboots 6s later; Auto enables at 126s (drops at 132s), Teleop 151s..291s,
+        // and CommsDisableCount rises 0 -> 1 at 178s (52s after Auto start).
+        let t1 = t0 + 210;
+        write_log(
+            "akit_26-04-10_22-00-43_cancmp_q17.wpilog",
+            t1,
+            vec![
+                ("/DriverStation/EventName", "string", 2_000_000, b"CANCMP".to_vec()),
+                ("/DriverStation/MatchNumber", "int64", 2_000_000, 17i64.to_le_bytes().to_vec()),
+                ("/DriverStation/FMSAttached", "boolean", 2_000_000, vec![1]),
+                ("/DriverStation/Autonomous", "boolean", 2_000_000, vec![1]),
+                ("/DriverStation/Enabled", "boolean", 2_000_000, vec![0]),
+                ("/SystemStats/CommsDisableCount", "int64", 2_000_000, 0i64.to_le_bytes().to_vec()),
+                ("/DriverStation/Enabled", "boolean", 126_000_000, vec![1]),
+                ("/DriverStation/Enabled", "boolean", 132_000_000, vec![0]),
+                ("/DriverStation/Autonomous", "boolean", 151_000_000, vec![0]),
+                ("/DriverStation/Enabled", "boolean", 151_000_000, vec![1]),
+                ("/SystemStats/CommsDisableCount", "int64", 178_000_000, 1i64.to_le_bytes().to_vec()),
+                ("/DriverStation/Enabled", "boolean", 291_000_000, vec![0]),
+                ("/DriverStation/FMSAttached", "boolean", 297_000_000, vec![0]),
+            ],
+        );
+
+        let empty_deploy = root.join("empty-deploy");
+        fs::create_dir_all(&empty_deploy).unwrap();
+        let saved = maybe_write_day_reports_or_builtin(&day, Some(&empty_deploy))
+            .unwrap()
+            .expect("Q17 report written");
+        assert_eq!(saved.verdict, "red");
+        let clock = saved.clock.expect("match clock present");
+        assert!(
+            (clock.length_s - 165.0).abs() < 2.0,
+            "expected ~165s real match clock, got {:.1}s",
+            clock.length_s
+        );
+        assert!(
+            clock.auto_s.is_some_and(|a| (a - 25.0).abs() < 2.0),
+            "expected ~25s auto-to-teleop boundary, got {:?}",
+            clock.auto_s
+        );
+        assert!(
+            clock.start_log_s.is_some_and(|s| (s - 126.0).abs() < 1.0),
+            "expected start_log_s from piece 2 (~126s), got {:?}",
+            clock.start_log_s
+        );
+        assert_eq!(
+            saved.log_files.first().map(String::as_str),
+            Some("akit_26-04-10_22-00-43_cancmp_q17.wpilog"),
+            "primary log_file should be piece 2 where Auto/Teleop ran"
+        );
+        let comms = saved
+            .failures
+            .iter()
+            .find(|f| f.rule_id.as_deref() == Some("comms_disable"))
+            .expect("comms_disable must fail");
+        assert!(
+            comms.when.iter().any(|w| (w[0] - 52.0).abs() < 2.0),
+            "comms_disable should sit at ~52s (not 323s!), got {:?}",
+            comms.when
+        );
+        assert!(
+            !saved
+                .failures
+                .iter()
+                .any(|f| f.rule_id.as_deref() == Some("reboot_during_match")),
+            "pre-Auto reboot 2 min before Auto must still pass"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

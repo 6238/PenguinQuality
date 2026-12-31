@@ -78,6 +78,7 @@ rules:
     check: delta
     op: eq
     value: 0
+    when_enabled: false
     on_missing: skip
     when: postmatch
     note: Driver Station lost communication with the robot while enabled.
