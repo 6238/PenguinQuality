@@ -23,7 +23,7 @@ rules:
     check: reboot
     expr: "play_reboots == 0 && play_max_gap_s <= 5.0"
     when: postmatch
-    note: Robot restarted or dropped off the Timeline during the Match. Check power, battery, and crash logs.
+    note: Robot controller restarted or stopped logging during the Match.
 
   - id: source_gaps
     title: Missing Log Sources
@@ -32,7 +32,7 @@ rules:
     check: source_gap
     expr: "!missing"
     when: postmatch
-    note: A Sync source had a Gap during the Match.
+    note: One or more log sources stopped recording during the Match.
 
   - id: brownout
     title: Brownout
@@ -40,7 +40,7 @@ rules:
     check: never_true
     on_missing: skip
     when: postmatch
-    note: Robot controller browned out during the Match. Check battery health and power wiring.
+    note: Robot controller voltage dropped below the brownout threshold.
 
   - id: brownout_faults
     title: Brownout faults
@@ -50,7 +50,7 @@ rules:
     value: 0
     on_missing: skip
     when: postmatch
-    note: SystemCore brownout fault count rose during the Match. Check battery and power distribution.
+    note: SystemCore recorded one or more brownout faults during the Match.
 
   - id: can_bus_off
     title: CAN bus off
@@ -60,7 +60,7 @@ rules:
     value: 0
     on_missing: skip
     when: postmatch
-    note: CAN bus went bus-off during the Match. Check CAN wiring and termination resistors.
+    note: CAN bus entered a bus-off error state during the Match.
 
   - id: can_bus_down
     title: CAN bus down
@@ -70,7 +70,7 @@ rules:
     value: 0
     on_missing: skip
     when: postmatch
-    note: SystemCore CAN bus down fault count rose during the Match. Check CAN wiring and termination.
+    note: SystemCore recorded a CAN bus down fault during the Match.
 
   - id: comms_disable
     title: Communication Disabled
@@ -80,7 +80,7 @@ rules:
     value: 0
     on_missing: skip
     when: postmatch
-    note: Driver Station comms disabled the robot during the Match.
+    note: Driver Station lost communication with the robot while enabled.
 
   - id: ds_errors
     title: Driver Station Errors
@@ -89,7 +89,7 @@ rules:
     value: 0
     on_missing: skip
     when: postmatch
-    note: Unhandled errors or crashes logged by the Driver Station.
+    note: Driver Station recorded errors or unhandled exceptions during the Match.
 
   - id: path_resistance
     title: Motor power path
@@ -102,7 +102,7 @@ rules:
     window_ms: 200
     on_missing: skip
     when: prematch
-    note: High wiring resistance. Check PDH breakers, Andersons, and crimps.
+    note: Measured motor power-path resistance exceeded the configured limit.
 
   # --- Version & firmware checks (Prematch, Postmatch, and Live Watch) -------
 

@@ -572,7 +572,7 @@ fn robot_card(ui: &mut Ui, app: &mut App) {
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
-            label_w(ui, "Rules");
+            label_w(ui, "Rules (Deploy Directory)");
             let (path, source) = app.active_rules_info();
             let is_override = app.settings.deploy_directory.is_some();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -588,8 +588,11 @@ fn robot_card(ui: &mut Ui, app: &mut App) {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| match source {
                     crate::report::RulesSource::RobotCache => {
-                        let resp =
-                            ui.label(RichText::new("From the robot").color(TEXT).size(14.0));
+                        let resp = ui.label(
+                            RichText::new("From the robot's Deploy Directory")
+                                .color(TEXT)
+                                .size(14.0),
+                        );
                         if let Some(p) = &path {
                             resp.on_hover_text(p.display().to_string());
                         }
@@ -601,12 +604,12 @@ fn robot_card(ui: &mut Ui, app: &mut App) {
                     }
                     crate::report::RulesSource::BuiltinDefault => {
                         ui.label(
-                            RichText::new("Built-in defaults (no rules.yaml found)")
+                            RichText::new("Built-in defaults (no rules.yaml)")
                                 .color(ICE)
                                 .size(14.0),
                         )
                         .on_hover_text(
-                            "Add src/main/deploy/rules.yaml to your robot project to customize rules.",
+                            "Add src/main/deploy/rules.yaml to your robot project's Deploy Directory to customize rules.",
                         );
                     }
                 });

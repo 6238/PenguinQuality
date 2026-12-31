@@ -2584,21 +2584,21 @@ fn footer(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
         let (text, color, hover) = match source {
             report::RulesSource::Override => (
-                "Rules: from a folder you picked",
+                "Rules: from a Deploy Directory you picked",
                 AMBER,
                 path.as_ref().map(|p| p.display().to_string()),
             ),
             report::RulesSource::RobotCache => (
-                "Rules: from the robot",
+                "Rules: from the robot's Deploy Directory",
                 DIM,
                 path.as_ref().map(|p| p.display().to_string()),
             ),
             report::RulesSource::BuiltinDefault => (
-                "Rules: built-in defaults (no rules.yaml)",
+                "Rules: built-in defaults (no rules.yaml in Deploy Directory)",
                 ICE,
                 Some(
-                    "Using Penguin Quality's embedded default rules. Add src/main/deploy/rules.yaml \
-                     to your robot project to customize rules."
+                    "Using Penguin Quality's built-in rules. Add src/main/deploy/rules.yaml \
+                     to your robot project's Deploy Directory to customize."
                         .to_string(),
                 ),
             ),
@@ -2930,18 +2930,10 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                 }
                 ui.label(
                     RichText::new(
-                        "Off by default: Phoenix 26.70 alpha can crash the SystemCore JVM when port 1250 is polled. NT4 and console version/firmware checks still run safely.",
+                        "Off by default: Phoenix 26.70 alpha can crash SystemCore on port 1250.",
                     )
                     .color(DIM)
                     .size(12.0),
-                );
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(
-                        "All Live Watch checks come from rules.yaml (or built-in defaults). In the pit, a disabled restart or code deploy starts a fresh session; Match failures stay latched until the Match ends.",
-                    )
-                    .color(DIM)
-                    .size(12.5),
                 );
             });
         } else {
@@ -3027,7 +3019,7 @@ fn live_watch_view(ui: &mut Ui, app: &mut App) {
                                 Color32::from_rgb(255, 138, 141),
                             );
                         } else if is_silenced && !check.failures.is_empty() {
-                            live_status_chip(ui, "SILENCED", WELL, MUTED);
+                            live_status_chip(ui, "MUTED", WELL, MUTED);
                         } else if passed {
                             live_status_chip(
                                 ui,
@@ -4869,13 +4861,60 @@ fn problem_details(
             });
         }
     });
+    let cleaned_detail = plain_detail(&f.detail);
+    let raw_differs = !f.detail.trim().is_empty() && f.detail.trim() != cleaned_detail.trim();
+    let already_muted = f
+        .rule_id
+        .as_deref()
+        .is_some_and(|id| silences.iter().any(|s| s.rule_id == id));
+
     if let Some(rule_id) = &f.rule_id {
-        ui.add_space(4.0);
-        silence_row(ui, rule_id, &f.title, silences, action);
+        if already_muted {
+            ui.add_space(4.0);
+            silence_row(ui, rule_id, &f.title, silences, action);
+        }
+    }
+    if f.rule_id.is_some() || raw_differs {
+        ui.add_space(2.0);
+        let label = if f.rule_id.is_some() && !already_muted {
+            "Details & mute"
+        } else {
+            "Rule details"
+        };
+        egui::CollapsingHeader::new(RichText::new(label).color(DIM).size(13.0))
+            .id_salt(("problem-meta", salt, i))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if let Some(rule_id) = &f.rule_id {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Rule ID:").color(DIM).size(12.5));
+                        ui.label(
+                            RichText::new(rule_id)
+                                .family(FontFamily::Monospace)
+                                .color(MUTED)
+                                .size(12.5),
+                        );
+                    });
+                }
+                if raw_differs {
+                    ui.label(
+                        RichText::new(f.detail.trim())
+                            .family(FontFamily::Monospace)
+                            .color(DIM)
+                            .size(12.0),
+                    );
+                }
+                if let Some(rule_id) = &f.rule_id {
+                    if !already_muted {
+                        silence_row(ui, rule_id, &f.title, silences, action);
+                    }
+                }
+            });
     }
 }
 
-/// "Silence for [N] Matches", or the Silence already on that Rule.
+/// "Mute for [N] Matches", or the active mute on that Rule.
 fn silence_row(
     ui: &mut Ui,
     rule_id: &str,
@@ -4886,11 +4925,11 @@ fn silence_row(
     if let Some(s) = silences.iter().find(|s| s.rule_id == rule_id) {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("Silenced · {}", matches_left_text(s.remaining())))
+                RichText::new(format!("Muted · {}", matches_left_text(s.remaining())))
                     .color(MUTED)
                     .size(13.0),
             );
-            if ui.link("Unsilence").clicked() {
+            if ui.link("Unmute").clicked() {
                 action.unsilence = Some(rule_id.to_string());
             }
         });
@@ -4899,8 +4938,8 @@ fn silence_row(
     let id = egui::Id::new(("silence-n", rule_id));
     let mut n: u32 = ui.data(|d| d.get_temp(id)).unwrap_or(1);
     ui.horizontal(|ui| {
-        if secondary(ui, "Silence")
-            .on_hover_text("Don't count this problem for the next N Matches.")
+        if secondary(ui, "Mute")
+            .on_hover_text("Ignore this check for the next N Matches.")
             .clicked()
         {
             action.silence = Some((rule_id.to_string(), title.to_string(), n));
@@ -4931,7 +4970,7 @@ fn matches_left_text(n: u32) -> String {
     }
 }
 
-/// Silenced Rules: what each would have done on this Report, plus Silences made since.
+/// Muted Rules: what each would have done on this Report, plus mutes made since.
 /// Expand a row to see the detail. Hidden when there are none.
 fn silences_card(
     ui: &mut Ui,
@@ -4947,7 +4986,7 @@ fn silences_card(
         return;
     }
     ui.label(
-        RichText::new("Silenced · not counted")
+        RichText::new("Muted · not counted")
             .color(MUTED)
             .size(16.0)
             .strong(),
@@ -4963,7 +5002,7 @@ fn silences_card(
             let detail = if f.failed {
                 plain_detail(&f.detail)
             } else {
-                "Passed this Match. Safe to unsilence.".to_string()
+                "Passed this Match. Safe to unmute.".to_string()
             };
             rows.push((
                 f.rule_id.clone(),
@@ -5053,7 +5092,7 @@ fn silences_card(
                         });
                         if silences.iter().any(|s| &s.rule_id == rule_id) {
                             ui.add_space(6.0);
-                            if secondary(ui, "Unsilence").clicked() {
+                            if secondary(ui, "Unmute").clicked() {
                                 action.unsilence = Some(rule_id.clone());
                             }
                         }
