@@ -365,14 +365,18 @@ impl DeployGroup {
 
     /// Read the archived `.patch` text (capped to `MAX_INLINE_DIFF_BYTES` for UI safety).
     pub fn read_patch_preview(&self) -> Option<(String, bool)> {
-        let path = self.patch_path.as_ref()?;
-        let bytes = fs::read(path).ok()?;
-        if bytes.len() <= MAX_INLINE_DIFF_BYTES {
-            Some((String::from_utf8_lossy(&bytes).into_owned(), false))
-        } else {
-            let truncated = String::from_utf8_lossy(&bytes[..MAX_INLINE_DIFF_BYTES]).into_owned();
-            Some((truncated, true))
-        }
+        read_patch_preview(self.patch_path.as_ref()?)
+    }
+}
+
+/// Read up to `MAX_INLINE_DIFF_BYTES` of a `.patch` file for inline UI preview.
+pub fn read_patch_preview(path: &Path) -> Option<(String, bool)> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() <= MAX_INLINE_DIFF_BYTES {
+        Some((String::from_utf8_lossy(&bytes).into_owned(), false))
+    } else {
+        let truncated = String::from_utf8_lossy(&bytes[..MAX_INLINE_DIFF_BYTES]).into_owned();
+        Some((truncated, true))
     }
 }
 
