@@ -3,9 +3,9 @@
 //! Verdicts remain strictly PASS or FAIL only; deploy identity and diffs are informational context.
 
 use super::{
-    ago, badge, card, heavy, match_name, secondary, settings_page, App, View, AMBER, CARD, DIM,
-    EDGE, GREEN, GREEN_BG, GREEN_EDGE, ICE, LINE, MUTED, ORANGE_BG, ORANGE_EDGE, RED, RED_BG,
-    RED_EDGE, SIDE_W, TEXT, WELL,
+    ago, badge, card, heavy, match_name, secondary, settings_page, App, HistorySubView, View,
+    AMBER, CARD, DIM, EDGE, GREEN, GREEN_BG, GREEN_EDGE, ICE, LINE, MUTED, ORANGE_BG, ORANGE_EDGE,
+    RED, RED_BG, RED_EDGE, SIDE_W, TEXT, WELL,
 };
 use crate::deploy::{self, DeployGroup, DeployInfo};
 use crate::report::SessionEntry;
@@ -218,12 +218,13 @@ pub(super) fn deploys_view(ui: &mut Ui, app: &mut App) {
     }
     if let Some(entry) = open_session {
         if entry.prematch.is_some() && entry.postmatch.is_none() {
-            app.prematch_session = Some(entry);
-            app.view = View::Prematch;
+            app.history_prematch_selected = Some(entry);
+            app.view = View::History;
+            app.history_sub = HistorySubView::Prematch;
         } else {
-            app.picked = Some(entry);
-            app.view = View::Postmatch;
-            app.refresh();
+            app.history_match_selected = Some(entry);
+            app.view = View::History;
+            app.history_sub = HistorySubView::Matches;
         }
     }
 }

@@ -88,23 +88,37 @@ pub(crate) fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     }
 }
 
-/// Auto-load a Match on Postmatch only if it ended less than 15 minutes ago.
+/// Auto-load a Match on Robot only if it ended less than 15 minutes ago.
 const RECENT_MATCH_WINDOW_SECS: i64 = 15 * 60;
 /// Auto-show a Prematch Report from the last 60 minutes.
 const RECENT_PREMATCH_WINDOW_SECS: i64 = 60 * 60;
-/// How many Matches the Recent Matches list shows.
-const RECENT_LIST_LEN: usize = 8;
-/// Width of the left column (verdict, Recent Matches).
+/// How many Matches / Prematch runs History loads from the Library.
+const HISTORY_LIST_LEN: usize = 40;
+/// How many recent Matches to preview on the idle Robot screen.
+const RECENT_PREVIEW_LEN: usize = 5;
+/// Width of the left column (verdict, lists).
 const SIDE_W: f32 = 340.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum View {
-    Postmatch,
+pub(super) enum View {
+    Robot,
+    Prematch,
+    History,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RobotSubView {
+    Overview,
+    LiveWatch,
+    Wiring,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistorySubView {
+    Matches,
     Prematch,
     Deploys,
-    Live,
-    Wiring,
-    Settings,
 }
 
 pub fn run() -> eframe::Result {
@@ -280,20 +294,28 @@ struct App {
     settings: Settings,
     library: PathBuf,
     view: View,
+    robot_sub: RobotSubView,
+    pub(super) history_sub: HistorySubView,
+    status_popover_open: bool,
     postmatch_session: Option<SessionEntry>,
     prematch_session: Option<SessionEntry>,
-    /// A Match picked from Recent Matches; shown instead of the auto-loaded one.
-    picked: Option<SessionEntry>,
     recent_list: Vec<SessionEntry>,
-    /// Matches in the opened Day folder, oldest first; replaces Recent Matches while open.
+    recent_prematch_list: Vec<SessionEntry>,
+    /// Matches in the opened Day folder, oldest first; used in History while a Day is open.
     day_list: Vec<SessionEntry>,
+    /// Prematch runs in the opened Day folder, oldest first; used in History while a Day is open.
+    day_prematch_list: Vec<SessionEntry>,
+    /// Selected Match in History -> Matches.
+    pub(super) history_match_selected: Option<SessionEntry>,
+    /// Selected Prematch run in History -> Prematch.
+    pub(super) history_prematch_selected: Option<SessionEntry>,
     /// Deploy groups across the Library (Prematch + Postmatch), newest deploy first.
     deploy_groups: Vec<crate::deploy::DeployGroup>,
     /// Archived deploy snapshots across the Library.
     archived_deploys: Vec<crate::deploy::ArchivedDeploy>,
     /// Deploy groups inside the opened Day folder.
     day_deploy_groups: Vec<crate::deploy::DeployGroup>,
-    /// When true, the Postmatch sidebar filters to sessions since the latest deploy.
+    /// When true, History -> Matches filters to sessions since the latest deploy.
     postmatch_since_deploy: bool,
     /// State for the Deploys tab and diff viewer.
     deploy_tab: deploy_view::DeployTabState,
@@ -374,6 +396,8 @@ struct Recent {
     prematch: Option<SessionEntry>,
     /// The newest Matches, newest first.
     matches: Vec<SessionEntry>,
+    /// The newest Prematch runs, newest first.
+    prematches: Vec<SessionEntry>,
     /// Archived deploy snapshots across the Library.
     archived_deploys: Vec<crate::deploy::ArchivedDeploy>,
     /// All recent sessions (Prematch + Postmatch) grouped by deploy, newest first.
@@ -421,7 +445,13 @@ impl RecentScan {
                     matches: all
                         .iter()
                         .filter(|s| s.postmatch.is_some())
-                        .take(RECENT_LIST_LEN)
+                        .take(HISTORY_LIST_LEN)
+                        .cloned()
+                        .collect(),
+                    prematches: all
+                        .iter()
+                        .filter(|s| s.prematch.is_some())
+                        .take(HISTORY_LIST_LEN)
                         .cloned()
                         .collect(),
                     archived_deploys,
@@ -494,12 +524,18 @@ impl App {
             watch: WatchPanel::new(cc.egui_ctx.clone()),
             settings,
             library,
-            view: View::Postmatch,
+            view: View::Robot,
+            robot_sub: RobotSubView::Overview,
+            history_sub: HistorySubView::Matches,
+            status_popover_open: false,
             postmatch_session: None,
             prematch_session: None,
-            picked: None,
             recent_list: Vec::new(),
+            recent_prematch_list: Vec::new(),
             day_list: Vec::new(),
+            day_prematch_list: Vec::new(),
+            history_match_selected: None,
+            history_prematch_selected: None,
             deploy_groups: Vec::new(),
             archived_deploys: Vec::new(),
             day_deploy_groups: Vec::new(),
@@ -692,6 +728,7 @@ impl App {
     fn load_day(&mut self, day: &Path) {
         self.day_loaded = Some(day.to_path_buf());
         self.day_list.clear();
+        self.day_prematch_list.clear();
         if !report::is_day_folder(day) {
             self.error_banner = Some(format!("{} is not a Day folder.", day.display()));
             self.settings.opened_folder = None;
@@ -706,12 +743,19 @@ impl App {
         let all_day = report::scan_day(day);
         let day_archived = crate::deploy::scan_day_deploys(day);
         self.day_deploy_groups = crate::deploy::group_sessions_by_deploy(&all_day, &day_archived);
-        let mut list: Vec<SessionEntry> = all_day
-            .into_iter()
+        let mut matches: Vec<SessionEntry> = all_day
+            .iter()
             .filter(|e| e.postmatch.is_some())
+            .cloned()
             .collect();
-        list.reverse();
-        self.day_list = list;
+        matches.reverse();
+        self.day_list = matches;
+        let mut prematches: Vec<SessionEntry> = all_day
+            .into_iter()
+            .filter(|e| e.prematch.is_some())
+            .collect();
+        prematches.reverse();
+        self.day_prematch_list = prematches;
     }
 
     fn today_dir(&self) -> PathBuf {
@@ -785,7 +829,7 @@ impl App {
         let active_utility = self.effective_utility_mode(&live);
         let active_prompt = self.effective_game_piece_prompt(&live);
 
-        // A Practice Match Utility Mode started on the robot: Postmatch takes over immediately,
+        // A Practice Match Utility Mode started on the robot: Robot takes over immediately,
         // just like a real FMS Match, and holds auto-updates until its Postmatch Report lands.
         if active_practice.is_some() && active_practice != self.last_seen_practice {
             if let Some(mode) = &active_practice {
@@ -794,8 +838,8 @@ impl App {
                     serde_json::json!({ "mode": mode }),
                 );
             }
-            self.view = View::Postmatch;
-            self.picked = None;
+            self.view = View::Robot;
+            self.robot_sub = RobotSubView::Overview;
             self.practice_started = Some(Instant::now());
             self.pending_practice_match = None;
         }
@@ -811,8 +855,8 @@ impl App {
                     ended_at: Instant::now(),
                     baseline_report_seq: live.report_seq,
                 });
-                self.view = View::Postmatch;
-                self.picked = None;
+                self.view = View::Robot;
+                self.robot_sub = RobotSubView::Overview;
                 crate::background::request_sync_now(Some(&prev));
                 self.sandbox_wake.notify_one();
             }
@@ -854,23 +898,23 @@ impl App {
             self.game_piece_sent = false;
         }
 
-        // A Match started: Postmatch shows it running, then loading, never the previous Match.
+        // A Match started: Robot shows it running, then loading, never the previous Match.
         if live.match_pending && !self.last_match_pending {
-            self.view = View::Postmatch;
-            self.picked = None;
+            self.view = View::Robot;
+            self.robot_sub = RobotSubView::Overview;
         }
         self.last_match_pending = live.match_pending;
 
-        // A brand-new Postmatch from Sync: show it, whatever tab the pit crew was on.
+        // A brand-new Postmatch from Sync: show it on Robot, whatever tab the pit crew was on.
         let live_report = live.last_report.clone();
         let mut live_prematch_arrived = false;
         if let Some((dir, rep)) = &live_report {
             let key = format!("{}|{}|{}", live.report_seq, dir.display(), rep.kind);
             if self.last_live_report_key.as_deref() != Some(key.as_str()) {
                 self.last_live_report_key = Some(key);
-                if rep.kind == "postmatch" && self.settings.opened_folder.is_none() {
-                    self.view = View::Postmatch;
-                    self.picked = None;
+                if rep.kind == "postmatch" {
+                    self.view = View::Robot;
+                    self.robot_sub = RobotSubView::Overview;
                 } else if rep.kind == "prematch" {
                     live_prematch_arrived = true;
                 }
@@ -879,24 +923,18 @@ impl App {
 
         let recent = self.recent.poll(&self.library);
         self.recent_list = recent.matches;
+        self.recent_prematch_list = recent.prematches;
         self.archived_deploys = recent.archived_deploys;
         self.deploy_groups = recent.deploy_groups;
 
-        // Postmatch source: a Match in the opened Day (picked, else its last), a picked Match,
-        // or a Match that ended < 15 min ago.
+        // Keep an opened Day folder loaded for History without blocking Robot's live view.
         if let Some(path) = self.settings.opened_folder.clone() {
             if self.day_loaded.as_ref() != Some(&path) {
                 self.load_day(&path);
             }
-            self.postmatch_session = self
-                .picked
-                .clone()
-                .or_else(|| self.day_list.last().cloned());
-        } else if let Some(p) = &self.picked {
-            self.postmatch_session = Some(p.clone());
-        } else {
-            self.postmatch_session = recent.postmatch;
         }
+        // Robot's active Postmatch source: a Match that ended < 15 min ago (or live from Sync).
+        self.postmatch_session = recent.postmatch;
 
         // Prematch source: newest Prematch Report from Sync or recent Library Prematch.
         if let Some((day_dir, rep)) = &live_report {
@@ -915,7 +953,7 @@ impl App {
                     report_file: None,
                 });
                 self.auto_publish_if_new(day_dir, rep);
-            } else if self.settings.opened_folder.is_none() && self.picked.is_none() {
+            } else {
                 let label = match_name(rep);
                 self.postmatch_session = Some(SessionEntry {
                     path: day_dir.clone(),
@@ -953,10 +991,8 @@ impl App {
                     }),
                 );
                 self.pending_practice_match = None;
-                if self.settings.opened_folder.is_none() {
-                    self.view = View::Postmatch;
-                    self.picked = None;
-                }
+                self.view = View::Robot;
+                self.robot_sub = RobotSubView::Overview;
             } else if timed_out || sync_gave_note {
                 self.pending_practice_match = None;
             }
@@ -1068,9 +1104,10 @@ impl App {
             }
             self.settings.opened_folder = Some(path);
             self.day_loaded = None;
-            self.picked = None;
-            self.view = View::Postmatch;
-            self.postmatch_session = None;
+            self.history_match_selected = None;
+            self.history_prematch_selected = None;
+            self.view = View::History;
+            self.history_sub = HistorySubView::Matches;
             settings::save(&self.settings);
             self.refresh();
         }
@@ -1102,7 +1139,8 @@ impl App {
         if let Some(pinned) = action.wiring {
             self.wiring.pinned = Some(pinned);
             self.wiring.source = wiring_view::Source::Report;
-            self.view = View::Wiring;
+            self.view = View::Robot;
+            self.robot_sub = RobotSubView::Wiring;
         }
         if let Some((rule_id, title, n)) = action.silence {
             if let Err(err) = silence::add(&rule_id, &title, n) {
@@ -1117,16 +1155,17 @@ impl App {
             self.silences = silence::active();
         }
         if let Some(entry) = action.open {
-            // A new Match ending (or starting) clears this and goes back to following live.
             if self.settings.opened_folder.is_some() {
                 self.close_opened_folder();
             }
-            self.picked = Some(entry);
-            self.refresh();
+            self.history_match_selected = Some(entry);
+            self.view = View::History;
+            self.history_sub = HistorySubView::Matches;
         }
         if let Some(entry) = action.open_in_day {
-            self.picked = Some(entry);
-            self.refresh();
+            self.history_match_selected = Some(entry);
+            self.view = View::History;
+            self.history_sub = HistorySubView::Matches;
         }
         if action.pick_folder {
             self.pick_day_folder();
@@ -1268,25 +1307,32 @@ impl App {
         }
         if let Some(key) = action.open_deploy_diff {
             self.deploy_tab.open_deploy_diff(key);
-            self.view = View::Deploys;
+            self.view = View::History;
+            self.history_sub = HistorySubView::Deploys;
         }
         if let Some(flag) = action.toggle_since_deploy {
             self.postmatch_since_deploy = flag;
         }
     }
 
-    /// Name the shown Match in the taskbar / Alt+Tab title while on Postmatch.
+    /// Name the shown Match in the taskbar / Alt+Tab title.
     fn sync_window_title(&mut self, ctx: &egui::Context) {
         let base = if settings::is_sandboxed() {
             "Penguin Quality — Match Simulator sandbox"
         } else {
             "Penguin Quality"
         };
-        let shown = self
-            .postmatch_session
-            .as_ref()
-            .and_then(|s| s.postmatch.as_ref())
-            .filter(|_| self.view == View::Postmatch);
+        let shown = match self.view {
+            View::Robot if self.robot_sub == RobotSubView::Overview => self
+                .postmatch_session
+                .as_ref()
+                .and_then(|s| s.postmatch.as_ref()),
+            View::History if self.history_sub == HistorySubView::Matches => self
+                .history_match_selected
+                .as_ref()
+                .and_then(|s| s.postmatch.as_ref()),
+            _ => None,
+        };
         let title = match shown {
             Some(r) => format!("{} — {base}", match_name(r)),
             None => base.to_string(),
@@ -1358,11 +1404,12 @@ impl App {
 
     fn close_opened_folder(&mut self) {
         self.settings.opened_folder = None;
-        self.picked = None;
         self.day_loaded = None;
         self.day_list.clear();
+        self.day_prematch_list.clear();
         self.day_deploy_groups.clear();
-        self.postmatch_session = None;
+        self.history_match_selected = None;
+        self.history_prematch_selected = None;
         settings::save(&self.settings);
         self.refresh();
     }
@@ -1708,6 +1755,7 @@ impl eframe::App for App {
             return;
         }
 
+        let mut status_pill_rect = None;
         egui::TopBottomPanel::top("top")
             .frame(
                 Frame::NONE
@@ -1720,7 +1768,9 @@ impl eframe::App for App {
                     })
                     .stroke(Stroke::new(1.0_f32, LINE)),
             )
-            .show(ctx, |ui| header(ui, self));
+            .show(ctx, |ui| {
+                status_pill_rect = header(ui, self);
+            });
 
         egui::TopBottomPanel::bottom("bottom")
             .frame(
@@ -1737,24 +1787,129 @@ impl eframe::App for App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.view {
-                        View::Postmatch => postmatch_view(ui, self),
+                        View::Robot => robot_view(ui, self),
                         View::Prematch => prematch_view(ui, self),
-                        View::Deploys => deploy_view::deploys_view(ui, self),
-                        View::Live => live_watch_view(ui, self),
-                        View::Wiring => wiring_view(ui, self),
+                        View::History => history_view(ui, self),
                         View::Settings => settings_page::settings_view(ui, self),
                     });
             });
 
+        if self.status_popover_open {
+            if let Some(pill_rect) = status_pill_rect {
+                show_status_popover(ctx, self, pill_rect);
+            }
+        }
+
         if self.watch.show_toast(ctx) {
-            self.view = View::Live;
+            self.view = View::Robot;
+            self.robot_sub = RobotSubView::LiveWatch;
         }
     }
 }
 
 // --- header and footer ------------------------------------------------------------------------
 
-fn header(ui: &mut Ui, app: &mut App) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrimaryStatus {
+    kind: StatusKind,
+    label: String,
+    text_color: Color32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Dot(Color32),
+    Pulse(Color32),
+    Spin,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn primary_status(
+    live: &LiveStatus,
+    robot_up: bool,
+    active_practice: Option<&str>,
+    practice_loading: bool,
+    active_utility: Option<&str>,
+    analyzing_utility: Option<&str>,
+    watch_fail_count: usize,
+) -> PrimaryStatus {
+    if live.phase == "In Match (FMS)" {
+        return PrimaryStatus {
+            kind: StatusKind::Pulse(ICE),
+            label: "In Match (FMS)".into(),
+            text_color: Color32::from_rgb(255, 246, 184),
+        };
+    }
+    if active_practice.is_some() {
+        return PrimaryStatus {
+            kind: StatusKind::Pulse(ICE),
+            label: "In Practice Match".into(),
+            text_color: Color32::from_rgb(255, 246, 184),
+        };
+    }
+    if let Some(mode) = active_utility {
+        return PrimaryStatus {
+            kind: StatusKind::Pulse(ICE),
+            label: format!("Running {mode}"),
+            text_color: Color32::from_rgb(255, 246, 184),
+        };
+    }
+    if let Some(mode) = analyzing_utility {
+        return PrimaryStatus {
+            kind: StatusKind::Spin,
+            label: format!("Checking {mode}"),
+            text_color: TEXT,
+        };
+    }
+    if practice_loading {
+        return PrimaryStatus {
+            kind: StatusKind::Spin,
+            label: "Checking Practice Match".into(),
+            text_color: TEXT,
+        };
+    }
+    if live.phase.starts_with("Syncing") || live.phase.starts_with("Analyzing") {
+        return PrimaryStatus {
+            kind: StatusKind::Spin,
+            label: "Syncing logs".into(),
+            text_color: TEXT,
+        };
+    }
+    // Only surface backup errors when an enabled backup actually failed.
+    // Unconfigured cloud backup (DriveMissing / Off) stays calm and neutral.
+    if live.cloud.state == sync::CloudState::Failed {
+        return PrimaryStatus {
+            kind: StatusKind::Dot(RED),
+            label: "Backup failed".into(),
+            text_color: Color32::from_rgb(255, 180, 182),
+        };
+    }
+    if robot_up && watch_fail_count > 0 {
+        return PrimaryStatus {
+            kind: StatusKind::Dot(RED),
+            label: if watch_fail_count == 1 {
+                "Live Watch · 1 problem".into()
+            } else {
+                format!("Live Watch · {watch_fail_count} problems")
+            },
+            text_color: Color32::from_rgb(255, 180, 182),
+        };
+    }
+    if robot_up {
+        return PrimaryStatus {
+            kind: StatusKind::Dot(GREEN),
+            label: "Robot connected".into(),
+            text_color: TEXT,
+        };
+    }
+    PrimaryStatus {
+        kind: StatusKind::Dot(DIM),
+        label: "Robot offline".into(),
+        text_color: MUTED,
+    }
+}
+
+fn header(ui: &mut Ui, app: &mut App) -> Option<Rect> {
     let live = app.shown.clone();
     let wiring_bad = app
         .postmatch_session
@@ -1762,6 +1917,7 @@ fn header(ui: &mut Ui, app: &mut App) {
         .and_then(|s| s.latest_report())
         .and_then(|r| r.wiring.as_ref())
         .is_some_and(|d| !d.is_clean());
+    let mut pill_rect = None;
 
     let width = ui.available_width();
     ui.allocate_ui_with_layout(
@@ -1793,10 +1949,10 @@ fn header(ui: &mut Ui, app: &mut App) {
             if settings::is_sandboxed() {
                 badge(ui, "Simulator sandbox", ICE, Color32::from_rgb(42, 35, 0));
             }
-            ui.add_space(18.0);
+            ui.add_space(20.0);
 
-            let watch_bad = !unsilenced_failure_lines(&app.watch.current, &app.silences).is_empty();
-            let watch_live = app.watch.current.connected && !app.watch.current.observed.is_empty();
+            let watch_fails = unsilenced_failure_lines(&app.watch.current, &app.silences);
+            let watch_bad = !watch_fails.is_empty();
             let active_practice = app.effective_practice_match_mode(&live);
             let practice_loading = app.pending_practice_match.is_some()
                 || (live.match_pending && live.phase == "Syncing Practice Match…");
@@ -1808,22 +1964,15 @@ fn header(ui: &mut Ui, app: &mut App) {
             let prematch_busy = active_utility.is_some() || analyzing_utility.is_some();
 
             for (v, label) in [
-                (View::Postmatch, "Postmatch"),
+                (View::Robot, "Robot"),
                 (View::Prematch, "Prematch"),
-                (View::Deploys, "Deploys"),
-                (View::Live, "Live Watch"),
-                (View::Wiring, "Wiring"),
-                (View::Settings, "Settings"),
+                (View::History, "History"),
             ] {
                 let active = app.view == v;
-                let mut text = label.to_string();
-                if v == View::Wiring && app.wiring.is_live() {
-                    text.push_str(" · live");
-                }
                 let resp = ui
                     .add(
                         egui::Button::new(
-                            RichText::new(text)
+                            RichText::new(label)
                                 .size(15.0)
                                 .color(if active { TEXT } else { MUTED })
                                 .strong(),
@@ -1833,11 +1982,9 @@ fn header(ui: &mut Ui, app: &mut App) {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let tab_dot = match v {
-                    View::Postmatch if postmatch_busy => Some(ICE),
+                    View::Robot if postmatch_busy => Some(ICE),
+                    View::Robot if watch_bad || wiring_bad => Some(RED),
                     View::Prematch if prematch_busy => Some(ICE),
-                    View::Wiring if wiring_bad => Some(RED),
-                    View::Live if watch_bad => Some(RED),
-                    View::Live if watch_live => Some(GREEN),
                     _ => None,
                 };
                 if let Some(dot_color) = tab_dot {
@@ -1859,102 +2006,431 @@ fn header(ui: &mut Ui, app: &mut App) {
                     app.view = v;
                     crate::diagnostics::record("tab_view", serde_json::json!({ "tab": label }));
                 }
-                ui.add_space(10.0);
+                ui.add_space(12.0);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !cfg!(target_os = "macos") {
                     ui.scope(window_buttons);
+                    ui.add_space(10.0);
+                } else {
                     ui.add_space(16.0);
-                } else {
-                    ui.add_space(20.0);
                 }
-                // Right to left: LEDs, logs, robot. Short on room: dots only, words on hover.
-                let cloud = app.live().cloud;
-                let (cloud_text, cloud_color) = settings_page::cloud_summary(&cloud);
-                let needed: f32 = [
-                    cloud_text.as_str(),
-                    "Robot not connected",
-                    "Logs up to date",
-                    "Robot LEDs: couldn't send",
-                ]
-                .iter()
-                .map(|t| {
-                    ui.fonts(|f| {
-                        f.layout_no_wrap(t.to_string(), FontId::proportional(14.0), MUTED)
-                            .size()
-                            .x
-                    })
-                })
-                .sum::<f32>()
-                    + 140.0;
-                let compact = ui.available_width() < needed;
-                let status_item = |ui: &mut Ui, s: Status, t: &str| status_item(ui, s, t, compact);
-                let (led_text, led_color) = match live.last_led.as_deref() {
-                    Some("GREEN") => ("Robot LEDs: PASS".to_string(), GREEN),
-                    Some("RED") => ("Robot LEDs: FAIL".to_string(), RED),
-                    Some("offline") => ("Robot LEDs: couldn't send".to_string(), AMBER),
-                    Some(other) => (format!("Robot LEDs: {other}"), MUTED),
-                    None => ("Robot LEDs: waiting".to_string(), DIM),
+
+                // Settings gear icon button.
+                let settings_active = app.view == View::Settings;
+                let update_ready = app.update.lock().ok().and_then(|st| st.ready.clone());
+                let (gear_rect, gear_resp) =
+                    ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::click());
+                if settings_active {
+                    ui.painter()
+                        .rect_filled(gear_rect, 8.0, Color32::from_rgb(35, 40, 49));
+                    let bar = Rect::from_min_max(
+                        Pos2::new(gear_rect.left() + 4.0, row.bottom() - 3.0),
+                        Pos2::new(gear_rect.right() - 4.0, row.bottom()),
+                    );
+                    ui.painter().rect_filled(bar, 0.0, ICE);
+                } else if gear_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(gear_rect, 8.0, Color32::from_rgb(28, 32, 40));
+                }
+                paint_gear_icon(
+                    ui.painter(),
+                    gear_rect.center(),
+                    7.5,
+                    if settings_active || gear_resp.hovered() {
+                        TEXT
+                    } else {
+                        MUTED
+                    },
+                );
+                if update_ready.is_some() {
+                    ui.painter().circle_filled(
+                        Pos2::new(gear_rect.right() - 7.0, gear_rect.top() + 8.0),
+                        3.5,
+                        ICE,
+                    );
+                }
+                let gear_tip = match &update_ready {
+                    Some(v) => format!("Settings · Update {v} ready"),
+                    None => "Settings".to_string(),
                 };
-                status_item(ui, Status::Square(led_color), &led_text);
-                ui.add_space(14.0);
-
-                if cloud.state == sync::CloudState::BackingUp {
-                    status_item(ui, Status::Spin, &cloud_text);
-                } else {
-                    status_item(ui, Status::Dot(cloud_color), &cloud_text);
-                }
-                ui.add_space(14.0);
-
-                let robot_up = live.phase != "Waiting for robot" || app.watch.current.connected;
-                if let Some(mode) = &active_utility {
-                    status_item(ui, Status::Pulse(ICE), &format!("Running {mode}"));
-                } else if let Some(mode) = &analyzing_utility {
-                    status_item(ui, Status::Spin, &format!("Checking {mode}"));
-                } else if practice_loading {
-                    status_item(ui, Status::Spin, "Checking Practice Match");
-                } else if live.phase.starts_with("Syncing") || live.phase.starts_with("Analyzing") {
-                    status_item(ui, Status::Spin, "Syncing logs");
-                } else if robot_up
-                    && live.phase != "In Match (FMS)"
-                    && active_practice.is_none()
-                {
-                    status_item(ui, Status::Dot(GREEN), "Logs up to date");
-                }
-                ui.add_space(14.0);
-
-                if live.phase == "In Match (FMS)" {
-                    status_item(ui, Status::Pulse(ICE), "In a Match (FMS)");
-                } else if active_practice.is_some() {
-                    status_item(ui, Status::Pulse(ICE), "In Practice Match");
-                } else if robot_up {
-                    status_item(ui, Status::Dot(GREEN), "Robot connected");
-                } else {
-                    status_item(ui, Status::Dot(RED), "Robot not connected");
-                }
-
-                let ready = app.update.lock().ok().and_then(|st| st.ready.clone());
-                if let Some(version) = ready {
-                    ui.add_space(14.0);
-                    let hold = app
-                        .update_hold(false)
-                        .map(|h| h.text())
-                        .unwrap_or("Installing now");
-                    let resp = ui
-                        .add(
-                            egui::Label::new(RichText::new("Update ready").color(DIM).size(13.0))
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_text(format!("Penguin Quality {version}. {hold}."))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
+                let gear_resp = gear_resp
+                    .on_hover_text(gear_tip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if gear_resp.clicked() {
+                    app.status_popover_open = false;
+                    if app.view != View::Settings {
                         app.view = View::Settings;
+                        crate::diagnostics::record(
+                            "tab_view",
+                            serde_json::json!({ "tab": "Settings" }),
+                        );
                     }
+                }
+
+                ui.add_space(10.0);
+
+                // Calmer unified status pill (click to open details popover).
+                let robot_up = live.phase != "Waiting for robot" || app.watch.current.connected;
+                let mut live_with_cloud = live.clone();
+                live_with_cloud.cloud = app.live().cloud;
+                let summary = primary_status(
+                    &live_with_cloud,
+                    robot_up,
+                    active_practice.as_deref(),
+                    practice_loading,
+                    active_utility.as_deref(),
+                    analyzing_utility.as_deref(),
+                    watch_fails.len(),
+                );
+                let resp = status_pill_button(ui, &summary, app.status_popover_open);
+                pill_rect = Some(resp.rect);
+                if resp.clicked() {
+                    app.status_popover_open = !app.status_popover_open;
                 }
             });
         },
     );
+    pill_rect
+}
+
+fn status_pill_button(ui: &mut Ui, st: &PrimaryStatus, open: bool) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(st.label.clone(), FontId::proportional(13.5), st.text_color);
+    let size = Vec2::new(galley.size().x + 48.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let bg = if open {
+        Color32::from_rgb(33, 38, 46)
+    } else if resp.hovered() {
+        Color32::from_rgb(27, 31, 38)
+    } else {
+        WELL
+    };
+    let edge = if open { EDGE } else { LINE };
+    p.rect(
+        rect,
+        16.0,
+        bg,
+        Stroke::new(1.0_f32, edge),
+        StrokeKind::Inside,
+    );
+    let dot_center = Pos2::new(rect.left() + 14.0, rect.center().y);
+    match st.kind {
+        StatusKind::Dot(c) => {
+            p.circle_filled(dot_center, 4.0, c);
+        }
+        StatusKind::Pulse(c) => {
+            let t = ui.input(|i| i.time);
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            let a = 0.45 + 0.55 * (0.5 + 0.5 * (t * 4.0).sin());
+            p.circle_filled(dot_center, 4.5, c.gamma_multiply(a as f32));
+        }
+        StatusKind::Spin => {
+            let t = ui.input(|i| i.time) as f32;
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
+            let r = 5.0;
+            let start = t * 5.0;
+            let segs = 10;
+            let pts: Vec<Pos2> = (0..=segs)
+                .map(|k| {
+                    let a = start + (k as f32 / segs as f32) * std::f32::consts::PI * 1.4;
+                    dot_center + Vec2::new(a.cos() * r, a.sin() * r)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, Stroke::new(1.8_f32, ICE)));
+        }
+    }
+    p.galley(
+        Pos2::new(rect.left() + 26.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        st.text_color,
+    );
+    // Small caret indicating expandable popover.
+    let cx = rect.right() - 12.0;
+    let cy = rect.center().y + 1.0;
+    let caret = vec![
+        Pos2::new(cx - 3.5, cy - 2.0),
+        Pos2::new(cx + 3.5, cy - 2.0),
+        Pos2::new(cx, cy + 2.5),
+    ];
+    p.add(egui::Shape::convex_polygon(caret, DIM, Stroke::NONE));
+    resp.on_hover_text("Robot, logs, backup, and LED status")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn show_status_popover(ctx: &egui::Context, app: &mut App, pill_rect: Rect) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.status_popover_open = false;
+        return;
+    }
+    let live = app.shown.clone();
+    let cloud = app.live().cloud;
+    let (cloud_text, cloud_color) = settings_page::cloud_summary(&cloud);
+    let robot_up = live.phase != "Waiting for robot" || app.watch.current.connected;
+    let active_practice = app.effective_practice_match_mode(&live);
+    let active_utility = app.effective_utility_mode(&live);
+    let analyzing_utility = app.effective_analyzing_mode(&live);
+    let practice_loading = app.pending_practice_match.is_some()
+        || (live.match_pending && live.phase == "Syncing Practice Match…");
+    let update_ready = app.update.lock().ok().and_then(|st| st.ready.clone());
+
+    let pop_w = 320.0;
+    let screen = ctx.screen_rect();
+    let x = (pill_rect.right() - pop_w)
+        .min(screen.right() - pop_w - 12.0)
+        .max(12.0);
+    let y = pill_rect.bottom() + 8.0;
+
+    let mut open_settings = false;
+    let mut open_live = false;
+    let area_resp = egui::Area::new("status-popover".into())
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(x, y))
+        .show(ctx, |ui| {
+            Frame::NONE
+                .fill(CARD)
+                .corner_radius(12)
+                .stroke(Stroke::new(1.0_f32, EDGE))
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 32.0);
+                    ui.spacing_mut().item_spacing.y = 10.0;
+
+                    // 1. Robot
+                    let (r_status, r_text) = if live.phase == "In Match (FMS)" {
+                        (Status::Pulse(ICE), "In Match (FMS)".to_string())
+                    } else if active_practice.is_some() {
+                        (Status::Pulse(ICE), "In Practice Match".to_string())
+                    } else if robot_up {
+                        (
+                            Status::Dot(GREEN),
+                            format!("Connected ({})", sync::default_robot_host()),
+                        )
+                    } else {
+                        (
+                            Status::Dot(DIM),
+                            format!("Offline ({})", sync::default_robot_host()),
+                        )
+                    };
+                    popover_status_row(ui, "Robot", r_status, &r_text, None);
+
+                    // 2. Logs / Sync
+                    let (l_status, l_text) = if let Some(mode) = &active_utility {
+                        (Status::Pulse(ICE), format!("Running {mode}"))
+                    } else if let Some(mode) = &analyzing_utility {
+                        (Status::Spin, format!("Checking {mode}"))
+                    } else if practice_loading {
+                        (Status::Spin, "Checking Practice Match".to_string())
+                    } else if live.phase.starts_with("Syncing")
+                        || live.phase.starts_with("Analyzing")
+                    {
+                        (Status::Spin, "Syncing logs…".to_string())
+                    } else if robot_up {
+                        (Status::Dot(GREEN), "Up to date".to_string())
+                    } else {
+                        (Status::Dot(DIM), "Waiting for robot".to_string())
+                    };
+                    popover_status_row(ui, "Logs", l_status, &l_text, None);
+
+                    // 3. Cloud backup (neutral when not configured; red only on real failure)
+                    let c_status = if cloud.state == sync::CloudState::BackingUp {
+                        Status::Spin
+                    } else {
+                        Status::Dot(cloud_color)
+                    };
+                    let c_link = matches!(
+                        cloud.state,
+                        sync::CloudState::DriveMissing | sync::CloudState::Failed
+                    )
+                    .then_some(if cloud.state == sync::CloudState::Failed {
+                        "Fix"
+                    } else {
+                        "Set up"
+                    });
+                    if popover_status_row(ui, "Cloud backup", c_status, &cloud_text, c_link) {
+                        open_settings = true;
+                    }
+
+                    // 4. Robot LEDs
+                    let (led_text, led_color) = match live.last_led.as_deref() {
+                        Some("GREEN") => ("PASS".to_string(), GREEN),
+                        Some("RED") => ("FAIL".to_string(), RED),
+                        Some("offline") => ("Couldn't send".to_string(), AMBER),
+                        Some(other) => (other.to_string(), MUTED),
+                        None => ("Waiting".to_string(), DIM),
+                    };
+                    popover_status_row(ui, "Robot LEDs", Status::Square(led_color), &led_text, None);
+
+                    // Live Watch summary row if failing
+                    let watch_fails = unsilenced_failure_lines(&app.watch.current, &app.silences);
+                    if !watch_fails.is_empty() {
+                        ui.separator();
+                        let label = if watch_fails.len() == 1 {
+                            "1 live problem".to_string()
+                        } else {
+                            format!("{} live problems", watch_fails.len())
+                        };
+                        if popover_status_row(
+                            ui,
+                            "Live Watch",
+                            Status::Dot(RED),
+                            &label,
+                            Some("Open"),
+                        ) {
+                            open_live = true;
+                        }
+                    }
+
+                    // Update row only when staged
+                    if let Some(version) = &update_ready {
+                        ui.separator();
+                        let hold = app
+                            .update_hold(false)
+                            .map(|h| h.text())
+                            .unwrap_or("Installing now");
+                        if popover_status_row(
+                            ui,
+                            "Update",
+                            Status::Dot(ICE),
+                            &format!("{version} · {hold}"),
+                            Some("Settings"),
+                        ) {
+                            open_settings = true;
+                        }
+                    }
+                });
+        });
+
+    if open_settings {
+        app.view = View::Settings;
+        app.status_popover_open = false;
+    } else if open_live {
+        app.view = View::Robot;
+        app.robot_sub = RobotSubView::LiveWatch;
+        app.status_popover_open = false;
+    } else if ctx.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !area_resp.response.rect.contains(pos) && !pill_rect.contains(pos) {
+                app.status_popover_open = false;
+            }
+        }
+    }
+}
+
+fn popover_status_row(
+    ui: &mut Ui,
+    label: &str,
+    status: Status,
+    value: &str,
+    link_label: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(88.0, 18.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(88.0);
+                ui.label(RichText::new(label).color(DIM).size(13.0));
+            },
+        );
+        match status {
+            Status::Spin => {
+                ui.add(egui::Spinner::new().size(12.0).color(ICE));
+            }
+            Status::Dot(c) => {
+                dot(ui, c, 4.0, false);
+            }
+            Status::Pulse(c) => {
+                dot(ui, c, 4.5, true);
+            }
+            Status::Square(c) => {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().rect_filled(r, 2.5, c);
+            }
+        }
+        let val_color = match status {
+            Status::Dot(c) | Status::Square(c) if c == RED => Color32::from_rgb(255, 180, 182),
+            Status::Dot(c) | Status::Square(c) if c == AMBER => AMBER,
+            _ => TEXT,
+        };
+        ui.label(RichText::new(value).color(val_color).size(13.0));
+        if let Some(link) = link_label {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .link(RichText::new(link).color(ICE).size(12.5))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    clicked = true;
+                }
+            });
+        }
+    });
+    clicked
+}
+
+/// Crisp vector gear icon (never depends on OS emoji fonts).
+fn paint_gear_icon(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    let teeth = 8;
+    for k in 0..teeth {
+        let a = (k as f32 / teeth as f32) * std::f32::consts::TAU;
+        let dir = Vec2::new(a.cos(), a.sin());
+        p.line_segment(
+            [c + dir * (r * 0.72), c + dir * (r * 1.18)],
+            Stroke::new(2.2_f32, color),
+        );
+    }
+    p.circle_stroke(c, r * 0.72, Stroke::new(2.0_f32, color));
+    p.circle_stroke(c, r * 0.28, Stroke::new(1.5_f32, color));
+}
+
+fn sub_nav_pill(ui: &mut Ui, label: &str, active: bool, dot_color: Option<Color32>) -> Response {
+    let fg = if active { TEXT } else { MUTED };
+    let bg = if active {
+        Color32::from_rgb(35, 40, 49)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let edge = if active { EDGE } else { LINE };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(13.5), fg);
+    let extra_w = if dot_color.is_some() { 14.0 } else { 0.0 };
+    let size = Vec2::new(galley.size().x + 24.0 + extra_w, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let fill = if active {
+        bg
+    } else if resp.hovered() {
+        Color32::from_rgb(24, 28, 34)
+    } else {
+        bg
+    };
+    p.rect(
+        rect,
+        8.0,
+        fill,
+        Stroke::new(1.0_f32, if active || resp.hovered() { edge } else { Color32::TRANSPARENT }),
+        StrokeKind::Inside,
+    );
+    let text_x = rect.left() + 12.0;
+    p.galley(
+        Pos2::new(text_x, rect.center().y - galley.size().y / 2.0),
+        galley.clone(),
+        fg,
+    );
+    if let Some(c) = dot_color {
+        p.circle_filled(
+            Pos2::new(text_x + galley.size().x + 8.0, rect.center().y),
+            3.5,
+            c,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Minimize, maximize/restore and close, drawn like the Windows ones, right to left.
@@ -2074,34 +2550,6 @@ enum Status {
     Square(Color32),
     Pulse(Color32),
     Spin,
-}
-
-fn status_item(ui: &mut Ui, status: Status, text: &str, compact: bool) {
-    let color = match status {
-        Status::Dot(c) | Status::Square(c) if c == RED => Color32::from_rgb(255, 180, 182),
-        _ => MUTED,
-    };
-    if !compact {
-        ui.label(RichText::new(text).color(color).size(14.0));
-    }
-    let rect = match status {
-        Status::Spin => ui.add(egui::Spinner::new().size(14.0).color(ICE)).rect,
-        Status::Dot(c) => dot(ui, c, 4.0, false),
-        Status::Pulse(c) => dot(ui, c, 5.0, true),
-        Status::Square(c) => {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-            ui.painter().rect_filled(r, 3.0, c);
-            r
-        }
-    };
-    if compact {
-        ui.interact(
-            rect.expand(4.0),
-            ui.id().with(("status", text)),
-            Sense::hover(),
-        )
-        .on_hover_text(text);
-    }
 }
 
 fn dot(ui: &mut Ui, color: Color32, radius: f32, pulse: bool) -> Rect {
@@ -2789,61 +3237,536 @@ fn ascope_banner(ui: &mut Ui, app: &App) {
     }
 }
 
-fn postmatch_view(ui: &mut Ui, app: &mut App) {
+fn robot_view(ui: &mut Ui, app: &mut App) {
+    if let Some(err) = &app.error_banner {
+        ui.label(RichText::new(err).color(AMBER).size(13.0));
+        ui.add_space(8.0);
+    }
+    let live = app.shown.clone();
+    let watch_fails = unsilenced_failure_lines(&app.watch.current, &app.silences);
+    let watch_bad = !watch_fails.is_empty();
+    let watch_live = app.watch.current.connected && !app.watch.current.observed.is_empty();
+    let wiring_bad = app
+        .postmatch_session
+        .as_ref()
+        .and_then(|s| s.latest_report())
+        .and_then(|r| r.wiring.as_ref())
+        .is_some_and(|d| !d.is_clean());
+
+    // Compact in-view sub-navigation: Now | Live Watch | Wiring Map
+    ui.horizontal(|ui| {
+        if sub_nav_pill(ui, "Now", app.robot_sub == RobotSubView::Overview, None).clicked() {
+            app.robot_sub = RobotSubView::Overview;
+        }
+        let watch_dot = if watch_bad {
+            Some(RED)
+        } else if watch_live {
+            Some(GREEN)
+        } else {
+            None
+        };
+        if sub_nav_pill(
+            ui,
+            "Live Watch",
+            app.robot_sub == RobotSubView::LiveWatch,
+            watch_dot,
+        )
+        .clicked()
+        {
+            app.robot_sub = RobotSubView::LiveWatch;
+        }
+        let wiring_label = if app.wiring.is_live() {
+            "Wiring Map · live"
+        } else {
+            "Wiring Map"
+        };
+        let wiring_dot = if wiring_bad { Some(RED) } else { None };
+        if sub_nav_pill(
+            ui,
+            wiring_label,
+            app.robot_sub == RobotSubView::Wiring,
+            wiring_dot,
+        )
+        .clicked()
+        {
+            app.robot_sub = RobotSubView::Wiring;
+        }
+    });
+    ui.add_space(16.0);
+
+    match app.robot_sub {
+        RobotSubView::LiveWatch => {
+            live_watch_view(ui, app);
+            return;
+        }
+        RobotSubView::Wiring => {
+            wiring_view(ui, app);
+            return;
+        }
+        RobotSubView::Overview => {}
+    }
+
+    ascope_banner(ui, app);
+    let active_practice = app.effective_practice_match_mode(&live);
+    let practice_elapsed = app.practice_started.map(|t| t.elapsed());
+    let practice_step = app.watch.current.utility_step.clone();
+    let pending_practice = app.pending_practice_match.as_ref().map(|p| p.mode.clone());
+    let pending =
+        live.match_pending || active_practice.is_some() || pending_practice.is_some();
+
+    // Active Match / Practice Match running or loading
+    if pending {
+        let mut action = BodyAction::default();
+        match_pending_card(
+            ui,
+            &live,
+            active_practice.as_deref(),
+            practice_elapsed,
+            practice_step.as_deref(),
+            pending_practice.as_deref(),
+        );
+        if watch_bad {
+            ui.add_space(14.0);
+            live_alert_strip(ui, &watch_fails, app);
+        }
+        ui.add_space(18.0);
+        silences_card(ui, &app.silences, &[], &mut action);
+        app.handle(ui.ctx(), action);
+        return;
+    }
+
+    // Recent Match (< 15 min) or live Postmatch just finished
+    if let Some(session) = app.postmatch_session.clone() {
+        let mut action = BodyAction::default();
+        let mut jump_live = false;
+        let mut jump_wiring = false;
+        let mut jump_history = false;
+        two_columns(ui, SIDE_W, true, |ui, col| {
+            if col == 0 {
+                verdict_card(
+                    ui,
+                    &session,
+                    session.latest_report(),
+                    app.deploy().is_some(),
+                    false,
+                    &app.archived_deploys,
+                    &mut action,
+                );
+                if watch_bad || wiring_bad || app.watch.current.connected {
+                    ui.add_space(14.0);
+                    card(CARD, if watch_bad || wiring_bad { RED_EDGE } else { LINE })
+                        .inner_margin(Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (c, txt) = if watch_bad {
+                                    (RED, format!("Live Watch · {}", problems_text(watch_fails.len())))
+                                } else if app.watch.current.connected {
+                                    (GREEN, "Live Watch · Connected".to_string())
+                                } else {
+                                    (DIM, "Live Watch · Offline".to_string())
+                                };
+                                dot(ui, c, 4.0, false);
+                                ui.label(RichText::new(txt).color(TEXT).size(13.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .link(RichText::new("Open →").color(ICE).size(13.0))
+                                        .clicked()
+                                    {
+                                        jump_live = true;
+                                    }
+                                });
+                            });
+                            if wiring_bad {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    dot(ui, RED, 4.0, false);
+                                    ui.label(
+                                        RichText::new("Wiring issue detected")
+                                            .color(Color32::from_rgb(255, 180, 182))
+                                            .size(13.5),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .link(RichText::new("Map →").color(ICE).size(13.0))
+                                            .clicked()
+                                        {
+                                            jump_wiring = true;
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                }
+                ui.add_space(12.0);
+                if ui
+                    .link(RichText::new("Browse past Matches in History →").color(MUTED).size(13.5))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    jump_history = true;
+                }
+            } else if let Some(r) = session.latest_report() {
+                report_body(ui, &session, r, &app.silences, "post", &mut action);
+            }
+        });
+        if jump_live {
+            app.robot_sub = RobotSubView::LiveWatch;
+        } else if jump_wiring {
+            app.robot_sub = RobotSubView::Wiring;
+        } else if jump_history {
+            app.view = View::History;
+            app.history_sub = HistorySubView::Matches;
+        }
+        app.handle(ui.ctx(), action);
+        return;
+    }
+
+    // No recent Match, and robot is connected in the pit: adapt directly to live robot health.
+    if app.watch.current.connected {
+        if let Some(note) = &live.postmatch_note {
+            card(ORANGE_BG, ORANGE_EDGE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No Postmatch for the last Match")
+                        .color(AMBER)
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(RichText::new(note).color(TEXT).size(15.0));
+            });
+            ui.add_space(14.0);
+        }
+        live_watch_view(ui, app);
+        return;
+    }
+
+    // Idle & offline: calm summary + quick recent Matches preview linking into History.
+    let mut action = BodyAction::default();
+    let mut open_history = false;
+    two_columns(ui, SIDE_W, true, |ui, col| {
+        if col == 0 {
+            recent_preview_card(ui, app, &mut action, &mut open_history);
+        } else {
+            nothing_loaded(ui, &live);
+            ui.add_space(18.0);
+            silences_card(ui, &app.silences, &[], &mut action);
+        }
+    });
+    if open_history {
+        app.view = View::History;
+        app.history_sub = HistorySubView::Matches;
+    }
+    app.handle(ui.ctx(), action);
+}
+
+fn live_alert_strip(ui: &mut Ui, fails: &[String], app: &mut App) {
+    card(RED_BG, RED_EDGE)
+        .inner_margin(Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                dot(ui, RED, 4.5, false);
+                ui.label(
+                    RichText::new(format!("Live Watch · {}", problems_text(fails.len())))
+                        .color(RED)
+                        .size(14.5)
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary(ui, "Open Live Watch").clicked() {
+                        app.robot_sub = RobotSubView::LiveWatch;
+                    }
+                });
+            });
+            if let Some(first) = fails.first() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(first).color(TEXT).size(13.5));
+            }
+        });
+}
+
+fn recent_preview_card(
+    ui: &mut Ui,
+    app: &App,
+    action: &mut BodyAction,
+    open_history: &mut bool,
+) {
+    card(CARD, LINE)
+        .inner_margin(Margin::symmetric(10, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Recent Matches").color(TEXT).size(15.0).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    if ui
+                        .link(RichText::new("All History →").color(ICE).size(13.0))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *open_history = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if app.recent_list.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("No Matches in the Library yet.")
+                            .color(DIM)
+                            .size(14.0),
+                    );
+                });
+            } else {
+                for entry in app.recent_list.iter().take(RECENT_PREVIEW_LEN) {
+                    if recent_row(ui, entry, false).clicked() {
+                        action.open = Some(entry.clone());
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                if secondary(ui, "Open Day folder…").clicked() {
+                    action.pick_folder = true;
+                }
+            });
+        });
+}
+
+fn history_view(ui: &mut Ui, app: &mut App) {
     if let Some(err) = &app.error_banner {
         ui.label(RichText::new(err).color(AMBER).size(13.0));
         ui.add_space(8.0);
     }
     ascope_banner(ui, app);
-    let live = app.shown.clone();
-    let active_practice = app.effective_practice_match_mode(&live);
-    let practice_elapsed = app.practice_started.map(|t| t.elapsed());
-    let practice_step = app.watch.current.utility_step.clone();
-    let pending_practice = app.pending_practice_match.as_ref().map(|p| p.mode.clone());
-    let pending = (live.match_pending
-        || active_practice.is_some()
-        || pending_practice.is_some())
-        && app.picked.is_none()
-        && app.settings.opened_folder.is_none();
+
+    let day_open = app.settings.opened_folder.clone();
+    let mut pick_folder = false;
+    let mut close_folder = false;
+
+    ui.horizontal(|ui| {
+        if sub_nav_pill(
+            ui,
+            "Matches",
+            app.history_sub == HistorySubView::Matches,
+            None,
+        )
+        .clicked()
+        {
+            app.history_sub = HistorySubView::Matches;
+        }
+        if sub_nav_pill(
+            ui,
+            "Prematch",
+            app.history_sub == HistorySubView::Prematch,
+            None,
+        )
+        .clicked()
+        {
+            app.history_sub = HistorySubView::Prematch;
+        }
+        if sub_nav_pill(
+            ui,
+            "Deploys",
+            app.history_sub == HistorySubView::Deploys,
+            None,
+        )
+        .clicked()
+        {
+            app.history_sub = HistorySubView::Deploys;
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if day_open.is_some() && secondary(ui, "Back to Library").clicked() {
+                close_folder = true;
+            }
+            let open_label = if day_open.is_some() {
+                "Open another Day…"
+            } else {
+                "Open Day folder…"
+            };
+            if secondary(ui, open_label).clicked() {
+                pick_folder = true;
+            }
+            if let Some(day) = &day_open {
+                let name = day
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Day".into());
+                badge(ui, &format!("Day: {name}"), ICE, Color32::from_rgb(42, 35, 0));
+            }
+        });
+    });
+    ui.add_space(16.0);
+
+    if pick_folder {
+        app.pick_day_folder();
+    }
+    if close_folder {
+        app.close_opened_folder();
+    }
+
+    match app.history_sub {
+        HistorySubView::Matches => history_matches_view(ui, app),
+        HistorySubView::Prematch => history_prematch_view(ui, app),
+        HistorySubView::Deploys => deploy_view::deploys_view(ui, app),
+    }
+}
+
+fn history_matches_view(ui: &mut Ui, app: &mut App) {
+    let day_open = app.settings.opened_folder.is_some();
+    let list = if day_open {
+        &app.day_list
+    } else {
+        &app.recent_list
+    };
+    let selected = app
+        .history_match_selected
+        .clone()
+        .filter(|sel| list.iter().any(|e| same_entry(e, sel)))
+        .or_else(|| {
+            if day_open {
+                list.last().cloned()
+            } else {
+                list.first().cloned()
+            }
+        });
     let mut action = BodyAction::default();
     two_columns(ui, SIDE_W, true, |ui, col| {
         if col == 0 {
-            if !pending {
-                if let Some(session) = &app.postmatch_session {
-                    verdict_card(
-                        ui,
-                        session,
-                        session.latest_report(),
-                        app.deploy().is_some(),
-                        false,
-                        &app.archived_deploys,
-                        &mut action,
-                    );
-                    ui.add_space(16.0);
-                }
-            }
-            recent_matches(ui, app, &mut action);
-        } else if pending {
-            match_pending_card(
+            recent_matches(ui, app, selected.as_ref(), &mut action);
+        } else if let Some(session) = &selected {
+            verdict_card(
                 ui,
-                &live,
-                active_practice.as_deref(),
-                practice_elapsed,
-                practice_step.as_deref(),
-                pending_practice.as_deref(),
+                session,
+                session.latest_report(),
+                app.deploy().is_some(),
+                false,
+                &app.archived_deploys,
+                &mut action,
             );
-        } else if let Some(session) = &app.postmatch_session {
-            match session.latest_report() {
-                Some(r) => report_body(ui, session, r, &app.silences, "post", &mut action),
-                None => {}
+            ui.add_space(18.0);
+            if let Some(r) = session.latest_report() {
+                report_body(ui, session, r, &app.silences, "hist-post", &mut action);
             }
         } else {
-            nothing_loaded(ui, &live);
+            card(CARD, LINE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No Matches recorded yet")
+                        .color(TEXT)
+                        .size(22.0)
+                        .strong(),
+                );
+            });
         }
     });
-    if app.postmatch_session.is_none() || pending {
-        ui.add_space(18.0);
-        silences_card(ui, &app.silences, &[], &mut action);
+    app.handle(ui.ctx(), action);
+}
+
+fn history_prematch_view(ui: &mut Ui, app: &mut App) {
+    let day_open = app.settings.opened_folder.clone();
+    let list = if day_open.is_some() {
+        app.day_prematch_list.clone()
+    } else {
+        app.recent_prematch_list.clone()
+    };
+    let has_deploy = app.deploy().is_some();
+    let selected = app
+        .history_prematch_selected
+        .clone()
+        .filter(|sel| list.iter().any(|e| same_entry(e, sel)))
+        .or_else(|| {
+            if day_open.is_some() {
+                list.last().cloned()
+            } else {
+                list.first().cloned()
+            }
+        });
+    let mut picked_prematch: Option<SessionEntry> = None;
+    let mut action = BodyAction::default();
+    two_columns(ui, SIDE_W, true, |ui, col| {
+        if col == 0 {
+            let title = match &day_open {
+                Some(d) => d
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Day".into()),
+                None => "Recent Prematch".to_string(),
+            };
+            card(CARD, LINE)
+                .inner_margin(Margin::symmetric(10, 14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(title).color(TEXT).size(15.0).strong());
+                    });
+                    ui.add_space(6.0);
+                    if list.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            let empty = if day_open.is_some() {
+                                "No Prematch runs in this Day."
+                            } else {
+                                "No Prematch runs in the Library yet."
+                            };
+                            ui.label(RichText::new(empty).color(DIM).size(14.0));
+                        });
+                    } else {
+                        for entry in &list {
+                            let is_sel = selected.as_ref().is_some_and(|s| same_entry(s, entry));
+                            if recent_row(ui, entry, is_sel).clicked() {
+                                picked_prematch = Some(entry.clone());
+                            }
+                        }
+                    }
+                });
+        } else if let Some(session) = &selected {
+            let report = session
+                .prematch
+                .as_ref()
+                .or_else(|| session.latest_report());
+            verdict_card(
+                ui,
+                session,
+                report,
+                has_deploy,
+                false,
+                &app.archived_deploys,
+                &mut action,
+            );
+            ui.add_space(18.0);
+            if let Some(r) = report {
+                report_body(ui, session, r, &app.silences, "hist-pre", &mut action);
+                prematch_baselines_card(
+                    ui,
+                    r,
+                    &app.baselines,
+                    &mut app.baseline_note_input,
+                    app.baseline_feedback.as_ref(),
+                    &mut action,
+                );
+            }
+        } else {
+            card(CARD, LINE).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("No Prematch runs recorded yet")
+                        .color(TEXT)
+                        .size(22.0)
+                        .strong(),
+                );
+            });
+        }
+    });
+    if let Some(entry) = picked_prematch {
+        app.history_prematch_selected = Some(entry);
     }
     app.handle(ui.ctx(), action);
 }
@@ -3002,10 +3925,16 @@ fn nothing_loaded(ui: &mut Ui, live: &LiveStatus) {
     card(CARD, LINE).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            RichText::new("No Match in the last 15 minutes")
+            RichText::new("No recent Match")
                 .color(TEXT)
                 .size(24.0)
                 .strong(),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("Waiting for {}", sync::default_robot_host()))
+                .color(MUTED)
+                .size(14.5),
         );
     });
 }
@@ -3122,7 +4051,12 @@ fn verdict_card(
 }
 
 /// Recent Matches, or the opened Day's Matches (oldest first) while a Day folder is open.
-fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
+fn recent_matches(
+    ui: &mut Ui,
+    app: &App,
+    current: Option<&SessionEntry>,
+    action: &mut BodyAction,
+) {
     let day = app.settings.opened_folder.as_ref();
     let (title, raw_list, empty) = match day {
         Some(d) => (
@@ -3130,10 +4064,10 @@ fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Day".into()),
             &app.day_list,
-            "No FMS Matches in this Day.",
+            "No Matches in this Day.",
         ),
         None => (
-            "Recent Matches".to_string(),
+            "Matches".to_string(),
             &app.recent_list,
             "No Matches in the Library yet.",
         ),
@@ -3210,7 +4144,6 @@ fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
                     ui.label(RichText::new(msg).color(DIM).size(14.0));
                 });
             }
-            let current = app.postmatch_session.as_ref();
             let mut last_group: Option<String> = None;
             let distinct_deploys: std::collections::HashSet<String> = shown
                 .iter()
@@ -3253,21 +4186,6 @@ fn recent_matches(ui: &mut Ui, app: &App, action: &mut BodyAction) {
                     }
                 }
             }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(4.0);
-                let open = if day.is_some() {
-                    "Open another Day…"
-                } else {
-                    "Open Day folder…"
-                };
-                if secondary(ui, open).clicked() {
-                    action.pick_folder = true;
-                }
-                if day.is_some() && secondary(ui, "Back to Recent").clicked() {
-                    action.close_folder = true;
-                }
-            });
         });
 }
 
@@ -3280,7 +4198,7 @@ fn recent_row(ui: &mut Ui, entry: &SessionEntry, selected: bool) -> Response {
     } else if resp.hovered() {
         p.rect_filled(rect, 9.0, Color32::from_rgb(27, 31, 38));
     }
-    let report = entry.postmatch.as_ref();
+    let report = entry.latest_report();
     let red = report.is_some_and(|r| r.is_red());
     let (chip_bg, chip_fg, word) = if red {
         (
@@ -5251,5 +6169,49 @@ rules:
             at_launch: true,
         });
         assert_eq!(hold, Some(update::Hold::Match));
+    }
+
+    #[test]
+    fn unified_status_pill_is_calm_when_cloud_unconfigured_and_alerts_on_real_failure() {
+        let mut live = LiveStatus::default();
+        live.cloud.state = sync::CloudState::DriveMissing;
+
+        // Robot offline + unconfigured Drive: calm "Robot offline" (DIM), never alarming!
+        let st = primary_status(&live, false, None, false, None, None, 0);
+        assert_eq!(st.label, "Robot offline");
+        assert_eq!(st.kind, StatusKind::Dot(DIM));
+
+        // Robot connected + unconfigured Drive: green "Robot connected" (never amber Drive nag).
+        let st = primary_status(&live, true, None, false, None, None, 0);
+        assert_eq!(st.label, "Robot connected");
+        assert_eq!(st.kind, StatusKind::Dot(GREEN));
+
+        // Cloud off also stays calm.
+        live.cloud.state = sync::CloudState::Off;
+        let st = primary_status(&live, true, None, false, None, None, 0);
+        assert_eq!(st.label, "Robot connected");
+
+        // Actual configured backup failure DOES surface clearly.
+        live.cloud.state = sync::CloudState::Failed;
+        let st = primary_status(&live, true, None, false, None, None, 0);
+        assert_eq!(st.label, "Backup failed");
+        assert_eq!(st.kind, StatusKind::Dot(RED));
+
+        // Active Match / Utility Mode still wins priority over everything else.
+        live.phase = "In Match (FMS)".into();
+        let st = primary_status(&live, true, None, false, None, None, 2);
+        assert_eq!(st.label, "In Match (FMS)");
+        assert_eq!(st.kind, StatusKind::Pulse(ICE));
+
+        live.phase = "Connected".into();
+        live.cloud.state = sync::CloudState::UpToDate;
+        let st = primary_status(&live, true, None, false, Some("SelfTest"), None, 0);
+        assert_eq!(st.label, "Running SelfTest");
+        assert_eq!(st.kind, StatusKind::Pulse(ICE));
+
+        // Live Watch failure surfaces when robot is connected and not in a Match/Utility Mode.
+        let st = primary_status(&live, true, None, false, None, None, 1);
+        assert_eq!(st.label, "Live Watch · 1 problem");
+        assert_eq!(st.kind, StatusKind::Dot(RED));
     }
 }

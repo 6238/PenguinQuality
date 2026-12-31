@@ -96,7 +96,7 @@ pub(super) fn cloud_summary(c: &CloudStatus) -> (String, Color32) {
             },
             DIM,
         ),
-        CloudState::DriveMissing => ("Google Drive not set up".into(), AMBER),
+        CloudState::DriveMissing => ("Not configured".into(), DIM),
         CloudState::Failed => ("Backup failed".into(), RED),
     }
 }
@@ -337,8 +337,8 @@ fn cloud_card(ui: &mut Ui, app: &mut App, c: &CloudStatus) {
         if c.state == CloudState::DriveMissing {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Sign in with your team Google account above, or choose a mounted Google Drive / OneDrive / Dropbox folder.")
-                    .color(AMBER)
+                RichText::new("Optional. Sign in with Google above, or choose any synced cloud folder (Google Drive, OneDrive, Dropbox, etc.).")
+                    .color(MUTED)
                     .size(13.0),
             );
         }
@@ -977,6 +977,7 @@ fn library_changed(app: &mut App) {
     app.library = sync::library_dir();
     app.postmatch_session = None;
     app.prematch_session = None;
-    app.picked = None;
+    app.history_match_selected = None;
+    app.history_prematch_selected = None;
     app.refresh();
 }
